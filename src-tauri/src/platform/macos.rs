@@ -21,7 +21,8 @@ mod imp {
         soia_utils_clear_now_playing_info, soia_utils_is_pip_enabled,
         soia_utils_set_render_target_hdr,
         soia_utils_register_media_remote, soia_utils_set_pip_enabled,
-        soia_utils_set_pip_event_callback, soia_utils_update_pip_state_values,
+        soia_utils_set_pip_event_callback, soia_utils_set_pip_speed_lock_callback,
+        soia_utils_update_pip_state_values,
     };
 
     use block2::ffi as block_ffi;
@@ -92,6 +93,17 @@ mod imp {
         }
         let ctx = unsafe { &*(ctx as *mut PipEventCtx) };
         let _ = ctx.app_handle.emit("native-pip-changed", enabled != 0);
+    }
+
+    extern "C" fn pip_get_speed_lock_state(ctx: *mut c_void) -> i32 {
+        if ctx.is_null() {
+            return -1;
+        }
+        let ctx = unsafe { &*(ctx as *mut PipEventCtx) };
+        let Some(state) = ctx.app_handle.try_state::<AppState>() else {
+            return -1;
+        };
+        i32::from(state.audio_output.status().passthrough_active)
     }
 
     fn pip_seek_step_seconds(app_handle: &tauri::AppHandle) -> f64 {
@@ -316,16 +328,19 @@ mod imp {
                 app_handle: app_handle_cl.clone(),
             });
             let ctx_ptr = Box::into_raw(ctx) as *mut c_void;
-            if let Some(old) = slot.replace(ctx_ptr as usize) {
+            let old = slot.replace(ctx_ptr as usize);
+            soia_utils_set_pip_event_callback(soia_utils, ctx_ptr, Some(pip_event_on_change));
+            soia_utils_set_pip_speed_lock_callback(soia_utils, ctx_ptr, Some(pip_get_speed_lock_state));
+            if let Some(old) = old {
                 let _ = Box::from_raw(old as *mut PipEventCtx);
             }
-            soia_utils_set_pip_event_callback(soia_utils, ctx_ptr, Some(pip_event_on_change));
         });
     }
 
     fn unregister_pip_event_callback(app_handle: &tauri::AppHandle) {
         let _ =
             with_soia_utils_on_main_thread_noop_if_missing(app_handle, move |soia_utils| unsafe {
+                soia_utils_set_pip_speed_lock_callback(soia_utils, std::ptr::null_mut(), None);
                 soia_utils_set_pip_event_callback(soia_utils, std::ptr::null_mut(), None);
             });
     }

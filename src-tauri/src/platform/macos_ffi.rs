@@ -22,6 +22,11 @@ unsafe extern "C" {
         ctx: *mut c_void,
         cb: Option<extern "C" fn(*mut c_void, i32)>,
     );
+    pub(crate) fn soia_utils_set_pip_speed_lock_callback(
+        utils: *mut SoiaUtils,
+        ctx: *mut c_void,
+        cb: Option<extern "C" fn(*mut c_void) -> i32>,
+    );
     pub(crate) fn soia_utils_apply_now_playing_info_values(
         utils: *mut SoiaUtils,
         title: *const i8,
