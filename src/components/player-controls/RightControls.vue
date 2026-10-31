@@ -26,6 +26,7 @@ const props = defineProps<{
     audioDelay: number;
     subDelay: number;
     secondarySubDelay: number;
+    delaySliderMax: number;
     brightness: number;
     contrast: number;
     saturation: number;
@@ -651,12 +652,13 @@ watch(
                         <ControlSlider
                             label="Delay"
                             :value="audioDelay"
-                            :min="-5"
-                            :max="5"
+                            :min="-delaySliderMax"
+                            :max="delaySliderMax"
                             :step="0.1"
                             unit="s"
                             :show-sign="true"
                             :precision="1"
+                            :show-hover-tooltip="true"
                             @change="emit('set-audio-delay', $event)"
                             @reset="emit('set-audio-delay', 0)"
                         />
@@ -959,12 +961,13 @@ watch(
                                         : secondarySubDelay
                                     : subDelay
                             "
-                            :min="-10"
-                            :max="10"
+                            :min="-delaySliderMax"
+                            :max="delaySliderMax"
                             :step="0.1"
                             unit="s"
                             :show-sign="true"
                             :precision="1"
+                            :show-hover-tooltip="true"
                             @change="onChangeActiveSubDelay"
                             @reset="onResetActiveSubDelay"
                         />

@@ -4,6 +4,8 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { ref } from "vue";
 import {
     defaultSettingGroups,
+    DEFAULT_DELAY_SLIDER_MAX,
+    DELAY_SLIDER_MAX_SETTING_LABEL,
     IMAGE_DISPLAY_DURATION_SETTING_LABEL,
     LOG_LEVEL_SETTING_LABEL,
     MPV_CONFIG_PATH_SETTING_LABEL,
@@ -19,6 +21,7 @@ import {
     type SettingGroup,
     type SettingItem,
 } from "../../mock/settings";
+import { getDelaySliderMax } from "../../utils/playbackDelaySettings";
 import { applyThemeFromSettingGroups } from "../../constants/theme";
 import { applyWindowDecorationsFromSettingGroups } from "../../constants/windowDecorations";
 import {
@@ -35,7 +38,11 @@ import {
     translateSettingsText,
 } from "../../i18n";
 
-export type StoredSettingItem = { label: string; value: string };
+export type StoredSettingItem = {
+    label: string;
+    value: string;
+    usesDefault?: boolean;
+};
 export type StoredSettingGroup = { title: string; items: StoredSettingItem[] };
 
 const DEV_ONLY_SETTING_LABELS = new Set<string>();
@@ -85,6 +92,10 @@ const mergeSettingGroups = (stored?: StoredSettingGroup[]): SettingGroup[] => {
         const storedGroup = stored.find((candidate) => candidate.title === group.title);
         if (!storedGroup) return;
         group.items.forEach((item) => {
+            if (item.label === DELAY_SLIDER_MAX_SETTING_LABEL) {
+                item.value = String(getDelaySliderMax(stored));
+                return;
+            }
             const storedItem = storedGroup.items.find(
                 (candidate) => candidate.label === item.label,
             );
@@ -112,6 +123,13 @@ const mergeSettingGroups = (stored?: StoredSettingGroup[]): SettingGroup[] => {
             if (item.type === "slider") {
                 const parsed = Number.parseFloat(storedItem.value);
                 if (!Number.isNaN(parsed)) {
+                    item.value = String(parsed);
+                }
+                return;
+            }
+            if (item.type === "number") {
+                const parsed = Number(storedItem.value);
+                if (Number.isSafeInteger(parsed) && parsed >= item.min) {
                     item.value = String(parsed);
                 }
                 return;
@@ -272,6 +290,9 @@ const toPersistedGroups = (groups: SettingGroup[]): StoredSettingGroup[] =>
         items: group.items.map((item) => ({
             label: item.label,
             value: item.value,
+            ...(item.label === DELAY_SLIDER_MAX_SETTING_LABEL
+                ? { usesDefault: Number(item.value) === DEFAULT_DELAY_SLIDER_MAX }
+                : {}),
         })),
     }));
 

@@ -1,6 +1,12 @@
-import { computed, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import type { SubtitleTarget } from "./useSubtitleState";
+import {
+    DEFAULT_DELAY_SLIDER_MAX,
+    SETTINGS_UPDATED_EVENT,
+} from "../mock/settings";
+import { getDelaySliderMax } from "../utils/playbackDelaySettings";
+import type { StoredSettingGroup } from "./settings-sections/generalSection";
 import {
     createDebouncedUiStateSaver,
     loadUiState,
@@ -77,6 +83,7 @@ export const usePlaybackAdjustments = () => {
     const audioDelay = ref(0);
     const subDelay = ref(0);
     const secondarySubDelay = ref(0);
+    const delaySliderMax = ref(DEFAULT_DELAY_SLIDER_MAX);
     const localColorAdjustments = ref<ColorAdjustmentsState>({
         ...DEFAULT_COLOR_ADJUSTMENTS,
     });
@@ -209,7 +216,8 @@ export const usePlaybackAdjustments = () => {
     };
 
     const setAudioDelay = async (value: number) => {
-        const next = clamp(value, -5, 5);
+        if (!Number.isFinite(value)) return;
+        const next = clamp(value, -delaySliderMax.value, delaySliderMax.value);
         audioDelay.value = next;
         await invoke("mpv_set_option_string", {
             name: "audio-delay",
@@ -218,13 +226,15 @@ export const usePlaybackAdjustments = () => {
     };
 
     const setSubDelay = async (value: number) => {
-        const next = clamp(value, -10, 10);
+        if (!Number.isFinite(value)) return;
+        const next = clamp(value, -delaySliderMax.value, delaySliderMax.value);
         subDelay.value = next;
         await invoke("mpv_set_option_string", { name: "sub-delay", value: next });
     };
 
     const setSecondarySubDelay = async (value: number) => {
-        const next = clamp(value, -10, 10);
+        if (!Number.isFinite(value)) return;
+        const next = clamp(value, -delaySliderMax.value, delaySliderMax.value);
         secondarySubDelay.value = next;
         await invoke("mpv_set_option_string", {
             name: "secondary-sub-delay",
@@ -242,6 +252,33 @@ export const usePlaybackAdjustments = () => {
         }
         await setSubDelay(payload.value);
     };
+
+    const updateDelaySliderMax = (groups?: StoredSettingGroup[]) => {
+        delaySliderMax.value = getDelaySliderMax(groups);
+    };
+
+    const onSettingsUpdated = (event: Event) => {
+        const customEvent = event as CustomEvent<{ groups?: StoredSettingGroup[] }>;
+        updateDelaySliderMax(customEvent.detail?.groups);
+    };
+
+    onMounted(() => {
+        window.addEventListener(SETTINGS_UPDATED_EVENT, onSettingsUpdated);
+    });
+
+    onUnmounted(() => {
+        window.removeEventListener(SETTINGS_UPDATED_EVENT, onSettingsUpdated);
+    });
+
+    watch(delaySliderMax, async (max) => {
+        const updates: Promise<void>[] = [];
+        if (Math.abs(audioDelay.value) > max) updates.push(setAudioDelay(audioDelay.value));
+        if (Math.abs(subDelay.value) > max) updates.push(setSubDelay(subDelay.value));
+        if (Math.abs(secondarySubDelay.value) > max) {
+            updates.push(setSecondarySubDelay(secondarySubDelay.value));
+        }
+        await Promise.all(updates);
+    });
 
     const setBrightness = async (value: number) => {
         await setColorAdjustment("brightness", value);
@@ -344,7 +381,9 @@ export const usePlaybackAdjustments = () => {
     void (async () => {
         const stored = await loadUiState<{
             playbackAdjustments?: PersistedPlaybackAdjustmentsState;
+            settings?: { groups?: StoredSettingGroup[] };
         }>();
+        updateDelaySliderMax(stored?.settings?.groups);
         const persisted = stored?.playbackAdjustments;
         const colorEnabled = persisted?.globalColorAdjustmentsEnabled === true;
         globalColorAdjustments.value = normalizeColorAdjustments(
@@ -374,6 +413,7 @@ export const usePlaybackAdjustments = () => {
         audioDelay,
         subDelay,
         secondarySubDelay,
+        delaySliderMax,
         brightness,
         contrast,
         saturation,

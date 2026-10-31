@@ -730,6 +730,7 @@ useAppStartupBindings({
             :audio-delay="adjustments.audioDelay.value"
             :sub-delay="adjustments.subDelay.value"
             :secondary-sub-delay="adjustments.secondarySubDelay.value"
+            :delay-slider-max="adjustments.delaySliderMax.value"
             :brightness="adjustments.brightness.value"
             :contrast="adjustments.contrast.value"
             :saturation="adjustments.saturation.value"

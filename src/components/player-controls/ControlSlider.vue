@@ -11,6 +11,7 @@ const props = withDefaults(defineProps<{
     showSign?: boolean;
     showReset?: boolean;
     precision?: number;
+    showHoverTooltip?: boolean;
 }>(), {
     showReset: true,
 });
@@ -22,6 +23,7 @@ const emit = defineEmits<{
 
 const trackRef = ref<HTMLElement | null>(null);
 const isDragging = ref(false);
+const hoverRatio = ref<number | null>(null);
 
 const clamp = (value: number) =>
     Math.min(props.max, Math.max(props.min, value));
@@ -38,26 +40,44 @@ const percent = computed(() => {
     return ((props.value - props.min) / range) * 100;
 });
 
-const formatValue = computed(() => {
+const formatSliderValue = (rawValue: number) => {
     const precision =
         typeof props.precision === "number"
             ? props.precision
             : props.step && props.step < 1
               ? Math.max(0, props.step.toString().split(".")[1]?.length ?? 0)
               : 0;
-    const value = clamp(props.value);
+    const value = clamp(rawValue);
     const sign = props.showSign && value > 0 ? "+" : "";
     const text = value.toFixed(precision);
     return `${sign}${text}${props.unit ?? ""}`;
+};
+
+const formatValue = computed(() => formatSliderValue(props.value));
+const hoverValue = computed(() => {
+    const value = props.min + (hoverRatio.value ?? 0) * (props.max - props.min);
+    return formatSliderValue(snapToStep(value));
 });
 
 const stepValue = computed(() => (props.step && props.step > 0 ? props.step : 1));
 
-const updateFromPointer = (clientX: number) => {
+const getPointerRatio = (clientX: number) => {
     const track = trackRef.value;
-    if (!track) return;
+    if (!track) return null;
     const rect = track.getBoundingClientRect();
-    const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+    if (rect.width <= 0) return null;
+    return Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+};
+
+const updateHover = (event: PointerEvent) => {
+    if (!props.showHoverTooltip || event.pointerType === "touch") return;
+    hoverRatio.value = getPointerRatio(event.clientX);
+};
+
+const updateFromPointer = (clientX: number) => {
+    const ratio = getPointerRatio(clientX);
+    if (ratio === null) return;
+    if (hoverRatio.value !== null) hoverRatio.value = ratio;
     const rawValue = props.min + ratio * (props.max - props.min);
     const nextValue = clamp(snapToStep(rawValue));
     emit("change", nextValue);
@@ -145,7 +165,18 @@ onUnmounted(() => {
             class="control-slider__track"
             data-window-no-drag
             @pointerdown.prevent="onPointerDown"
+            @pointerenter="updateHover"
+            @pointermove="updateHover"
+            @pointerleave="hoverRatio = null"
         >
+            <div
+                v-if="showHoverTooltip && hoverRatio !== null"
+                class="control-slider__tooltip"
+                :style="{
+                    left: hoverRatio * 100 + '%',
+                    transform: `translateX(-${hoverRatio * 100}%)`,
+                }"
+            >{{ hoverValue }}</div>
             <div
                 class="control-slider__fill"
                 :style="{ width: percent + '%' }"
@@ -253,6 +284,20 @@ onUnmounted(() => {
     top: 50%;
     transform: translateY(-50%);
     border-radius: 999px;
+}
+
+.control-slider__tooltip {
+    position: absolute;
+    bottom: calc(100% + 6px);
+    padding: 4px 8px;
+    border-radius: 4px;
+    background: rgba(0, 0, 0, 0.85);
+    color: #fff;
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    pointer-events: none;
+    z-index: 1;
 }
 
 .control-slider__track::before {

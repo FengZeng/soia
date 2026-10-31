@@ -268,6 +268,8 @@ pub struct SettingsGroup {
 pub struct SettingsItem {
     pub label: String,
     pub value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uses_default: Option<bool>,
 }
 
 fn ui_state_file_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
@@ -484,6 +486,28 @@ pub fn reset_ui_state(app: &tauri::AppHandle) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_default_marker_survives_json_round_trip() {
+        for uses_default in [true, false] {
+            let json = serde_json::json!({
+                "label": "DELAY_SLIDER_MAX_SECONDS",
+                "value": "90",
+                "usesDefault": uses_default,
+            });
+            let item: SettingsItem = serde_json::from_value(json.clone()).expect("deserialize setting");
+            assert_eq!(item.uses_default, Some(uses_default));
+            assert_eq!(serde_json::to_value(item).expect("serialize setting"), json);
+        }
+    }
+
+    #[test]
+    fn legacy_settings_remain_valid_without_default_marker() {
+        let json = serde_json::json!({ "label": "DELAY_SLIDER_MAX", "value": "120" });
+        let item: SettingsItem = serde_json::from_value(json.clone()).expect("deserialize legacy setting");
+        assert_eq!(item.uses_default, None);
+        assert_eq!(serde_json::to_value(item).expect("serialize legacy setting"), json);
+    }
 
     #[test]
     fn playlist_entry_title_survives_ui_state_json_round_trip() {

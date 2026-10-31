@@ -319,6 +319,23 @@
     font-size: 12px;
 }
 
+.panel__number-field {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.panel__number-field .panel__input {
+    width: 96px;
+    font-variant-numeric: tabular-nums;
+}
+
+.panel__number-unit {
+    font-size: 12px;
+    color: var(--text-color);
+    opacity: 0.68;
+}
+
 .panel__select:focus,
 .panel__input:focus {
     border-color: rgba(0, 0, 0, 0.3);

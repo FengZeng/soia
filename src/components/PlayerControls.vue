@@ -29,6 +29,7 @@ const props = defineProps<{
     audioDelay: number;
     subDelay: number;
     secondarySubDelay: number;
+    delaySliderMax: number;
     brightness: number;
     contrast: number;
     saturation: number;
@@ -307,6 +308,7 @@ onUnmounted(() => {
                         :audio-delay="audioDelay"
                         :sub-delay="subDelay"
                         :secondary-sub-delay="secondarySubDelay"
+                        :delay-slider-max="delaySliderMax"
                         :brightness="brightness"
                         :contrast="contrast"
                         :saturation="saturation"

@@ -102,6 +102,18 @@ const itemOptions = (item: Extract<SettingItem, { type: "select" }>) =>
         label: translateSettingOption(settingsLocale.value, option),
     }));
 
+const onNumberSettingChange = (
+    item: Extract<SettingItem, { type: "number" }>,
+    event: Event,
+) => {
+    const input = event.target as HTMLInputElement;
+    const value = Number(input.value.trim());
+    if (Number.isSafeInteger(value) && value >= item.min) {
+        item.value = String(value);
+    }
+    input.value = item.value;
+};
+
 watch(
     settingsLocale,
     (locale) => {
@@ -626,6 +638,21 @@ onBeforeUnmount(() => {
                                         </svg>
                                         <span>{{ tr(item.validationMessage) }}</span>
                                     </p>
+                                </div>
+                            </template>
+                            <template v-else-if="item.type === 'number'">
+                                <div class="panel__number-field">
+                                    <input
+                                        :value="item.value"
+                                        class="panel__input panel__input--inline"
+                                        type="text"
+                                        inputmode="numeric"
+                                        autocomplete="off"
+                                        :aria-label="itemLabel(item)"
+                                        @change="onNumberSettingChange(item, $event)"
+                                        @keydown.enter.prevent="($event.target as HTMLInputElement).blur()"
+                                    />
+                                    <span class="panel__number-unit">{{ item.unit }}</span>
                                 </div>
                             </template>
                             <template v-else-if="item.type === 'slider'">

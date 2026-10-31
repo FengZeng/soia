@@ -33,6 +33,15 @@ export type SliderSettingItem = {
     unit: string;
 };
 
+export type NumberSettingItem = {
+    label: string;
+    displayLabel?: string;
+    value: string;
+    type: "number";
+    min: number;
+    unit: string;
+};
+
 export type PathSettingItem = {
     label: string;
     displayLabel?: string;
@@ -56,6 +65,7 @@ export type SettingItem =
     | SelectSettingItem
     | ToggleSettingItem
     | SliderSettingItem
+    | NumberSettingItem
     | PathSettingItem
     | TextSettingItem;
 export type SettingGroup = { title: string; items: SettingItem[] };
@@ -76,6 +86,8 @@ export const PROXY_MODE_SETTING_LABEL = "SOIA_PROXY_MODE";
 export const PROXY_ADDRESS_SETTING_LABEL = "SOIA_PROXY_ADDRESS";
 export const SKIP_INTRO_SECONDS_SETTING_LABEL = "SKIP_INTRO_SECONDS";
 export const SEEK_STEP_SETTING_LABEL = "Skip Step";
+export const DELAY_SLIDER_MAX_SETTING_LABEL = "DELAY_SLIDER_MAX_SECONDS";
+export const DEFAULT_DELAY_SLIDER_MAX = 60;
 export const ENABLE_COMPACT_MODE_SETTING_LABEL = "ENABLE_COMPACT_MODE";
 export const WALLPAPER_MODE_SETTING_LABEL = "WALLPAPER_MODE";
 export const AUTO_PLAY_NEXT_IN_PLAYLIST_SETTING_LABEL =
@@ -208,6 +220,14 @@ export const defaultSettingGroups: SettingGroup[] = [
                 min: 5,
                 max: 100,
                 step: 1,
+                unit: "s",
+            },
+            {
+                label: DELAY_SLIDER_MAX_SETTING_LABEL,
+                displayLabel: "Audio / Subtitle Delay Slider Limit",
+                value: String(DEFAULT_DELAY_SLIDER_MAX),
+                type: "number",
+                min: 1,
                 unit: "s",
             },
             {

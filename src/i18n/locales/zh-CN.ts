@@ -39,6 +39,7 @@ export const messages: Record<string, string> = {
     "Optional mpv.conf file": "可选的 mpv.conf 文件",
     "Select mpv.conf": "选择 mpv.conf",
     "Seek Step": "跳转步长",
+    "Audio / Subtitle Delay Slider Limit": "音频 / 字幕延迟拖动上限",
     "Skip Intro For New Videos": "新视频跳过片头",
     "Image Display Duration": "图片显示时长",
     Network: "网络",
