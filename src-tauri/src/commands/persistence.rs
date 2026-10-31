@@ -212,14 +212,18 @@ fn resolve_current_ytdlp_settings(
     configured_path: Option<String>,
     configured_cookies_from_browser: Option<String>,
     configured_max_height: Option<u32>,
+    configured_video_codec: Option<String>,
 ) -> crate::ytdlp::YtdlpSettings {
     let max_height = configured_max_height.unwrap_or_else(|| {
         crate::store::ui_state_store::load_ytdl_max_height(app)
     });
+    let video_codec = configured_video_codec
+        .map(|value| crate::ytdlp::YtdlpVideoCodec::from_setting(&value))
+        .unwrap_or_else(|| crate::store::ui_state_store::load_ytdl_video_codec(app));
     crate::ytdlp::YtdlpSettings::new(
         resolve_current_ytdl_path(app, configured_path),
         resolve_current_ytdl_cookies_from_browser(app, configured_cookies_from_browser),
-        crate::ytdlp::YtdlpFormatSettings { max_height },
+        crate::ytdlp::YtdlpFormatSettings { max_height, video_codec },
     )
 }
 
@@ -302,6 +306,7 @@ pub(crate) struct YtdlSettingsState {
     ytdl_path: Option<String>,
     ytdl_cookies_from_browser: Option<String>,
     ytdl_max_height: Option<u32>,
+    ytdl_video_codec: String,
 }
 
 #[derive(serde::Serialize)]
@@ -580,8 +585,15 @@ pub(crate) fn apply_ytdl_settings(
     ytdl_path: Option<String>,
     ytdl_cookies_from_browser: Option<String>,
     ytdl_max_height: Option<u32>,
+    ytdl_video_codec: Option<String>,
 ) -> Result<YtdlSettingsState, String> {
-    let settings = resolve_current_ytdlp_settings(&app, ytdl_path, ytdl_cookies_from_browser, ytdl_max_height);
+    let settings = resolve_current_ytdlp_settings(
+        &app,
+        ytdl_path,
+        ytdl_cookies_from_browser,
+        ytdl_max_height,
+        ytdl_video_codec,
+    );
 
     crate::ytdlp::store_runtime_settings(settings.clone());
 
@@ -589,6 +601,7 @@ pub(crate) fn apply_ytdl_settings(
         ytdl_path: settings.binary.path,
         ytdl_cookies_from_browser: settings.cookies.browser,
         ytdl_max_height: Some(settings.format.max_height),
+        ytdl_video_codec: settings.format.video_codec.setting_value().to_string(),
     })
 }
 

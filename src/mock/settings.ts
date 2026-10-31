@@ -106,6 +106,14 @@ export const YTDL_MAX_RESOLUTION_OPTIONS = [
     "240p",
     "144p",
 ] as const;
+export const YTDL_VIDEO_CODEC_SETTING_LABEL = "SOIA_YTDL_VIDEO_CODEC";
+export const YTDL_VIDEO_CODEC_OPTIONS = [
+    "Auto",
+    "H.264",
+    "H.265",
+    "AV1",
+    "VP9",
+] as const;
 export const NETWORK_PARALLEL_DOWNLOAD_SETTING_LABEL =
     "NETWORK_PARALLEL_DOWNLOAD";
 export const ONLINE_SUBTITLES_SETTING_GROUP_TITLE = "Online Subtitles";
@@ -416,6 +424,13 @@ export const defaultSettingGroups: SettingGroup[] = [
                 value: "1080p",
                 type: "select",
                 options: [...YTDL_MAX_RESOLUTION_OPTIONS],
+            },
+            {
+                label: YTDL_VIDEO_CODEC_SETTING_LABEL,
+                displayLabel: "Preferred Video Codec",
+                value: "Auto",
+                type: "select",
+                options: [...YTDL_VIDEO_CODEC_OPTIONS],
             },
             {
                 label: PROXY_MODE_SETTING_LABEL,

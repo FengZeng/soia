@@ -429,6 +429,16 @@ pub fn load_ytdl_max_height(app: &tauri::AppHandle) -> u32 {
         .unwrap_or(1080)
 }
 
+const YTDL_VIDEO_CODEC_LABEL: &str = "SOIA_YTDL_VIDEO_CODEC";
+
+pub(crate) fn load_ytdl_video_codec(app: &tauri::AppHandle) -> crate::ytdlp::YtdlpVideoCodec {
+    load_setting_value(app, YTDL_VIDEO_CODEC_LABEL)
+        .ok()
+        .flatten()
+        .map(|value| crate::ytdlp::YtdlpVideoCodec::from_setting(&value))
+        .unwrap_or_default()
+}
+
 pub fn save_ui_state(app: &tauri::AppHandle, state: UiState) -> Result<(), String> {
     let path = ui_state_file_path(app)?;
     let legacy_path = legacy_ui_state_file_path(app)?;

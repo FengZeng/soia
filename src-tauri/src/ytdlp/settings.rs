@@ -20,9 +20,57 @@ pub(crate) struct YtdlpCookieSettings {
     pub(crate) browser: Option<String>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct YtdlpFormatSettings {
     pub(crate) max_height: u32,
+    pub(crate) video_codec: YtdlpVideoCodec,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum YtdlpVideoCodec {
+    #[default]
+    Auto,
+    H264,
+    H265,
+    Av1,
+    Vp9,
+}
+
+impl YtdlpVideoCodec {
+    pub(crate) fn from_setting(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "h.264" | "h264" | "avc" => Self::H264,
+            "h.265" | "h265" | "hevc" => Self::H265,
+            "av1" => Self::Av1,
+            "vp9" => Self::Vp9,
+            _ => Self::Auto,
+        }
+    }
+
+    pub(crate) fn setting_value(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::H264 => "H.264",
+            Self::H265 => "H.265",
+            Self::Av1 => "AV1",
+            Self::Vp9 => "VP9",
+        }
+    }
+
+    fn prefixes(self) -> &'static [&'static str] {
+        match self {
+            Self::Auto => &[],
+            Self::H264 => &["avc1", "avc3", "h264"],
+            Self::H265 => &["hev1", "hvc1", "hevc", "h265"],
+            Self::Av1 => &["av01", "av1"],
+            Self::Vp9 => &["vp9", "vp09"],
+        }
+    }
+
+    pub(crate) fn matches(self, codec: &str) -> bool {
+        let codec = codec.to_ascii_lowercase();
+        self.prefixes().iter().any(|prefix| codec.starts_with(prefix))
+    }
 }
 
 impl YtdlpSettings {
@@ -45,15 +93,36 @@ impl Default for YtdlpFormatSettings {
     fn default() -> Self {
         Self {
             max_height: DEFAULT_YTDLP_MAX_HEIGHT,
+            video_codec: YtdlpVideoCodec::Auto,
         }
     }
 }
 
 impl YtdlpFormatSettings {
+    fn preferred_codec_selector(&self, prefer_aac: bool) -> String {
+        let prefixes = self.video_codec.prefixes();
+        if prefixes.is_empty() {
+            return String::new();
+        }
+        let filter = format!(
+            "[height<={}][vcodec~='^({})']",
+            self.max_height,
+            prefixes.join("|"),
+        );
+        let mut selectors = Vec::new();
+        if prefer_aac {
+            selectors.push(format!("bv*{filter}+ba[acodec^=mp4a]"));
+            selectors.push(format!("bv*{filter}+ba[ext=m4a]"));
+        }
+        selectors.push(format!("bv*{filter}+ba"));
+        selectors.push(format!("b{filter}"));
+        format!("{}/", selectors.join("/"))
+    }
+
     pub(crate) fn selector(&self) -> String {
         let max_height = self.max_height;
         format!(
-            "bv*[height={max_height}][vcodec^=avc1]+ba/\
+            "{}bv*[height={max_height}][vcodec^=avc1]+ba/\
              bv*[height={max_height}][vcodec^=h264]+ba/\
              bv*[height={max_height}][vcodec^=vp9.2]+ba/\
              bv*[height={max_height}][vcodec^=vp9]+ba/\
@@ -70,16 +139,17 @@ impl YtdlpFormatSettings {
              bv*[height<={max_height}][vcodec^=hvc1]+ba/\
              b[height<={max_height}]/\
              bv*[height<={max_height}]+ba/\
-             bv*+ba/b"
+             bv*+ba/b",
+            self.preferred_codec_selector(false),
         )
     }
 
     /// Cast receivers commonly accept AAC in MPEG-TS/fMP4 more reliably than WebM/Opus.
-    /// Keep the normal playback selector unchanged because mpv can play Opus directly.
+    /// Normal playback can use Opus directly.
     pub(crate) fn cast_selector(&self) -> String {
         let max_height = self.max_height;
         format!(
-            "bv*[height={max_height}][vcodec^=avc1]+ba[acodec^=mp4a]/\
+            "{}bv*[height={max_height}][vcodec^=avc1]+ba[acodec^=mp4a]/\
              bv*[height={max_height}][vcodec^=avc1]+ba[ext=m4a]/\
              bv*[height={max_height}][vcodec^=avc1]+ba/\
              bv*[height={max_height}][vcodec^=h264]+ba[acodec^=mp4a]/\
@@ -108,6 +178,7 @@ impl YtdlpFormatSettings {
              bv*[height<={max_height}]+ba[ext=m4a]/\
              bv*[height<={max_height}]+ba/bv*+ba[acodec^=mp4a]/\
              bv*+ba[ext=m4a]/bv*+ba/b",
+            self.preferred_codec_selector(true),
         )
     }
 }
@@ -137,7 +208,10 @@ pub(crate) fn resolve(app: &AppHandle) -> YtdlpSettings {
         YtdlpSettings::new(
             crate::app_bootstrap::resolve_ytdl_path(app),
             crate::store::ui_state_store::load_ytdl_cookies_from_browser(app),
-            YtdlpFormatSettings { max_height },
+            YtdlpFormatSettings {
+                max_height,
+                video_codec: crate::store::ui_state_store::load_ytdl_video_codec(app),
+            },
         )
     })
 }
@@ -148,7 +222,7 @@ mod tests {
 
     #[test]
     fn playback_selector_prefers_h264_at_the_requested_height() {
-        let selector = YtdlpFormatSettings { max_height: 1080 }.selector();
+        let selector = YtdlpFormatSettings::default().selector();
         let h264 = selector.find("height=1080][vcodec^=avc1").expect("H.264 selector");
         let av1 = selector.find("height=1080][vcodec^=av01").expect("AV1 selector");
         let lower_h264 = selector
@@ -161,7 +235,7 @@ mod tests {
 
     #[test]
     fn cast_selector_prefers_aac_before_generic_audio() {
-        let selector = YtdlpFormatSettings { max_height: 1080 }.cast_selector();
+        let selector = YtdlpFormatSettings::default().cast_selector();
         assert!(selector.contains("ba[acodec^=mp4a]"));
         assert!(selector.contains("ba[ext=m4a]"));
         assert!(selector.contains("+ba/"));

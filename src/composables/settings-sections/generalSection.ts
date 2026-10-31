@@ -15,6 +15,7 @@ import {
     YTDL_COOKIES_FROM_BROWSER_SETTING_LABEL,
     YTDL_MAX_RESOLUTION_SETTING_LABEL,
     YTDL_PATH_SETTING_LABEL,
+    YTDL_VIDEO_CODEC_SETTING_LABEL,
     type SettingGroup,
     type SettingItem,
 } from "../../mock/settings";
@@ -38,6 +39,7 @@ export type StoredSettingItem = { label: string; value: string };
 export type StoredSettingGroup = { title: string; items: StoredSettingItem[] };
 
 const DEV_ONLY_SETTING_LABELS = new Set<string>();
+let ytdlSettingsApplyQueue: Promise<void> = Promise.resolve();
 
 const normalizeLogLevel = (value: string): string | null => {
     const trimmed = value.trim();
@@ -182,6 +184,17 @@ const parseMaxHeight = (value: string | undefined): number | undefined => {
     if (!match) return undefined;
     const height = Number.parseInt(match[1], 10);
     return Number.isFinite(height) && height > 0 ? height : undefined;
+};
+
+const findYtdlVideoCodecItem = (groups: SettingGroup[]) => {
+    const item = groups
+        .flatMap((group) => group.items)
+        .find(
+            (candidate) =>
+                candidate.type === "select" &&
+                candidate.label === YTDL_VIDEO_CODEC_SETTING_LABEL,
+        );
+    return item?.type === "select" ? item : undefined;
 };
 
 const findProxyModeItem = (groups: SettingGroup[]) => {
@@ -329,61 +342,66 @@ export const useGeneralSettingsSection = (isWindowsPlatform: boolean) => {
         lastAppliedLoggingRequestKey = buildLoggingRequestKey(logLevelItem);
     };
 
-    const buildYtdlRequestKey = (
-        ytdlPathItem: ReturnType<typeof findYtdlPathItem>,
-        ytdlCookiesItem: ReturnType<typeof findYtdlCookiesFromBrowserItem>,
-        ytdlMaxResolutionItem: ReturnType<typeof findYtdlMaxResolutionItem>,
-    ): string =>
-        JSON.stringify({
-            ytdlPath: ytdlPathItem ? ytdlPathItem.value.trim() : null,
-            ytdlCookiesFromBrowser: ytdlCookiesItem ? ytdlCookiesItem.value : null,
-            ytdlMaxResolution: ytdlMaxResolutionItem ? ytdlMaxResolutionItem.value : null,
-        });
+    const buildYtdlRequest = (groups: SettingGroup[]) => ({
+        ytdlPath: findYtdlPathItem(groups)?.value.trim() ?? null,
+        ytdlCookiesFromBrowser: findYtdlCookiesFromBrowserItem(groups)?.value ?? null,
+        ytdlMaxResolution: findYtdlMaxResolutionItem(groups)?.value ?? null,
+        ytdlVideoCodec: findYtdlVideoCodecItem(groups)?.value ?? null,
+    });
 
-    const applyYtdlOptions = async (groups: SettingGroup[]) => {
-        const ytdlPathItem = findYtdlPathItem(groups);
-        const ytdlCookiesItem = findYtdlCookiesFromBrowserItem(groups);
-        const ytdlMaxResolutionItem = findYtdlMaxResolutionItem(groups);
-        const requestKey = buildYtdlRequestKey(ytdlPathItem, ytdlCookiesItem, ytdlMaxResolutionItem);
-
-        if (requestKey === lastAppliedYtdlRequestKey) {
-            return;
-        }
-
-        const inputYtdlPath = ytdlPathItem?.value.trim();
-        const requestedYtdlPath = inputYtdlPath ? inputYtdlPath : undefined;
-        const cookiesValue = ytdlCookiesItem?.value;
-        const requestedCookiesFromBrowser =
-            cookiesValue && cookiesValue !== "Off" ? cookiesValue : undefined;
-        const requestedMaxHeight = parseMaxHeight(ytdlMaxResolutionItem?.value);
-        const applied = await applyYtdlSettings(
-            requestedYtdlPath,
-            requestedCookiesFromBrowser,
-            requestedMaxHeight,
-        );
-        if (!applied) {
-            if (requestedYtdlPath) {
-                markYtdlPathUnavailable(ytdlPathItem);
-                lastAppliedYtdlRequestKey = buildYtdlRequestKey(ytdlPathItem, ytdlCookiesItem, ytdlMaxResolutionItem);
-            }
-            return;
-        }
-
-        if (ytdlPathItem) {
-            if (requestedYtdlPath && !applied.ytdlPath) {
-                markYtdlPathUnavailable(ytdlPathItem);
-                lastAppliedYtdlRequestKey = buildYtdlRequestKey(ytdlPathItem, ytdlCookiesItem, ytdlMaxResolutionItem);
+    const applyYtdlOptions = (groups: SettingGroup[]): Promise<void> => {
+        const request = buildYtdlRequest(groups);
+        const requestKey = JSON.stringify(request);
+        const applyRequest = async () => {
+            if (requestKey === lastAppliedYtdlRequestKey) {
                 return;
             }
 
-            clearYtdlPathValidation(ytdlPathItem);
-            const appliedYtdlPath = applied.ytdlPath ?? "";
-            if (ytdlPathItem.value !== appliedYtdlPath) {
-                ytdlPathItem.value = appliedYtdlPath;
+            const requestedYtdlPath = request.ytdlPath || undefined;
+            const cookiesValue = request.ytdlCookiesFromBrowser;
+            const requestedCookiesFromBrowser =
+                cookiesValue && cookiesValue !== "Off" ? cookiesValue : undefined;
+            const applied = await applyYtdlSettings(
+                requestedYtdlPath,
+                requestedCookiesFromBrowser,
+                parseMaxHeight(request.ytdlMaxResolution ?? undefined),
+                request.ytdlVideoCodec ?? undefined,
+            );
+            if (applied) {
+                lastAppliedYtdlRequestKey = requestKey;
             }
-        }
 
-        lastAppliedYtdlRequestKey = buildYtdlRequestKey(ytdlPathItem, ytdlCookiesItem, ytdlMaxResolutionItem);
+            // A response may normalize only the form values that produced its request.
+            if (JSON.stringify(buildYtdlRequest(groups)) !== requestKey) return;
+            const ytdlPathItem = findYtdlPathItem(groups);
+            if (!applied) {
+                if (requestedYtdlPath) {
+                    markYtdlPathUnavailable(ytdlPathItem);
+                }
+                return;
+            }
+
+            if (requestedYtdlPath && !applied.ytdlPath) {
+                markYtdlPathUnavailable(ytdlPathItem);
+                return;
+            }
+
+            if (ytdlPathItem) {
+                clearYtdlPathValidation(ytdlPathItem);
+                const appliedYtdlPath = applied.ytdlPath ?? "";
+                if (ytdlPathItem.value !== appliedYtdlPath) {
+                    ytdlPathItem.value = appliedYtdlPath;
+                }
+                lastAppliedYtdlRequestKey = JSON.stringify({
+                    ...request,
+                    ytdlPath: appliedYtdlPath,
+                });
+            }
+        };
+
+        // Keep updates ordered even when the settings panel is closed and reopened.
+        ytdlSettingsApplyQueue = ytdlSettingsApplyQueue.then(applyRequest, applyRequest);
+        return ytdlSettingsApplyQueue;
     };
 
     const scheduleApplyLoggingOptions = () => {
@@ -700,6 +718,7 @@ export const useGeneralSettingsSection = (isWindowsPlatform: boolean) => {
         if (ytdlApplyTimer) {
             window.clearTimeout(ytdlApplyTimer);
             ytdlApplyTimer = null;
+            void applyYtdlOptions(settingGroups.value);
         }
         if (proxyApplyTimer) {
             window.clearTimeout(proxyApplyTimer);

@@ -10,7 +10,7 @@ use url::Url;
 
 mod settings;
 
-pub(crate) use settings::{store_runtime_settings, YtdlpFormatSettings, YtdlpSettings};
+pub(crate) use settings::{store_runtime_settings, YtdlpFormatSettings, YtdlpSettings, YtdlpVideoCodec};
 
 const YTDLP_TIMEOUT: Duration = Duration::from_secs(60);
 const YTDLP_RESOLUTION_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
@@ -314,9 +314,9 @@ pub(crate) async fn resolve(app: &AppHandle, raw_url: &str) -> Result<Option<Res
 
     let value: Value = serde_json::from_slice(&output.stdout)
         .map_err(|error| format!("yt-dlp returned invalid JSON: {error}"))?;
-    let cast_streams = select_cast_streams(&value, settings.format.max_height);
+    let cast_streams = select_cast_streams(&value, &settings.format);
     if let Some(streams) = cast_streams {
-        cache_cast_resolution(&raw_url, streams);
+        cache_cast_resolution(&raw_url, &settings.format, streams);
     } else {
         log::debug!("yt-dlp: no cast descriptor was produced during playback resolution");
     }
@@ -365,6 +365,7 @@ pub(crate) enum ResolvedCastStreams {
 
 struct CachedCastResolution {
     resolved_at: Instant,
+    format: YtdlpFormatSettings,
     streams: ResolvedCastStreams,
 }
 
@@ -383,14 +384,14 @@ pub(crate) async fn resolve_for_cast(
     }
 
     let raw_url = raw_url.to_string();
-    if let Some(streams) = cached_cast_resolution(&raw_url) {
+    let settings = settings::resolve(app);
+    if let Some(streams) = cached_cast_resolution(&raw_url, &settings.format) {
         info!("yt-dlp: reusing cast descriptor produced during playback resolution");
         log_cast_stream_selection(&streams);
         return Ok(Some(streams));
     }
 
     let streams = {
-        let settings = settings::resolve(app);
         let Some(ytdl_path) = settings.binary.path else {
             return Err("yt-dlp is not configured for webpage casting".to_string());
         };
@@ -447,10 +448,10 @@ pub(crate) async fn resolve_for_cast(
 
         let value: Value = serde_json::from_slice(&output.stdout)
             .map_err(|error| format!("yt-dlp returned invalid JSON: {error}"))?;
-        select_cast_streams(&value, settings.format.max_height)
+        select_cast_streams(&value, &settings.format)
             .ok_or_else(|| "yt-dlp did not return a castable URL".to_string())?
     };
-    cache_cast_resolution(&raw_url, streams.clone());
+    cache_cast_resolution(&raw_url, &settings.format, streams.clone());
     log_cast_stream_selection(&streams);
     Ok(Some(streams))
 }
@@ -466,7 +467,7 @@ fn log_cast_stream_selection(streams: &ResolvedCastStreams) {
     }
 }
 
-fn select_cast_streams(value: &Value, max_height: u32) -> Option<ResolvedCastStreams> {
+fn select_cast_streams(value: &Value, format: &YtdlpFormatSettings) -> Option<ResolvedCastStreams> {
     let top_headers = parse_headers(value.get("http_headers"));
     let requested: Vec<&Value> = value
         .get("requested_formats")
@@ -480,12 +481,17 @@ fn select_cast_streams(value: &Value, max_height: u32) -> Option<ResolvedCastStr
     let requested_height = video_only
         .and_then(|format| format.get("height"))
         .and_then(Value::as_u64);
+    let keep_preferred_codec = video_only
+        .and_then(|video| video.get("vcodec"))
+        .and_then(Value::as_str)
+        .is_some_and(|codec| format.video_codec.matches(codec));
 
     if let Some(candidate) = select_best_cast_combined_candidate(
         value,
         &top_headers,
-        max_height,
+        format,
         requested_height,
+        keep_preferred_codec,
     ) {
         info!("yt-dlp: cast prefers a compatible combined stream over remuxing");
         log_selected_candidate("cast combined stream", &candidate);
@@ -555,8 +561,9 @@ fn select_cast_streams(value: &Value, max_height: u32) -> Option<ResolvedCastStr
 fn select_best_cast_combined_candidate(
     value: &Value,
     top_headers: &[(String, String)],
-    max_height: u32,
+    format_settings: &YtdlpFormatSettings,
     requested_height: Option<u64>,
+    keep_preferred_codec: bool,
 ) -> Option<Candidate> {
     value
         .get("formats")
@@ -568,7 +575,7 @@ fn select_best_cast_combined_candidate(
             format
                 .get("height")
                 .and_then(Value::as_u64)
-                .is_none_or(|height| height <= u64::from(max_height))
+                .is_none_or(|height| height <= u64::from(format_settings.max_height))
         })
         .filter(|format| {
             requested_height.is_none_or(|height| {
@@ -577,18 +584,18 @@ fn select_best_cast_combined_candidate(
         })
         .filter_map(|format| {
             format_candidate(format, top_headers).map(|candidate| {
-                let prefers_h264 = format
+                let codec = format
                     .get("vcodec")
                     .and_then(Value::as_str)
-                    .is_some_and(|codec| {
-                        let codec = codec.to_ascii_lowercase();
-                        codec.starts_with("avc1") || codec.starts_with("h264")
-                    });
-                (prefers_h264, candidate)
+                    .unwrap_or_default();
+                let prefers_codec = format_settings.video_codec.matches(codec);
+                let prefers_h264 = YtdlpVideoCodec::H264.matches(codec);
+                (prefers_codec, prefers_h264, candidate)
             })
         })
-        .max_by_key(|(prefers_h264, candidate)| (*prefers_h264, candidate.score))
-        .map(|(_, candidate)| candidate)
+        .filter(|(prefers_codec, _, _)| !keep_preferred_codec || *prefers_codec)
+        .max_by_key(|(prefers_codec, prefers_h264, candidate)| (*prefers_codec, *prefers_h264, candidate.score))
+        .map(|(_, _, candidate)| candidate)
 }
 
 fn select_aac_audio_format(value: &Value) -> Option<&Value> {
@@ -1105,7 +1112,7 @@ fn is_http_url(raw: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn cache_cast_resolution(raw_url: &str, streams: ResolvedCastStreams) {
+fn cache_cast_resolution(raw_url: &str, format: &YtdlpFormatSettings, streams: ResolvedCastStreams) {
     let Ok(mut cache) = YTDLP_CAST_RESOLUTION_CACHE
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
@@ -1116,13 +1123,14 @@ fn cache_cast_resolution(raw_url: &str, streams: ResolvedCastStreams) {
         raw_url.to_string(),
         CachedCastResolution {
             resolved_at: Instant::now(),
+            format: format.clone(),
             streams,
         },
     );
     cache.retain(|_, result| result.resolved_at.elapsed() <= YTDLP_RESOLUTION_CACHE_TTL);
 }
 
-fn cached_cast_resolution(raw_url: &str) -> Option<ResolvedCastStreams> {
+fn cached_cast_resolution(raw_url: &str, format: &YtdlpFormatSettings) -> Option<ResolvedCastStreams> {
     let mut cache = YTDLP_CAST_RESOLUTION_CACHE
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
@@ -1130,6 +1138,9 @@ fn cached_cast_resolution(raw_url: &str) -> Option<ResolvedCastStreams> {
     let result = cache.get(raw_url)?;
     if result.resolved_at.elapsed() > YTDLP_RESOLUTION_CACHE_TTL {
         cache.remove(raw_url);
+        return None;
+    }
+    if &result.format != format {
         return None;
     }
     Some(result.streams.clone())
@@ -1172,7 +1183,7 @@ fn redact_url(raw: &str) -> String {
 mod tests {
     use super::{
         cache_cast_resolution, cached_cast_resolution, format_candidate, select_candidates,
-        select_cast_streams, ResolvedCastStreams,
+        select_cast_streams, ResolvedCastStreams, YtdlpFormatSettings, YtdlpVideoCodec,
     };
     use serde_json::json;
 
@@ -1190,7 +1201,7 @@ mod tests {
             ]
         });
 
-        let streams = select_cast_streams(&value, 1080).expect("cast streams");
+        let streams = select_cast_streams(&value, &YtdlpFormatSettings::default()).expect("cast streams");
         assert!(matches!(
             streams,
             ResolvedCastStreams::Single { url, .. }
@@ -1211,11 +1222,56 @@ mod tests {
             ]
         });
 
-        let streams = select_cast_streams(&value, 1080).expect("cast streams");
+        let streams = select_cast_streams(&value, &YtdlpFormatSettings::default()).expect("cast streams");
         assert!(matches!(
             streams,
             ResolvedCastStreams::Single { url, .. }
                 if url == "https://example.com/h264"
+        ));
+    }
+
+    #[test]
+    fn cast_prefers_the_configured_codec_for_combined_streams() {
+        let value = json!({
+            "formats": [
+                { "url": "https://example.com/h264", "vcodec": "avc1.640028", "acodec": "mp4a.40.2", "height": 1080, "tbr": 5000 },
+                { "url": "https://example.com/h265", "vcodec": "hvc1.1.6.L120", "acodec": "mp4a.40.2", "height": 1080, "tbr": 2000 }
+            ]
+        });
+        let settings = YtdlpFormatSettings {
+            video_codec: YtdlpVideoCodec::H265,
+            ..YtdlpFormatSettings::default()
+        };
+
+        let streams = select_cast_streams(&value, &settings).expect("cast streams");
+        assert!(matches!(
+            streams,
+            ResolvedCastStreams::Single { url, .. }
+                if url == "https://example.com/h265"
+        ));
+    }
+
+    #[test]
+    fn cast_keeps_the_preferred_codec_when_only_separate_streams_are_available() {
+        let value = json!({
+            "requested_formats": [
+                { "url": "https://example.com/av1", "vcodec": "av01.0.08M.08", "acodec": "none", "height": 1080 },
+                { "url": "https://example.com/audio", "vcodec": "none", "acodec": "mp4a.40.2" }
+            ],
+            "formats": [
+                { "url": "https://example.com/h264", "vcodec": "avc1.640028", "acodec": "mp4a.40.2", "height": 1080 }
+            ]
+        });
+        let settings = YtdlpFormatSettings {
+            video_codec: YtdlpVideoCodec::Av1,
+            ..YtdlpFormatSettings::default()
+        };
+
+        let streams = select_cast_streams(&value, &settings).expect("cast streams");
+        assert!(matches!(
+            streams,
+            ResolvedCastStreams::VideoAudio { video_url, .. }
+                if video_url == "https://example.com/av1"
         ));
     }
 
@@ -1233,7 +1289,7 @@ mod tests {
             ]
         });
 
-        let streams = select_cast_streams(&value, 1080).expect("cast streams");
+        let streams = select_cast_streams(&value, &YtdlpFormatSettings::default()).expect("cast streams");
         assert!(matches!(
             streams,
             ResolvedCastStreams::VideoAudio { video_url, audio_url, .. }
@@ -1255,7 +1311,7 @@ mod tests {
             ]
         });
 
-        let streams = select_cast_streams(&value, 1080).expect("cast streams");
+        let streams = select_cast_streams(&value, &YtdlpFormatSettings::default()).expect("cast streams");
         assert!(matches!(
             streams,
             ResolvedCastStreams::VideoAudio {
@@ -1279,7 +1335,10 @@ mod tests {
             "http_headers": { "User-Agent": "test-agent" }
         });
 
-        let streams = select_cast_streams(&value, 2160).expect("cast streams");
+        let streams = select_cast_streams(&value, &YtdlpFormatSettings {
+            max_height: 2160,
+            ..YtdlpFormatSettings::default()
+        }).expect("cast streams");
         assert!(matches!(
             streams,
             ResolvedCastStreams::Single { url, headers }
@@ -1293,18 +1352,45 @@ mod tests {
         let raw_url = "https://example.com/watch/cache-test";
         cache_cast_resolution(
             raw_url,
+            &YtdlpFormatSettings::default(),
             ResolvedCastStreams::Single {
                 url: "https://cdn.example.com/stream".to_string(),
                 headers: vec![("User-Agent".to_string(), "test".to_string())],
             },
         );
 
-        let streams = cached_cast_resolution(raw_url).expect("cached streams");
+        let streams = cached_cast_resolution(raw_url, &YtdlpFormatSettings::default()).expect("cached streams");
         assert!(matches!(
             streams,
             ResolvedCastStreams::Single { url, headers, .. }
                 if url == "https://cdn.example.com/stream" && headers.len() == 1
         ));
+    }
+
+    #[test]
+    fn cast_cache_does_not_reuse_streams_for_different_format_preferences() {
+        let raw_url = "https://example.com/watch/format-cache-test";
+        let settings = YtdlpFormatSettings::default();
+        cache_cast_resolution(
+            raw_url,
+            &settings,
+            ResolvedCastStreams::Single {
+                url: "https://example.com/h264".to_string(),
+                headers: Vec::new(),
+            },
+        );
+
+        let changed_codec = YtdlpFormatSettings {
+            video_codec: YtdlpVideoCodec::Av1,
+            ..settings.clone()
+        };
+        let changed_resolution = YtdlpFormatSettings {
+            max_height: 720,
+            ..settings.clone()
+        };
+        assert!(cached_cast_resolution(raw_url, &changed_codec).is_none());
+        assert!(cached_cast_resolution(raw_url, &changed_resolution).is_none());
+        assert!(cached_cast_resolution(raw_url, &settings).is_some());
     }
 
     #[test]
