@@ -1,7 +1,7 @@
 use crate::store::storage_paths;
 use chrono::Utc;
 use log::{info, warn};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use uuid::Uuid;
 
 pub const MAX_PLAY_HISTORY: i64 = 100;
@@ -52,54 +52,46 @@ pub fn local_device_id(conn: &Connection) -> Result<String, String> {
 }
 
 pub(super) fn ensure_schema(conn: &mut Connection) -> Result<(), String> {
-    let version: i32 = conn
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    let version: i32 = tx
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .map_err(|e| e.to_string())?;
-    let is_brand_new_db = version == 0 && !has_known_media_tables(conn)?;
+    let is_brand_new_db = version == 0 && !has_known_media_tables(&tx)?;
 
-    if version == 2 {
-        migrate_schema_v2_to_v3(conn)?;
-        migrate_schema_v3_to_v4(conn)?;
-        migrate_schema_v4_to_v5(conn)?;
-        migrate_schema_v5_to_v6(conn)?;
-        conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
-            .map_err(|e| e.to_string())?;
-    } else if version == 3 {
-        migrate_schema_v3_to_v4(conn)?;
-        migrate_schema_v4_to_v5(conn)?;
-        migrate_schema_v5_to_v6(conn)?;
-        conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
-            .map_err(|e| e.to_string())?;
-    } else if version == 4 {
-        migrate_schema_v4_to_v5(conn)?;
-        migrate_schema_v5_to_v6(conn)?;
-        conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
-            .map_err(|e| e.to_string())?;
-    } else if version == 5 {
-        migrate_schema_v5_to_v6(conn)?;
-        conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
-            .map_err(|e| e.to_string())?;
-    } else if version != SCHEMA_VERSION {
-        warn!("media db schema version mismatch: found={version}, expected={SCHEMA_VERSION}");
-        if !is_brand_new_db {
-            return Err(format!(
-                "Unsupported media.db schema version {version}; refusing to rebuild an existing database"
-            ));
-        }
+    if is_brand_new_db {
         info!("media db: initializing new database");
-
-        let tx = conn.transaction().map_err(|e| e.to_string())?;
         reset_schema(&tx)?;
-        tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
-            .map_err(|e| e.to_string())?;
-        tx.commit().map_err(|e| e.to_string())?;
+    } else if !(2..=SCHEMA_VERSION).contains(&version) {
+        warn!("media db schema version mismatch: found={version}, expected={SCHEMA_VERSION}");
+        return Err(format!(
+            "Unsupported media.db schema version {version}; refusing to rebuild an existing database"
+        ));
+    } else {
+        if version < 3 {
+            migrate_schema_v2_to_v3(&tx)?;
+        }
+        if version < 4 {
+            migrate_schema_v3_to_v4(&tx)?;
+        }
+        if version < 5 {
+            migrate_schema_v4_to_v5(&tx)?;
+        }
+        if version < 6 {
+            migrate_schema_v5_to_v6(&tx)?;
+        }
     }
 
-    ensure_installation_state(conn, is_brand_new_db)?;
-    ensure_local_device_record(conn)?;
-    ensure_sync_state_rows(conn)?;
-    ensure_playlist_state(conn)?;
-    Ok(())
+    ensure_installation_state(&tx, is_brand_new_db)?;
+    ensure_local_device_record(&tx)?;
+    ensure_sync_state_rows(&tx)?;
+    ensure_playlist_state(&tx)?;
+    if version != SCHEMA_VERSION {
+        tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
+            .map_err(|e| e.to_string())?;
+    }
+    tx.commit().map_err(|e| e.to_string())
 }
 
 fn has_known_media_tables(conn: &Connection) -> Result<bool, String> {
@@ -297,28 +289,27 @@ fn reset_schema(conn: &Connection) -> Result<(), String> {
 }
 
 fn migrate_schema_v2_to_v3(conn: &Connection) -> Result<(), String> {
-    conn.execute_batch(
-        "BEGIN;
-         ALTER TABLE play_history
-         ADD COLUMN is_live_playback INTEGER NOT NULL DEFAULT 0 CHECK (is_live_playback IN (0, 1));
-         COMMIT;",
-    )
-    .map_err(|e| e.to_string())?;
+    if !table_has_column(conn, "play_history", "is_live_playback")? {
+        conn.execute_batch(
+            "ALTER TABLE play_history
+             ADD COLUMN is_live_playback INTEGER NOT NULL DEFAULT 0 CHECK (is_live_playback IN (0, 1));",
+        )
+        .map_err(|e| e.to_string())?;
+    }
     Ok(())
 }
 
-fn migrate_schema_v3_to_v4(conn: &mut Connection) -> Result<(), String> {
+fn migrate_schema_v3_to_v4(conn: &Connection) -> Result<(), String> {
     let now = now_millis();
-    let tx = conn.transaction().map_err(|e| e.to_string())?;
-    if !table_has_column(&tx, "playlist_entries", "title")? {
-        tx.execute("ALTER TABLE playlist_entries ADD COLUMN title TEXT", [])
+    if !table_has_column(conn, "playlist_entries", "title")? {
+        conn.execute("ALTER TABLE playlist_entries ADD COLUMN title TEXT", [])
             .map_err(|e| e.to_string())?;
     }
-    if !table_has_column(&tx, "playlist_entries", "artwork_ref")? {
-        tx.execute("ALTER TABLE playlist_entries ADD COLUMN artwork_ref TEXT", [])
+    if !table_has_column(conn, "playlist_entries", "artwork_ref")? {
+        conn.execute("ALTER TABLE playlist_entries ADD COLUMN artwork_ref TEXT", [])
             .map_err(|e| e.to_string())?;
     }
-    tx.execute_batch(
+    conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS playlists (
              id TEXT PRIMARY KEY,
              name TEXT NOT NULL,
@@ -347,22 +338,22 @@ fn migrate_schema_v3_to_v4(conn: &mut Connection) -> Result<(), String> {
          ON playlist_entries(playlist_id, path);",
     )
     .map_err(|e| e.to_string())?;
-    if !table_has_column(&tx, "playlists", "updated_at")? {
-        tx.execute(
+    if !table_has_column(conn, "playlists", "updated_at")? {
+        conn.execute(
             "ALTER TABLE playlists ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0",
             [],
         )
         .map_err(|e| e.to_string())?;
     }
-    if !table_has_column(&tx, "playlist_state", "updated_at")? {
-        tx.execute(
+    if !table_has_column(conn, "playlist_state", "updated_at")? {
+        conn.execute(
             "ALTER TABLE playlist_state ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0",
             [],
         )
         .map_err(|e| e.to_string())?;
     }
 
-    let has_default_entries: bool = tx
+    let has_default_entries: bool = conn
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM playlist_entries WHERE playlist_id = 'default')",
             [],
@@ -370,14 +361,14 @@ fn migrate_schema_v3_to_v4(conn: &mut Connection) -> Result<(), String> {
         )
         .map_err(|e| e.to_string())?;
     if has_default_entries {
-        let default_order_index: i64 = tx
+        let default_order_index: i64 = conn
             .query_row(
                 "SELECT COALESCE(MAX(order_index), -1) + 1 FROM playlists",
                 [],
                 |row| row.get(0),
             )
             .map_err(|e| e.to_string())?;
-        tx.execute(
+        conn.execute(
             "INSERT INTO playlists (
                  id, name, created_at, updated_at, order_index, revision, is_protected
              ) VALUES ('default', 'Playlist', ?1, ?1, ?2, 1, 0)
@@ -386,7 +377,7 @@ fn migrate_schema_v3_to_v4(conn: &mut Connection) -> Result<(), String> {
         )
         .map_err(|e| e.to_string())?;
     }
-    tx.execute(
+    conn.execute(
         "INSERT INTO playlist_state (
              singleton, collection_revision, loop_mode, sort_mode, is_loop_one, updated_at
          ) VALUES (1, 1, 'list', 'added', 0, ?1)
@@ -394,11 +385,10 @@ fn migrate_schema_v3_to_v4(conn: &mut Connection) -> Result<(), String> {
         [now],
     )
     .map_err(|e| e.to_string())?;
-    tx.commit().map_err(|e| e.to_string())?;
     Ok(())
 }
 
-fn migrate_schema_v4_to_v5(conn: &mut Connection) -> Result<(), String> {
+fn migrate_schema_v4_to_v5(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_playlist_entries_navigation_added
          ON playlist_entries(playlist_id, added_at DESC, order_index ASC);",
@@ -407,20 +397,19 @@ fn migrate_schema_v4_to_v5(conn: &mut Connection) -> Result<(), String> {
     Ok(())
 }
 
-fn migrate_schema_v5_to_v6(conn: &mut Connection) -> Result<(), String> {
-    let tx = conn.transaction().map_err(|e| e.to_string())?;
+fn migrate_schema_v5_to_v6(conn: &Connection) -> Result<(), String> {
     for (column, definition) in [
         ("selected_audio_track_id", "INTEGER CHECK (selected_audio_track_id > 0)"),
         ("selected_subtitle_track_id", "INTEGER CHECK (selected_subtitle_track_id >= 0)"),
         ("selected_audio_track_path", "TEXT"),
         ("selected_subtitle_track_path", "TEXT"),
     ] {
-        if !table_has_column(&tx, "play_history", column)? {
-            tx.execute_batch(&format!("ALTER TABLE play_history ADD COLUMN {column} {definition};"))
+        if !table_has_column(conn, "play_history", column)? {
+            conn.execute_batch(&format!("ALTER TABLE play_history ADD COLUMN {column} {definition};"))
                 .map_err(|e| e.to_string())?;
         }
     }
-    tx.commit().map_err(|e| e.to_string())
+    Ok(())
 }
 
 fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, String> {
@@ -628,6 +617,91 @@ mod tests {
         assert_eq!(row, (42.0, None, None, None, None));
         let version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
         assert_eq!(version, 6);
+    }
+
+    #[test]
+    fn schema_v2_migration_resumes_before_or_after_legacy_column_commit() {
+        for column_already_added in [false, true] {
+            let mut conn = memory_conn();
+            ensure_schema(&mut conn).unwrap();
+            let device = local_device_id(&conn).unwrap();
+            conn.execute_batch(
+                "ALTER TABLE play_history DROP COLUMN selected_audio_track_id;
+                 ALTER TABLE play_history DROP COLUMN selected_subtitle_track_id;
+                 ALTER TABLE play_history DROP COLUMN selected_audio_track_path;
+                 ALTER TABLE play_history DROP COLUMN selected_subtitle_track_path;
+                 INSERT INTO play_history (id, path, last_position, duration, last_played_at,
+                     created_at, updated_at, last_modified_by_device_id)
+                 VALUES ('history', 'video', 42, 120, 1, 1, 1, 'device');
+                 PRAGMA user_version = 2;",
+            ).unwrap();
+            if !column_already_added {
+                conn.execute_batch("ALTER TABLE play_history DROP COLUMN is_live_playback;").unwrap();
+            }
+
+            ensure_schema(&mut conn).expect("resume v2 upgrade");
+
+            assert_eq!(local_device_id(&conn).unwrap(), device);
+            assert!(table_has_column(&conn, "play_history", "is_live_playback").unwrap());
+            assert!(table_has_column(&conn, "play_history", "selected_audio_track_id").unwrap());
+            let (position, version): (f64, i32) = conn.query_row(
+                "SELECT last_position, (SELECT user_version FROM pragma_user_version)
+                 FROM play_history WHERE id = 'history'",
+                [], |row| Ok((row.get(0)?, row.get(1)?)),
+            ).unwrap();
+            assert_eq!(position, 42.0);
+            assert_eq!(version, SCHEMA_VERSION);
+        }
+    }
+
+    #[test]
+    fn failed_upgrade_rolls_back_schema_and_version_together() {
+        let mut conn = memory_conn();
+        ensure_schema(&mut conn).unwrap();
+        let device = local_device_id(&conn).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE play_history DROP COLUMN selected_audio_track_id;
+             ALTER TABLE play_history DROP COLUMN selected_subtitle_track_id;
+             ALTER TABLE play_history DROP COLUMN selected_audio_track_path;
+             ALTER TABLE play_history DROP COLUMN selected_subtitle_track_path;
+             PRAGMA user_version = 5;
+             CREATE TRIGGER fail_device_refresh BEFORE UPDATE ON sync_devices BEGIN
+                 SELECT RAISE(ABORT, 'simulated initialization failure');
+             END;",
+        ).unwrap();
+
+        let error = ensure_schema(&mut conn).expect_err("injected failure should abort upgrade");
+
+        assert!(error.contains("simulated initialization failure"));
+        assert!(!table_has_column(&conn, "play_history", "selected_audio_track_id").unwrap());
+        let version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
+        assert_eq!(version, 5);
+        assert_eq!(local_device_id(&conn).unwrap(), device);
+
+        conn.execute_batch("DROP TRIGGER fail_device_refresh;").unwrap();
+        ensure_schema(&mut conn).expect("retry rolled-back upgrade");
+        assert!(table_has_column(&conn, "play_history", "selected_audio_track_id").unwrap());
+    }
+
+    #[test]
+    fn concurrent_initializers_preserve_one_installation_identity() {
+        let path = std::env::temp_dir().join(format!("soia-db-init-{}.db", new_uuid()));
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let workers = (0..2).map(|_| {
+            let path = path.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                let mut conn = Connection::open(path).unwrap();
+                conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+                barrier.wait();
+                ensure_schema(&mut conn).expect("initialize database concurrently");
+                local_device_id(&conn).unwrap()
+            })
+        }).collect::<Vec<_>>();
+        let identities = workers.into_iter().map(|worker| worker.join().unwrap()).collect::<Vec<_>>();
+
+        assert_eq!(identities[0], identities[1]);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
