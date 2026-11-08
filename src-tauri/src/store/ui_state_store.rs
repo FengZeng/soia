@@ -13,16 +13,6 @@ fn ui_state_cache() -> &'static Mutex<Option<UiState>> {
     UI_STATE_CACHE.get_or_init(|| Mutex::new(None))
 }
 
-fn cached_ui_state() -> Option<UiState> {
-    ui_state_cache().lock().ok().and_then(|cache| cache.clone())
-}
-
-fn store_ui_state_cache(state: &UiState) {
-    if let Ok(mut cache) = ui_state_cache().lock() {
-        *cache = Some(strip_playlist(state));
-    }
-}
-
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct UiState {
@@ -345,51 +335,66 @@ fn playlist_state_from_ui(state: &UiState) -> Option<playlist_store::PlaylistPer
     })
 }
 
-fn load_state_from_disk(path: &Path, legacy_path: &Path) -> Result<UiState, String> {
-    if let Some(state) = cached_ui_state() {
-        return Ok(state);
+fn load_state_from_disk(
+    path: &Path,
+    legacy_path: &Path,
+    cache: &Option<UiState>,
+) -> Result<UiState, String> {
+    if let Some(state) = cache {
+        return Ok(state.clone());
     }
 
-    if path.exists() {
+    if path.try_exists().map_err(|error| error.to_string())? {
         info!("Loading UI state from {}", path.display());
-        let state: UiState = json_io::read_json_or_default(path)?;
-        store_ui_state_cache(&state);
-        return Ok(state);
+        return json_io::read_json_or_default(path);
     }
 
-    if legacy_path.exists() {
+    if legacy_path.try_exists().map_err(|error| error.to_string())? {
         info!("Loading UI state from {}", legacy_path.display());
-        let legacy_state: UiState = json_io::read_json_or_default(legacy_path)?;
-        json_io::write_json(path, &strip_playlist(&legacy_state))?;
-        store_ui_state_cache(&legacy_state);
-        return Ok(legacy_state);
+        return json_io::read_json_or_default(legacy_path);
     }
 
-    let default_state = UiState::default();
-    store_ui_state_cache(&default_state);
-    Ok(default_state)
+    Ok(UiState::default())
+}
+
+fn load_state_with_migration(
+    path: &Path,
+    legacy_path: &Path,
+    cache: &mut Option<UiState>,
+    migrate: impl FnOnce(&playlist_store::PlaylistPersistenceState) -> Result<(), String>,
+) -> Result<UiState, String> {
+    let mut state = load_state_from_disk(path, legacy_path, cache)?;
+    let needs_file_migration = !path.try_exists().map_err(|error| error.to_string())?
+        && legacy_path.try_exists().map_err(|error| error.to_string())?;
+    let mut imported_playlists = false;
+    if let Some(legacy_playlist_state) = playlist_state_from_ui(&state) {
+        migrate(&legacy_playlist_state)?;
+        state = strip_playlist(&state);
+        imported_playlists = true;
+    }
+    // Preserve both the disk source and the uncached state until SQLite import
+    // and JSON replacement succeed, so failures can be retried in this process.
+    if imported_playlists || needs_file_migration {
+        json_io::write_json(path, &state)?;
+    }
+    *cache = Some(state.clone());
+    Ok(state)
 }
 
 pub fn load_ui_state(app: &tauri::AppHandle) -> Result<UiState, String> {
     let path = ui_state_file_path(app)?;
     let legacy_path = legacy_ui_state_file_path(app)?;
-    let mut state = load_state_from_disk(&path, &legacy_path)?;
-
-    if let Some(legacy_playlist_state) = playlist_state_from_ui(&state) {
-        playlist_store::migrate_legacy_state(app, &legacy_playlist_state)?;
-        state = strip_playlist(&state);
-        if path.exists() {
-            json_io::write_json(&path, &state)?;
-        }
-    }
-    store_ui_state_cache(&state);
-    Ok(state)
+    let mut cache = ui_state_cache().lock().map_err(|error| error.to_string())?;
+    load_state_with_migration(&path, &legacy_path, &mut cache, |state| {
+        playlist_store::migrate_legacy_state(app, state)
+    })
 }
 
 pub fn load_setting_value(app: &tauri::AppHandle, label: &str) -> Result<Option<String>, String> {
     let path = ui_state_file_path(app)?;
     let legacy_path = legacy_ui_state_file_path(app)?;
-    let state = load_state_from_disk(&path, &legacy_path)?;
+    let cache = ui_state_cache().lock().map_err(|error| error.to_string())?;
+    let state = load_state_from_disk(&path, &legacy_path, &cache)?;
 
     let value = state
         .settings
@@ -444,11 +449,19 @@ pub(crate) fn load_ytdl_video_codec(app: &tauri::AppHandle) -> crate::ytdlp::Ytd
 pub fn save_ui_state(app: &tauri::AppHandle, state: UiState) -> Result<(), String> {
     let path = ui_state_file_path(app)?;
     let legacy_path = legacy_ui_state_file_path(app)?;
+    let mut cache = ui_state_cache().lock().map_err(|error| error.to_string())?;
     let state = strip_playlist(&state);
-    let existing = load_state_from_disk(&path, &legacy_path)?;
+    let existing = load_state_with_migration(&path, &legacy_path, &mut cache, |state| {
+        playlist_store::migrate_legacy_state(app, state)
+    })?;
     let merged = existing.merge(state);
-    json_io::write_json(&path, &merged)?;
-    store_ui_state_cache(&merged);
+    if let Err(error) = json_io::write_json(&path, &merged) {
+        // A directory sync can fail after replacement; reload from disk rather
+        // than allowing a later patch to merge against a stale cached value.
+        *cache = None;
+        return Err(error);
+    }
+    *cache = Some(merged);
     Ok(())
 }
 
@@ -459,6 +472,7 @@ pub fn save_audio_settings(
     save_ui_state(
         app,
         UiState {
+            active_panel: None,
             audio: Some(settings.normalized()),
             ..UiState::default()
         },
@@ -468,6 +482,7 @@ pub fn save_audio_settings(
 pub fn reset_ui_state(app: &tauri::AppHandle) -> Result<(), String> {
     let path = ui_state_file_path(app)?;
     let legacy_path = legacy_ui_state_file_path(app)?;
+    let mut cache = ui_state_cache().lock().map_err(|error| error.to_string())?;
 
     if path.exists() {
         fs::remove_file(&path).map_err(|e| e.to_string())?;
@@ -476,9 +491,7 @@ pub fn reset_ui_state(app: &tauri::AppHandle) -> Result<(), String> {
         fs::remove_file(&legacy_path).map_err(|e| e.to_string())?;
     }
 
-    if let Ok(mut cache) = ui_state_cache().lock() {
-        *cache = Some(UiState::default());
-    }
+    *cache = Some(UiState::default());
     Ok(())
 }
 
@@ -486,6 +499,125 @@ pub fn reset_ui_state(app: &tauri::AppHandle) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct TestDirectory(PathBuf);
+
+    impl TestDirectory {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("soia-ui-state-{}", uuid::Uuid::new_v4()));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn state_with_legacy_playlist() -> UiState {
+        serde_json::from_value(serde_json::json!({
+            "activePanel": "network",
+            "settings": { "groups": [{
+                "title": "General",
+                "items": [{ "label": "SOIA_LOG_LEVEL", "value": "Debug" }],
+            }] },
+            "playlists": [{
+                "id": "legacy-list",
+                "name": "Saved videos",
+                "entries": [{ "path": "/video.mp4", "addedAt": 123 }],
+                "createdAt": 100,
+            }],
+        })).unwrap()
+    }
+
+    #[test]
+    fn setting_reads_and_failed_imports_preserve_legacy_playlist_for_retry() {
+        let directory = TestDirectory::new();
+        let path = directory.0.join(STATE_FILE_NAME);
+        let legacy_path = directory.0.join(LEGACY_STATE_FILE_NAME);
+        json_io::write_json(&legacy_path, &state_with_legacy_playlist()).unwrap();
+        let original = fs::read(&legacy_path).unwrap();
+        let mut cache = None;
+
+        // Settings can be read before load_ui_state during startup. This must
+        // not create a stripped state.json or cache away the migration source.
+        let settings_read = load_state_from_disk(&path, &legacy_path, &cache).unwrap();
+        assert!(settings_read.settings.is_some());
+        assert!(!path.exists());
+        assert!(cache.is_none());
+
+        let failed = load_state_with_migration(&path, &legacy_path, &mut cache, |_| {
+            Err("injected database failure".into())
+        });
+        assert!(failed.is_err());
+        assert!(cache.is_none());
+        assert!(!path.exists());
+        assert_eq!(fs::read(&legacy_path).unwrap(), original);
+
+        let restored = load_state_with_migration(&path, &legacy_path, &mut cache, |state| {
+            assert_eq!(state.playlists.len(), 1);
+            assert_eq!(state.playlists[0].id, "legacy-list");
+            assert_eq!(state.playlists[0].entries[0].path, "/video.mp4");
+            Ok(())
+        }).unwrap();
+        assert!(restored.playlists.is_none());
+        assert_eq!(restored.active_panel.as_deref(), Some("network"));
+        assert!(cache.as_ref().unwrap().playlists.is_none());
+        let persisted: UiState = json_io::read_json_or_default(&path).unwrap();
+        assert!(persisted.playlists.is_none());
+        assert!(persisted.settings.is_some());
+        assert_eq!(fs::read(&legacy_path).unwrap(), original);
+    }
+
+    #[test]
+    fn failed_import_from_current_file_can_retry_after_restart() {
+        let directory = TestDirectory::new();
+        let path = directory.0.join(STATE_FILE_NAME);
+        let legacy_path = directory.0.join(LEGACY_STATE_FILE_NAME);
+        json_io::write_json(&path, &state_with_legacy_playlist()).unwrap();
+        let original = fs::read(&path).unwrap();
+
+        let result = load_state_with_migration(&path, &legacy_path, &mut None, |_| {
+            Err("injected database failure".into())
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(&path).unwrap(), original);
+
+        let mut restarted_cache = None;
+        load_state_with_migration(&path, &legacy_path, &mut restarted_cache, |state| {
+            assert_eq!(state.playlists[0].name, "Saved videos");
+            Ok(())
+        }).unwrap();
+        let persisted: UiState = json_io::read_json_or_default(&path).unwrap();
+        assert!(persisted.playlists.is_none());
+    }
+
+    #[test]
+    fn failed_json_replacement_keeps_migration_source_uncached() {
+        let directory = TestDirectory::new();
+        let path = directory.0.join(STATE_FILE_NAME);
+        let legacy_path = directory.0.join(LEGACY_STATE_FILE_NAME);
+        json_io::write_json(&legacy_path, &state_with_legacy_playlist()).unwrap();
+        let original = fs::read(&legacy_path).unwrap();
+        let mut cache = None;
+
+        let result = load_state_with_migration(&path, &legacy_path, &mut cache, |_| {
+            fs::create_dir(&path).unwrap();
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert!(cache.is_none());
+        assert_eq!(fs::read(&legacy_path).unwrap(), original);
+
+        fs::remove_dir(&path).unwrap();
+        load_state_with_migration(&path, &legacy_path, &mut cache, |state| {
+            assert_eq!(state.playlists[0].entries.len(), 1);
+            Ok(())
+        }).unwrap();
+        assert!(cache.as_ref().unwrap().playlists.is_none());
+    }
 
     #[test]
     fn settings_default_marker_survives_json_round_trip() {
