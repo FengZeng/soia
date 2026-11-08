@@ -87,7 +87,7 @@ pub(super) fn save_to_connection(
     }
     let (id_column, path_column) = kind.columns();
     let now = media_db::now_millis();
-    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
     // Ordinary history/progress upserts omit these columns, so stale UI snapshots
     // cannot erase a selection made through Desktop or WebSocket controls.
     tx.execute(

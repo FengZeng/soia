@@ -565,6 +565,7 @@ pub fn run() {
     let mut builder = tauri::Builder::default()
         .manage(OpenFileState::default())
         .setup(|app| {
+            store::media_db::initialize_db(app.handle())?;
             #[cfg(desktop)]
             app.handle()
                 .plugin(tauri_plugin_updater::Builder::new().build())?;

@@ -112,7 +112,7 @@ pub fn factory_reset(app: &tauri::AppHandle) -> Result<(), String> {
         )
         .map_err(|e| e.to_string())?;
 
-    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
     tx.execute("DELETE FROM sync_tombstones", [])
         .map_err(|e| e.to_string())?;
     tx.execute("DELETE FROM sync_state", [])

@@ -1,7 +1,8 @@
 use crate::store::storage_paths;
 use chrono::Utc;
 use log::{info, warn};
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
+use std::path::Path;
 use uuid::Uuid;
 
 pub const MAX_PLAY_HISTORY: i64 = 100;
@@ -29,17 +30,40 @@ pub fn normalize_uuid_or_new(value: &str) -> String {
         .unwrap_or_else(|_| new_uuid())
 }
 
+pub fn initialize_db(app: &tauri::AppHandle) -> Result<(), String> {
+    let path = storage_paths::media_db_path(app)?;
+    initialize_db_at(&path)
+}
+
+fn initialize_db_at(path: &Path) -> Result<(), String> {
+    let mut conn = Connection::open(path).map_err(|e| e.to_string())?;
+    configure_connection(&conn)?;
+    conn.execute_batch("PRAGMA journal_mode = WAL;")
+        .map_err(|e| e.to_string())?;
+    ensure_schema(&mut conn)
+}
+
 pub fn open_db(app: &tauri::AppHandle) -> Result<Connection, String> {
     let path = storage_paths::media_db_path(app)?;
-    let mut conn = Connection::open(path).map_err(|e| e.to_string())?;
-    conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
-         PRAGMA foreign_keys = ON;
-         PRAGMA synchronous = NORMAL;",
+    open_db_at(&path)
+}
+
+fn open_db_at(path: &Path) -> Result<Connection, String> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(|e| e.to_string())?;
-    ensure_schema(&mut conn)?;
+    configure_connection(&conn)?;
     Ok(conn)
+}
+
+fn configure_connection(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(
+        "PRAGMA foreign_keys = ON;
+         PRAGMA synchronous = NORMAL;",
+    )
+    .map_err(|e| e.to_string())
 }
 
 pub fn local_device_id(conn: &Connection) -> Result<String, String> {
@@ -701,6 +725,28 @@ mod tests {
         let identities = workers.into_iter().map(|worker| worker.join().unwrap()).collect::<Vec<_>>();
 
         assert_eq!(identities[0], identities[1]);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn ordinary_reads_do_not_write_or_wait_for_an_active_writer() {
+        let path = std::env::temp_dir().join(format!("soia-db-read-{}.db", new_uuid()));
+        initialize_db_at(&path).unwrap();
+        let mut writer = open_db_at(&path).unwrap();
+        let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+        tx.execute("UPDATE playlist_state SET collection_revision = 2 WHERE singleton = 1", []).unwrap();
+
+        let reader = open_db_at(&path).expect("open reader while writer holds database lock");
+        let revision: i64 = reader.query_row(
+            "SELECT collection_revision FROM playlist_state WHERE singleton = 1", [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(revision, 1);
+        let changes: i64 = reader.query_row("SELECT total_changes()", [], |row| row.get(0)).unwrap();
+        assert_eq!(changes, 0);
+
+        tx.commit().unwrap();
+        drop(reader);
+        drop(writer);
         std::fs::remove_file(path).unwrap();
     }
 

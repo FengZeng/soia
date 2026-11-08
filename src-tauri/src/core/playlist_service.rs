@@ -1,6 +1,6 @@
 use crate::store::media_db;
 use crate::protocol::{PlaylistLoopModeDto, PlaylistSnapshotDto, PlaylistSortModeDto, PlaylistSummaryDto};
-use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use std::collections::HashSet;
 use std::sync::Mutex;
 use tokio::sync::watch;
@@ -221,7 +221,7 @@ impl PlaylistService {
     ) -> Result<PlaylistSummary, String> {
         let _guard = self.mutation_lock.lock().map_err(|error| error.to_string())?;
         let mut conn = media_db::open_db(app)?;
-        let tx = conn.transaction().map_err(|error| error.to_string())?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|error| error.to_string())?;
         let summary = create_playlist_in_transaction(&tx, name)?;
         bump_collection_revision(&tx)?;
         tx.commit().map_err(|error| error.to_string())?;
@@ -236,7 +236,7 @@ impl PlaylistService {
     ) -> Result<PlaylistSummary, String> {
         let _guard = self.mutation_lock.lock().map_err(|error| error.to_string())?;
         let mut conn = media_db::open_db(app)?;
-        let tx = conn.transaction().map_err(|error| error.to_string())?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|error| error.to_string())?;
         require_collection_revision(&tx, expected_collection_revision)?;
         let summary = create_playlist_in_transaction(&tx, name)?;
         bump_collection_revision(&tx)?;
@@ -273,7 +273,7 @@ impl PlaylistService {
     ) -> Result<PlaylistSummary, String> {
         let _guard = self.mutation_lock.lock().map_err(|error| error.to_string())?;
         let mut conn = media_db::open_db(app)?;
-        let tx = conn.transaction().map_err(|error| error.to_string())?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|error| error.to_string())?;
         let summary = create_playlist_in_transaction(&tx, &prepared.name)?;
         insert_prepared_entries(&tx, &summary.id, &prepared.entries)?;
         bump_playlist_revision(&tx, &summary.id)?;
@@ -298,7 +298,7 @@ impl PlaylistService {
     ) -> Result<(), String> {
         let _guard = self.mutation_lock.lock().map_err(|error| error.to_string())?;
         let mut conn = media_db::open_db(app)?;
-        let tx = conn.transaction().map_err(|error| error.to_string())?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|error| error.to_string())?;
         delete_playlist_in_transaction(&tx, playlist_id, expected_revision)?;
         tx.commit().map_err(|error| error.to_string())
     }
@@ -312,7 +312,7 @@ impl PlaylistService {
     ) -> Result<(), String> {
         let _guard = self.mutation_lock.lock().map_err(|error| error.to_string())?;
         let mut conn = media_db::open_db(app)?;
-        let tx = conn.transaction().map_err(|error| error.to_string())?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|error| error.to_string())?;
         require_collection_revision(&tx, expected_collection_revision)?;
         delete_playlist_in_transaction(&tx, playlist_id, expected_playlist_revision)?;
         tx.commit().map_err(|error| error.to_string())
@@ -327,7 +327,7 @@ impl PlaylistService {
     ) -> Result<PlaylistSummary, String> {
         let _guard = self.mutation_lock.lock().map_err(|error| error.to_string())?;
         let mut conn = media_db::open_db(app)?;
-        let tx = conn.transaction().map_err(|error| error.to_string())?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|error| error.to_string())?;
         let playlist_id = require_playlist_revision(&tx, playlist_id, expected_revision)?;
         let entry_ids = entry_ids
             .iter()
@@ -360,7 +360,7 @@ impl PlaylistService {
     ) -> Result<(), String> {
         let _guard = self.mutation_lock.lock().map_err(|error| error.to_string())?;
         let mut conn = media_db::open_db(app)?;
-        let tx = conn.transaction().map_err(|error| error.to_string())?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|error| error.to_string())?;
         require_collection_revision(&tx, expected_collection_revision)?;
         let current_ids = playlist_ids_in_order(&tx)?;
         if playlist_ids.len() != current_ids.len()
@@ -390,7 +390,7 @@ impl PlaylistService {
     ) -> Result<(), String> {
         let _guard = self.mutation_lock.lock().map_err(|error| error.to_string())?;
         let mut conn = media_db::open_db(app)?;
-        let tx = conn.transaction().map_err(|error| error.to_string())?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|error| error.to_string())?;
         if let Some(playback_playlist_id) = playback_playlist_id {
             if let Some(playlist_id) = playback_playlist_id {
                 let playlist_id = normalized_id(playlist_id)?;
@@ -430,7 +430,7 @@ impl PlaylistService {
     ) -> Result<PlaylistSummary, String> {
         let _guard = self.mutation_lock.lock().map_err(|error| error.to_string())?;
         let mut conn = media_db::open_db(app)?;
-        let tx = conn.transaction().map_err(|error| error.to_string())?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|error| error.to_string())?;
         rename_playlist_in_transaction(&tx, playlist_id, name, expected_revision)?;
         let summary = playlist_summary_in_transaction(&tx, playlist_id)?;
         tx.commit().map_err(|error| error.to_string())?;
@@ -446,7 +446,7 @@ impl PlaylistService {
     ) -> Result<PlaylistSummary, String> {
         let _guard = self.mutation_lock.lock().map_err(|error| error.to_string())?;
         let mut conn = media_db::open_db(app)?;
-        let tx = conn.transaction().map_err(|error| error.to_string())?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|error| error.to_string())?;
         add_entries_in_transaction(&tx, playlist_id, entries, expected_revision)?;
         let summary = playlist_summary_in_transaction(&tx, playlist_id)?;
         tx.commit().map_err(|error| error.to_string())?;
@@ -462,7 +462,7 @@ impl PlaylistService {
     ) -> Result<PlaylistSummary, String> {
         let _guard = self.mutation_lock.lock().map_err(|error| error.to_string())?;
         let mut conn = media_db::open_db(app)?;
-        let tx = conn.transaction().map_err(|error| error.to_string())?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|error| error.to_string())?;
         remove_entry_in_transaction(&tx, playlist_id, entry_id, expected_revision)?;
         let summary = playlist_summary_in_transaction(&tx, playlist_id)?;
         tx.commit().map_err(|error| error.to_string())?;
@@ -477,7 +477,7 @@ impl PlaylistService {
     ) -> Result<PlaylistSummary, String> {
         let _guard = self.mutation_lock.lock().map_err(|error| error.to_string())?;
         let mut conn = media_db::open_db(app)?;
-        let tx = conn.transaction().map_err(|error| error.to_string())?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|error| error.to_string())?;
         clear_entries_in_transaction(&tx, playlist_id, expected_revision)?;
         let summary = playlist_summary_in_transaction(&tx, playlist_id)?;
         tx.commit().map_err(|error| error.to_string())?;
@@ -493,7 +493,7 @@ impl PlaylistService {
     ) -> Result<PlaylistSummary, String> {
         let _guard = self.mutation_lock.lock().map_err(|error| error.to_string())?;
         let mut conn = media_db::open_db(app)?;
-        let tx = conn.transaction().map_err(|error| error.to_string())?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|error| error.to_string())?;
         reorder_entries_in_transaction(&tx, playlist_id, entry_ids, expected_revision)?;
         let summary = playlist_summary_in_transaction(&tx, playlist_id)?;
         tx.commit().map_err(|error| error.to_string())?;
@@ -510,7 +510,7 @@ impl PlaylistService {
     ) -> Result<PlaylistSummary, String> {
         let _guard = self.mutation_lock.lock().map_err(|error| error.to_string())?;
         let mut conn = media_db::open_db(app)?;
-        let tx = conn.transaction().map_err(|error| error.to_string())?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|error| error.to_string())?;
         move_entry_in_transaction(&tx, playlist_id, entry_id, target_index, expected_revision)?;
         let summary = playlist_summary_in_transaction(&tx, playlist_id)?;
         tx.commit().map_err(|error| error.to_string())?;

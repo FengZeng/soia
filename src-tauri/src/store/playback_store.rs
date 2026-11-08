@@ -482,7 +482,7 @@ pub fn save_play_history(
     let mut conn = media_db::open_db(app)?;
     let device_id = media_db::local_device_id(&conn)?;
     let now = media_db::now_millis();
-    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
 
     upsert_play_history_entries(&tx, &entries, &device_id, now)?;
     delete_play_history_except(&tx, &entries, &device_id, now)?;
@@ -501,7 +501,7 @@ pub fn save_play_history_entry(
     let mut conn = media_db::open_db(app)?;
     let device_id = media_db::local_device_id(&conn)?;
     let now = media_db::now_millis();
-    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
 
     upsert_play_history_entries(&tx, &[entry], &device_id, now)?;
     trim_play_history(&tx, &device_id, now)?;
@@ -519,7 +519,7 @@ pub fn save_play_history_progress_entry(
     let mut conn = media_db::open_db(app)?;
     let device_id = media_db::local_device_id(&conn)?;
     let now = media_db::now_millis();
-    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
 
     upsert_play_history_progress_entry(&tx, &entry, &device_id, now)?;
     trim_play_history(&tx, &device_id, now)?;

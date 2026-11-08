@@ -33,7 +33,7 @@ pub fn migrate_legacy_state(
     state: &PlaylistPersistenceState,
 ) -> Result<(), String> {
     let mut conn = media_db::open_db(app)?;
-    let tx = conn.transaction().map_err(|error| error.to_string())?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|error| error.to_string())?;
     import_legacy_state(&tx, state)?;
     tx.commit().map_err(|error| error.to_string())
 }
