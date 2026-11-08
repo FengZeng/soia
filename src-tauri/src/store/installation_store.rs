@@ -101,6 +101,21 @@ pub fn mark_daily_update_check_success(app: &tauri::AppHandle) -> Result<(), Str
 
 pub fn factory_reset(app: &tauri::AppHandle) -> Result<(), String> {
     let mut conn = media_db::open_db(app)?;
+    reset_database(&mut conn)?;
+
+    crate::store::ui_state_store::reset_ui_state(app)?;
+    crate::store::network_connection_store::clear_network_connections(app)?;
+
+    let thumbnails_dir = storage_paths::thumbnails_dir(app)?;
+    if thumbnails_dir.exists() {
+        fs::remove_dir_all(&thumbnails_dir).map_err(|e| e.to_string())?;
+    }
+    fs::create_dir_all(&thumbnails_dir).map_err(|e| e.to_string())?;
+
+    Ok(())
+}
+
+fn reset_database(conn: &mut rusqlite::Connection) -> Result<(), String> {
     let now = media_db::now_millis();
     let (install_id, device_id, install_id_updated_at): (String, String, i64) = conn
         .query_row(
@@ -118,6 +133,10 @@ pub fn factory_reset(app: &tauri::AppHandle) -> Result<(), String> {
     tx.execute("DELETE FROM sync_state", [])
         .map_err(|e| e.to_string())?;
     tx.execute("DELETE FROM playlist_entries", [])
+        .map_err(|e| e.to_string())?;
+    tx.execute("DELETE FROM playlist_state", [])
+        .map_err(|e| e.to_string())?;
+    tx.execute("DELETE FROM playlists", [])
         .map_err(|e| e.to_string())?;
     tx.execute("DELETE FROM play_history", [])
         .map_err(|e| e.to_string())?;
@@ -180,16 +199,21 @@ pub fn factory_reset(app: &tauri::AppHandle) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     }
 
+    tx.execute(
+        "INSERT INTO playlists (id, name, created_at, updated_at, order_index, is_protected)
+         VALUES (?1, 'Favorites', ?2, ?2, 0, 1)",
+        params![crate::store::playlist_store::FAVORITES_PLAYLIST_ID, now],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.execute(
+        "INSERT INTO playlist_state (
+             singleton, collection_revision, playback_playlist_id, loop_mode, sort_mode,
+             is_loop_one, updated_at
+         ) VALUES (1, 1, NULL, 'list', 'added', 0, ?1)",
+        [now],
+    )
+    .map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
-
-    crate::store::ui_state_store::reset_ui_state(app)?;
-    crate::store::network_connection_store::clear_network_connections(app)?;
-
-    let thumbnails_dir = storage_paths::thumbnails_dir(app)?;
-    if thumbnails_dir.exists() {
-        fs::remove_dir_all(&thumbnails_dir).map_err(|e| e.to_string())?;
-    }
-    fs::create_dir_all(&thumbnails_dir).map_err(|e| e.to_string())?;
 
     Ok(())
 }
@@ -255,4 +279,59 @@ fn read_installation_state(conn: &rusqlite::Connection) -> Result<InstallationSt
         },
     )
     .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn factory_reset_clears_playlists_and_preferences_but_preserves_identity() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        media_db::ensure_schema(&mut conn).unwrap();
+        let identity: (String, String, i64) = conn.query_row(
+            "SELECT install_id, device_id, install_id_updated_at FROM app_installation_state",
+            [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).unwrap();
+        conn.execute_batch(
+            "INSERT INTO playlists (id, name, created_at, updated_at, order_index)
+             VALUES ('custom', 'Movies', 1, 1, 0);
+             INSERT INTO playlists (id, name, created_at, updated_at, order_index, is_protected)
+             VALUES ('favorites', 'Favorites', 1, 1, 1, 1);
+             UPDATE playlist_state SET playback_playlist_id = 'custom',
+                 loop_mode = 'shuffle', sort_mode = 'name', is_loop_one = 1,
+                 collection_revision = 9;
+             INSERT INTO playlist_entries (id, playlist_id, path, order_index, added_at,
+                 created_at, updated_at, last_modified_by_device_id)
+             VALUES ('entry', 'custom', 'video', 0, 1, 1, 1, 'device');
+             INSERT INTO play_history (id, path, last_played_at, created_at, updated_at,
+                 last_modified_by_device_id) VALUES ('history', 'video', 1, 1, 1, 'device');"
+        ).unwrap();
+
+        reset_database(&mut conn).unwrap();
+        reset_database(&mut conn).unwrap();
+        for table in ["playlist_entries", "play_history", "sync_tombstones"] {
+            let count: i64 = conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get(0)).unwrap();
+            assert_eq!(count, 0, "{table} must be cleared");
+        }
+        let playlists: (i64, String, String, bool) = conn.query_row(
+            "SELECT COUNT(*), id, name, is_protected FROM playlists", [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        ).unwrap();
+        assert_eq!(playlists, (1, "favorites".into(), "Favorites".into(), true));
+        let preferences: (i64, Option<String>, String, String, i64) = conn.query_row(
+            "SELECT collection_revision, playback_playlist_id, loop_mode, sort_mode,
+                 is_loop_one FROM playlist_state WHERE singleton = 1",
+            [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+        ).unwrap();
+        assert_eq!(preferences, (1, None, "list".into(), "added".into(), 0));
+        let after: (String, String, i64) = conn.query_row(
+            "SELECT install_id, device_id, install_id_updated_at FROM app_installation_state",
+            [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).unwrap();
+        assert_eq!(after, identity);
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM sync_devices WHERE is_current = 1", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM sync_state", [], |row| row.get::<_, i64>(0)).unwrap(), 3);
+    }
 }
