@@ -246,11 +246,10 @@ async fn handle_websocket_text(
             let app_state: tauri::State<'_, AppState> = state.app_handle.state();
             let result = (|| {
                 let page = app_state.playlist_service.list_entries(&state.app_handle, &request.playlist_id, request.offset, request.limit)?;
-                let summary = app_state.playlist_service.get_summary(&state.app_handle, &request.playlist_id)?
-                    .ok_or_else(|| "playlist not found".to_string())?;
                 Ok::<_, String>(PlaylistEntriesPageDto {
-                    playlist_id: summary.id,
-                    playlist_revision: summary.revision.max(0) as u64,
+                    playlist_id: page.playlist_id,
+                    playlist_revision: u64::try_from(page.playlist_revision)
+                        .map_err(|_| "invalid negative playlist revision".to_string())?,
                     total: page.total,
                     offset: page.offset,
                     entries: page.entries.into_iter().map(|entry| PlaylistEntryDto {

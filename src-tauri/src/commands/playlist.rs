@@ -110,13 +110,9 @@ pub(crate) fn get_playlist_entries_page(
         request.offset,
         request.limit,
     )?;
-    let summary = state
-        .playlist_service
-        .get_summary(&app, &request.playlist_id)?
-        .ok_or_else(|| "playlist not found".to_string())?;
     Ok(PlaylistEntriesPageDto {
-        playlist_id: summary.id,
-        playlist_revision: non_negative_revision(summary.revision)?,
+        playlist_id: page.playlist_id,
+        playlist_revision: non_negative_revision(page.playlist_revision)?,
         total: page.total,
         offset: page.offset,
         entries: page.entries.iter().map(to_entry_dto).collect(),

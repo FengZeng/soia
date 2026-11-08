@@ -33,6 +33,8 @@ pub(crate) struct PlaylistEntry {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PlaylistEntryPage {
+    pub playlist_id: String,
+    pub playlist_revision: i64,
     pub entries: Vec<PlaylistEntry>,
     pub total: i64,
     pub offset: u32,
@@ -126,8 +128,8 @@ impl PlaylistService {
         offset: u32,
         limit: u32,
     ) -> Result<PlaylistEntryPage, String> {
-        let conn = media_db::open_db(app)?;
-        list_entries_from_connection(&conn, playlist_id, offset, limit)
+        let mut conn = media_db::open_db(app)?;
+        list_entries_from_connection(&mut conn, playlist_id, offset, limit)
     }
 
     pub(crate) fn get_summary(
@@ -143,36 +145,8 @@ impl PlaylistService {
         &self,
         app: &tauri::AppHandle,
     ) -> Result<PlaylistSnapshotDto, String> {
-        let conn = media_db::open_db(app)?;
-        let (collection_revision, playback_playlist_id, loop_mode, sort_mode, is_loop_one):
-            (i64, Option<String>, String, String, i64) = conn
-            .query_row(
-                "SELECT collection_revision, playback_playlist_id, loop_mode, sort_mode, is_loop_one
-                 FROM playlist_state WHERE singleton = 1",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
-            )
-            .map_err(|error| error.to_string())?;
-        Ok(PlaylistSnapshotDto {
-            collection_revision: u64::try_from(collection_revision)
-                .map_err(|_| "invalid negative collection revision".to_string())?,
-            playlists: list_summaries_from_connection(&conn)?
-                .iter()
-                .map(playlist_summary_to_dto)
-                .collect(),
-            playback_playlist_id,
-            loop_mode: if loop_mode == "shuffle" {
-                PlaylistLoopModeDto::Shuffle
-            } else {
-                PlaylistLoopModeDto::List
-            },
-            sort_mode: if sort_mode == "added" {
-                PlaylistSortModeDto::Added
-            } else {
-                PlaylistSortModeDto::Name
-            },
-            is_loop_one: is_loop_one != 0,
-        })
+        let mut conn = media_db::open_db(app)?;
+        snapshot_from_connection(&mut conn)
     }
 
     pub(crate) fn get_entry(
@@ -518,6 +492,46 @@ impl PlaylistService {
     }
 }
 
+fn snapshot_from_connection(conn: &mut Connection) -> Result<PlaylistSnapshotDto, String> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)
+        .map_err(|error| error.to_string())?;
+    let snapshot = snapshot_in_transaction(&tx)?;
+    tx.commit().map_err(|error| error.to_string())?;
+    Ok(snapshot)
+}
+
+fn snapshot_in_transaction(tx: &Transaction<'_>) -> Result<PlaylistSnapshotDto, String> {
+    let (collection_revision, playback_playlist_id, loop_mode, sort_mode, is_loop_one):
+        (i64, Option<String>, String, String, i64) = tx
+        .query_row(
+            "SELECT collection_revision, playback_playlist_id, loop_mode, sort_mode, is_loop_one
+             FROM playlist_state WHERE singleton = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(PlaylistSnapshotDto {
+        collection_revision: u64::try_from(collection_revision)
+            .map_err(|_| "invalid negative collection revision".to_string())?,
+        playlists: list_summaries_from_connection(tx)?
+            .iter()
+            .map(playlist_summary_to_dto)
+            .collect(),
+        playback_playlist_id,
+        loop_mode: if loop_mode == "shuffle" {
+            PlaylistLoopModeDto::Shuffle
+        } else {
+            PlaylistLoopModeDto::List
+        },
+        sort_mode: if sort_mode == "added" {
+            PlaylistSortModeDto::Added
+        } else {
+            PlaylistSortModeDto::Name
+        },
+        is_loop_one: is_loop_one != 0,
+    })
+}
+
 fn list_summaries_from_connection(conn: &Connection) -> Result<Vec<PlaylistSummary>, String> {
     let mut statement = conn
         .prepare(
@@ -569,7 +583,20 @@ fn playlist_summary_to_dto(summary: &PlaylistSummary) -> PlaylistSummaryDto {
 }
 
 fn list_entries_from_connection(
-    conn: &Connection,
+    conn: &mut Connection,
+    playlist_id: &str,
+    offset: u32,
+    limit: u32,
+) -> Result<PlaylistEntryPage, String> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)
+        .map_err(|error| error.to_string())?;
+    let page = list_entries_in_transaction(&tx, playlist_id, offset, limit)?;
+    tx.commit().map_err(|error| error.to_string())?;
+    Ok(page)
+}
+
+fn list_entries_in_transaction(
+    tx: &Transaction<'_>,
     playlist_id: &str,
     offset: u32,
     limit: u32,
@@ -577,14 +604,20 @@ fn list_entries_from_connection(
     let playlist_id = normalized_id(playlist_id)?;
     let limit = i64::from(limit.clamp(1, MAX_ENTRY_PAGE_SIZE));
     let offset = i64::from(offset);
-    let total = conn
+    let (playlist_revision, total) = tx
         .query_row(
-            "SELECT COUNT(*) FROM playlist_entries WHERE playlist_id = ?1",
+            "SELECT p.revision, COUNT(e.id)
+             FROM playlists p
+             LEFT JOIN playlist_entries e ON e.playlist_id = p.id
+             WHERE p.id = ?1
+             GROUP BY p.id",
             [&playlist_id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
-        .map_err(|error| error.to_string())?;
-    let mut statement = conn
+        .optional()
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "playlist not found".to_string())?;
+    let mut statement = tx
         .prepare(
             "SELECT id, path, title, artwork_ref, added_at, order_index, record_version
              FROM playlist_entries
@@ -594,7 +627,7 @@ fn list_entries_from_connection(
         )
         .map_err(|error| error.to_string())?;
     let entries = statement
-        .query_map(params![playlist_id, limit, offset], |row| {
+        .query_map(params![&playlist_id, limit, offset], |row| {
             Ok(PlaylistEntry {
                 id: row.get(0)?,
                 path: row.get(1)?,
@@ -608,7 +641,7 @@ fn list_entries_from_connection(
         .map_err(|error| error.to_string())?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| error.to_string())?;
-    Ok(PlaylistEntryPage { entries, total, offset: offset as u32 })
+    Ok(PlaylistEntryPage { playlist_id, playlist_revision, entries, total, offset: offset as u32 })
 }
 
 fn resolve_navigation_from_connection(
@@ -1340,6 +1373,11 @@ mod tests {
 
     fn connection() -> Connection {
         let conn = Connection::open_in_memory().expect("open in-memory db");
+        create_test_schema(&conn);
+        conn
+    }
+
+    fn create_test_schema(conn: &Connection) {
         conn.execute_batch(
             "CREATE TABLE playlists (
                  id TEXT PRIMARY KEY, name TEXT NOT NULL, created_at INTEGER NOT NULL,
@@ -1365,7 +1403,28 @@ mod tests {
              ) VALUES (1, 1, NULL, 'list', 'added', 0, 0);",
         )
         .expect("create playlist tables");
-        conn
+    }
+
+    struct TemporaryDatabase(std::path::PathBuf);
+
+    impl TemporaryDatabase {
+        fn new() -> Self {
+            let directory = std::env::temp_dir().join(format!("soia-playlist-{}", media_db::new_uuid()));
+            std::fs::create_dir(&directory).expect("create temporary database directory");
+            Self(directory)
+        }
+
+        fn open(&self) -> Connection {
+            let conn = Connection::open(self.0.join("media.db")).expect("open temporary database");
+            conn.execute_batch("PRAGMA journal_mode = WAL;").expect("enable WAL");
+            conn
+        }
+    }
+
+    impl Drop for TemporaryDatabase {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 
     #[test]
@@ -1402,7 +1461,9 @@ mod tests {
         bump_collection_revision(&tx).expect("bump collection revision");
         tx.commit().expect("commit import");
 
-        let page = list_entries_from_connection(&conn, &summary.id, 1, 1).expect("read page");
+        let page = list_entries_from_connection(&mut conn, &summary.id, 1, 1).expect("read page");
+        assert_eq!(page.playlist_id, summary.id);
+        assert_eq!(page.playlist_revision, 2);
         assert_eq!(page.total, 2);
         assert_eq!(page.entries.len(), 1);
         assert_eq!(page.entries[0].path, "https://example.test/two");
@@ -1410,6 +1471,70 @@ mod tests {
         assert_eq!(summaries[0].name, "IPTV");
         assert_eq!(summaries[0].entry_count, 2);
         assert_eq!(summaries[0].revision, 2);
+    }
+
+    #[test]
+    fn wal_read_snapshot_preserves_page_and_collection_during_concurrent_mutation() {
+        let database = TemporaryDatabase::new();
+        let mut reader = database.open();
+        create_test_schema(&reader);
+        let mut writer = database.open();
+        let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate).expect("begin setup");
+        let summary = create_playlist_in_transaction(&tx, "Original").expect("create playlist");
+        add_entries_in_transaction(
+            &tx,
+            &summary.id,
+            &[
+                PreparedPlaylistEntry { path: "/one.mp4".to_string(), ..Default::default() },
+                PreparedPlaylistEntry { path: "/two.mp4".to_string(), ..Default::default() },
+            ],
+            1,
+        ).expect("add initial entries");
+        tx.commit().expect("commit setup");
+
+        let read_tx = reader.transaction_with_behavior(TransactionBehavior::Deferred).expect("begin snapshot");
+        let collection_revision: i64 = read_tx.query_row(
+            "SELECT collection_revision FROM playlist_state WHERE singleton = 1", [], |row| row.get(0),
+        ).expect("establish read snapshot");
+        assert_eq!(collection_revision, 2);
+        let playlist_id = summary.id.clone();
+        std::thread::spawn(move || {
+            let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate).expect("begin concurrent write");
+            clear_entries_in_transaction(&tx, &playlist_id, 2).expect("clear entries");
+            rename_playlist_in_transaction(&tx, &playlist_id, "Updated", 3).expect("rename playlist");
+            tx.commit().expect("commit while reader snapshot remains open");
+        }).join().expect("join concurrent writer");
+
+        let page = list_entries_in_transaction(&read_tx, &summary.id, 0, 200).expect("read original page");
+        assert_eq!(page.playlist_id, summary.id);
+        assert_eq!(page.playlist_revision, 2);
+        assert_eq!(page.total, 2);
+        assert_eq!(page.entries.len(), 2);
+        assert_eq!(page.entries[0].path, "/one.mp4");
+        let snapshot = snapshot_in_transaction(&read_tx).expect("read original collection");
+        assert_eq!(snapshot.collection_revision, 2);
+        assert_eq!(snapshot.playlists[0].name, "Original");
+        assert_eq!(snapshot.playlists[0].revision, 2);
+        assert_eq!(snapshot.playlists[0].entry_count, 2);
+        read_tx.commit().expect("finish read snapshot");
+
+        let page = list_entries_from_connection(&mut reader, &summary.id, 0, 200).expect("read updated page");
+        assert_eq!(page.playlist_revision, 4);
+        assert_eq!(page.total, 0);
+        assert!(page.entries.is_empty());
+        let snapshot = snapshot_from_connection(&mut reader).expect("read updated collection");
+        assert_eq!(snapshot.collection_revision, 4);
+        assert_eq!(snapshot.playlists[0].name, "Updated");
+        assert_eq!(snapshot.playlists[0].revision, 4);
+        assert_eq!(snapshot.playlists[0].entry_count, 0);
+    }
+
+    #[test]
+    fn page_read_rejects_a_missing_playlist() {
+        let mut conn = connection();
+        let error = list_entries_from_connection(&mut conn, "missing", 0, 200)
+            .expect_err("missing playlist has no revision");
+        assert_eq!(error, "playlist not found");
     }
 
     #[test]
@@ -1454,7 +1579,7 @@ mod tests {
         .expect("add entries");
         tx.commit().expect("commit entries");
 
-        let entries = list_entries_from_connection(&conn, &summary.id, 0, 10).expect("read entries");
+        let entries = list_entries_from_connection(&mut conn, &summary.id, 0, 10).expect("read entries");
         let reordered = vec![
             entries.entries[2].id.clone(),
             entries.entries[0].id.clone(),
@@ -1464,7 +1589,7 @@ mod tests {
         reorder_entries_in_transaction(&tx, &summary.id, &reordered, 2).expect("reorder entries");
         tx.commit().expect("commit reorder");
 
-        let entries = list_entries_from_connection(&conn, &summary.id, 0, 10).expect("read reordered entries");
+        let entries = list_entries_from_connection(&mut conn, &summary.id, 0, 10).expect("read reordered entries");
         assert_eq!(
             entries.entries.iter().map(|entry| entry.path.as_str()).collect::<Vec<_>>(),
             vec!["three", "one", "two"]
@@ -1473,7 +1598,7 @@ mod tests {
         remove_entry_in_transaction(&tx, &summary.id, &reordered[1], 3).expect("remove entry");
         tx.commit().expect("commit remove");
 
-        let entries = list_entries_from_connection(&conn, &summary.id, 0, 10).expect("read compacted entries");
+        let entries = list_entries_from_connection(&mut conn, &summary.id, 0, 10).expect("read compacted entries");
         assert_eq!(entries.entries.len(), 2);
         assert_eq!(entries.entries[0].order_index, 0);
         assert_eq!(entries.entries[1].order_index, 1);
@@ -1481,7 +1606,7 @@ mod tests {
         move_entry_in_transaction(&tx, &summary.id, &entries.entries[1].id, 0, 4)
             .expect("move entry");
         tx.commit().expect("commit move");
-        let entries = list_entries_from_connection(&conn, &summary.id, 0, 10).expect("read moved entries");
+        let entries = list_entries_from_connection(&mut conn, &summary.id, 0, 10).expect("read moved entries");
         assert_eq!(entries.entries[0].path, "two");
         let tx = conn.transaction().expect("begin stale rename");
         let error = rename_playlist_in_transaction(&tx, &summary.id, "Renamed", 4)
