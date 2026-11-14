@@ -6,7 +6,7 @@ use std::path::Path;
 use uuid::Uuid;
 
 pub const MAX_PLAY_HISTORY: i64 = 100;
-const SCHEMA_VERSION: i32 = 6;
+const SCHEMA_VERSION: i32 = 7;
 
 pub fn now_millis() -> i64 {
     Utc::now().timestamp_millis()
@@ -104,6 +104,9 @@ pub(super) fn ensure_schema(conn: &mut Connection) -> Result<(), String> {
         }
         if version < 6 {
             migrate_schema_v5_to_v6(&tx)?;
+        }
+        if version < 7 {
+            migrate_schema_v6_to_v7(&tx)?;
         }
     }
 
@@ -227,14 +230,8 @@ fn reset_schema(conn: &Connection) -> Result<(), String> {
              UNIQUE(playlist_id, order_index)
          ) STRICT;
 
-         CREATE INDEX idx_playlist_entries_order
-         ON playlist_entries(playlist_id, order_index ASC);
-
          CREATE INDEX idx_playlist_entries_navigation_added
          ON playlist_entries(playlist_id, added_at DESC, order_index ASC);
-
-         CREATE INDEX idx_playlist_entries_key
-         ON playlist_entries(playlist_id, path);
 
          CREATE INDEX idx_playlist_entries_sync
          ON playlist_entries(sync_status, updated_at ASC);
@@ -434,6 +431,14 @@ fn migrate_schema_v5_to_v6(conn: &Connection) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn migrate_schema_v6_to_v7(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(
+        "DROP INDEX IF EXISTS idx_playlist_entries_key;
+         DROP INDEX IF EXISTS idx_playlist_entries_order;",
+    )
+    .map_err(|e| e.to_string())
 }
 
 fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, String> {
@@ -640,7 +645,7 @@ mod tests {
         ).unwrap();
         assert_eq!(row, (42.0, None, None, None, None));
         let version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
-        assert_eq!(version, 6);
+        assert_eq!(version, SCHEMA_VERSION);
     }
 
     #[test]
@@ -748,6 +753,51 @@ mod tests {
         drop(reader);
         drop(writer);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn schema_v7_removes_duplicate_indexes_and_preserves_unique_constraints() {
+        for upgrading in [false, true] {
+            let mut conn = memory_conn();
+            ensure_schema(&mut conn).unwrap();
+            let device = local_device_id(&conn).unwrap();
+            conn.execute_batch(
+                "INSERT INTO playlists (id, name, created_at, updated_at, order_index)
+                 VALUES ('playlist', 'Playlist', 1, 1, 0);
+                 INSERT INTO playlist_entries (id, playlist_id, path, order_index, added_at,
+                     created_at, updated_at, last_modified_by_device_id)
+                 VALUES ('entry', 'playlist', 'video', 0, 1, 1, 1, 'device');",
+            ).unwrap();
+            if upgrading {
+                conn.execute_batch(
+                    "CREATE INDEX idx_playlist_entries_key ON playlist_entries(playlist_id, path);
+                     CREATE INDEX idx_playlist_entries_order ON playlist_entries(playlist_id, order_index ASC);
+                     PRAGMA user_version = 6;",
+                ).unwrap();
+                ensure_schema(&mut conn).expect("upgrade v6 database");
+            }
+
+            let duplicate_indexes: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index'
+                 AND name IN ('idx_playlist_entries_key', 'idx_playlist_entries_order')",
+                [], |row| row.get(0),
+            ).unwrap();
+            assert_eq!(duplicate_indexes, 0);
+            assert_eq!(local_device_id(&conn).unwrap(), device);
+            let path: String = conn.query_row(
+                "SELECT path FROM playlist_entries WHERE id = 'entry'", [], |row| row.get(0),
+            ).unwrap();
+            assert_eq!(path, "video");
+            for (id, path, order) in [("same-path", "video", 1), ("same-order", "other", 0)] {
+                let error = conn.execute(
+                    "INSERT INTO playlist_entries (id, playlist_id, path, order_index, added_at,
+                         created_at, updated_at, last_modified_by_device_id)
+                     VALUES (?1, 'playlist', ?2, ?3, 1, 1, 1, 'device')",
+                    params![id, path, order],
+                ).expect_err("unique indexes must remain enforced");
+                assert_eq!(error.sqlite_error_code(), Some(rusqlite::ErrorCode::ConstraintViolation));
+            }
+        }
     }
 
     #[test]
