@@ -9,6 +9,7 @@ export type PlaylistEntry = {
 export type Playlist = {
     id: string;
     coreRevision?: number;
+    entryCount?: number;
     name: string;
     entries: PlaylistEntry[];
     createdAt: number;

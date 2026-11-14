@@ -34,7 +34,8 @@ export const useAppBootstrap = (coreClient: CoreClient) => {
     const speed = usePlaybackSpeed(coreClient);
     const adjustments = usePlaybackAdjustments();
     const subtitleAppearance = useSubtitleAppearance();
-    const playlistState = usePlaylistState();
+    const isPlaylistOpen = ref(false);
+    const playlistState = usePlaylistState(isPlaylistOpen);
 
     const {
         playlists,
@@ -47,7 +48,6 @@ export const useAppBootstrap = (coreClient: CoreClient) => {
         orderedPlaylist,
     } = playlistState;
     const isInfoOpen = ref(false);
-    const isPlaylistOpen = ref(false);
     const activePanel = ref<SideActionId>("home");
     const clearConfirmTarget = ref<ClearConfirmTarget>(null);
 

@@ -25,6 +25,7 @@ const props = defineProps<{
     entries: PlaylistDrawerEntry[];
     currentUrl: string;
     isReady: boolean;
+    loadError?: boolean;
     loopMode: PlaylistLoopMode;
     sortMode: PlaylistSortMode;
     isLoopOne: boolean;
@@ -32,6 +33,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
     (e: "close"): void;
+    (e: "retry"): void;
     (e: "play", entry: PlaylistEntry): void;
     (e: "add"): void;
     (e: "toggle-loop"): void;
@@ -66,6 +68,9 @@ const hasInitializedEditDraftById = ref<Record<string, boolean>>({});
 const contentRef = ref<HTMLElement | null>(null);
 let scrollSyncTimer: number | null = null;
 let isRestoringScroll = false;
+let scrollRestoreGeneration = 0;
+let renderedScrollPlaylistId: string | null = null;
+let hasRestoredScrollView = false;
 let activeDragPointerId: number | null = null;
 let pointerDragStartX = 0;
 let pointerDragStartY = 0;
@@ -115,7 +120,7 @@ const titleLabel = computed(() =>
 
 const metaLabel = computed(() =>
     isInPlaylist.value
-        ? `${playlistItems.value.length} items`
+        ? `${props.playlists.find((item) => item.id === props.activePlaylistId)?.entryCount ?? playlistItems.value.length} items`
         : `${playlistCollections.value.length} playlists`,
 );
 
@@ -472,24 +477,28 @@ const emitScrollPosition = (playlistId: string | null, scrollTop: number) => {
     emit("scroll-position-change", playlistId, normalizeScrollTop(scrollTop));
 };
 
-const flushScrollPosition = (playlistId: string | null = props.activePlaylistId) => {
+const flushScrollPosition = () => {
     if (scrollSyncTimer) {
         window.clearTimeout(scrollSyncTimer);
         scrollSyncTimer = null;
     }
     const container = contentRef.value;
-    if (!container) return;
-    emitScrollPosition(playlistId, container.scrollTop);
+    if (!container || !hasRestoredScrollView || isRestoringScroll) return;
+    emitScrollPosition(renderedScrollPlaylistId, container.scrollTop);
 };
 
 const restoreScrollPosition = async (playlistId: string | null) => {
-    if (!props.open) return;
+    const generation = ++scrollRestoreGeneration;
+    isRestoringScroll = true;
     await nextTick();
+    if (generation !== scrollRestoreGeneration || !props.open || !props.isReady || props.loadError) return;
     const container = contentRef.value;
     if (!container) return;
-    isRestoringScroll = true;
     container.scrollTop = getSavedScrollTop(playlistId);
     window.setTimeout(() => {
+        if (generation !== scrollRestoreGeneration) return;
+        renderedScrollPlaylistId = playlistId;
+        hasRestoredScrollView = true;
         isRestoringScroll = false;
     }, 0);
 };
@@ -527,34 +536,15 @@ watch(
 );
 
 watch(
-    () => props.open,
-    (isOpen, wasOpen) => {
-        if (!isOpen) {
-            if (wasOpen) {
-                flushScrollPosition();
-            }
-            return;
-        }
-        void restoreScrollPosition(props.activePlaylistId);
+    () => [props.open, props.activePlaylistId, props.isReady, props.loadError] as const,
+    ([isOpen, playlistId, isReady, loadError]) => {
+        // Capture the previous rendered view before replacing it with a skeleton.
+        flushScrollPosition();
+        hasRestoredScrollView = false;
+        scrollRestoreGeneration += 1;
+        if (isOpen && isReady && !loadError) void restoreScrollPosition(playlistId);
     },
-);
-
-watch(
-    () => props.activePlaylistId,
-    (nextPlaylistId, previousPlaylistId) => {
-        if (!props.open) return;
-        if (nextPlaylistId === previousPlaylistId) return;
-        flushScrollPosition(previousPlaylistId ?? null);
-        void restoreScrollPosition(nextPlaylistId);
-    },
-);
-
-watch(
-    () => props.isReady,
-    (isReady) => {
-        if (!isReady || !props.open) return;
-        void restoreScrollPosition(props.activePlaylistId);
-    },
+    { immediate: true },
 );
 
 watch(
@@ -568,6 +558,7 @@ watch(
 
 onUnmounted(() => {
     flushScrollPosition();
+    scrollRestoreGeneration += 1;
     stopResizing();
     window.removeEventListener("resize", handleWindowResize);
     window.removeEventListener("pointerdown", closeMenuByOutsidePointer);
@@ -778,7 +769,11 @@ watch(
                 class="playlist-drawer__content"
                 @scroll.passive="onContentScroll"
             >
-                <div v-if="!props.isReady" class="playlist-drawer__skeleton">
+                <div v-if="props.loadError" class="playlist-drawer__empty">
+                    Could not load playlist.
+                    <button type="button" class="playlist-drawer__tool" @click="emit('retry')">Retry</button>
+                </div>
+                <div v-else-if="!props.isReady" class="playlist-drawer__skeleton">
                     <div class="playlist-drawer__skeleton-row"></div>
                     <div class="playlist-drawer__skeleton-row"></div>
                     <div class="playlist-drawer__skeleton-row"></div>
@@ -882,7 +877,7 @@ watch(
                                 </div>
                             </div>
                             <div class="playlist-drawer__playlist-meta">
-                                {{ item.entries.length }} items
+                                {{ item.entryCount ?? item.entries.length }} items
                             </div>
                         </div>
                     </transition-group>

@@ -1,4 +1,4 @@
-import { computed, onUnmounted, ref } from "vue";
+import { computed, onUnmounted, ref, watch, type Ref } from "vue";
 import { tauriPlaylistClient } from "../core-client/tauriPlaylistClient";
 import {
     FAVORITES_PLAYLIST_ID,
@@ -11,6 +11,8 @@ import {
 } from "../types/playlist";
 import { getPathDisplayName } from "../utils/getPathDisplayName";
 import { createPlaylistReaderController } from "../features/playlist/playlistReaderController";
+import { createPlaylistEntryCache } from "../features/playlist/playlistEntryCache";
+import type { PlaylistSnapshotDto } from "../core-client/generated/PlaylistSnapshotDto";
 
 type PersistedPlaylistState = {
     activePlaylistId?: string | null;
@@ -40,6 +42,7 @@ const createFavoritesPlaylist = (): Playlist => ({
     id: FAVORITES_PLAYLIST_ID,
     name: FAVORITES_PLAYLIST_NAME,
     entries: [],
+    entryCount: 0,
     createdAt: 0,
 });
 
@@ -124,15 +127,22 @@ const sortEntries = (
     return list;
 };
 
-export const usePlaylistState = () => {
+export const usePlaylistState = (isDrawerOpen: Readonly<Ref<boolean>>) => {
     const playlists = ref<Playlist[]>([createFavoritesPlaylist()]);
     const activePlaylistId = ref<string | null>(null);
     const loopMode = ref<PlaylistLoopMode>("list");
     const sortMode = ref<PlaylistSortMode>("added");
     const isLoopOne = ref(false);
     const collectionRevision = ref(0);
+    const isLoadingEntries = ref(false);
+    const entryLoadError = ref(false);
     let unsubscribeFromCore: (() => void) | null = null;
+    let refreshPromise: Promise<void> | null = null;
+    let refreshRequested = false;
+    let entryLoadGeneration = 0;
+    let disposed = false;
     const playlistReader = createPlaylistReaderController(tauriPlaylistClient);
+    const entryCache = createPlaylistEntryCache(playlistReader);
 
     const activePlaylist = computed<Playlist | null>(
         () =>
@@ -173,7 +183,7 @@ export const usePlaylistState = () => {
             type: "addEntries", playlistId, entries: additions,
             expectedPlaylistRevision: target.coreRevision,
         });
-        await loadFromCore();
+        await refreshAfterMutation();
     };
 
     const addEntryToPlaylist = async (
@@ -191,7 +201,7 @@ export const usePlaylistState = () => {
             entries: [{ playbackKey: path, title: item.title?.trim() || null, artworkRef: item.iconUrl?.trim() || null }],
             expectedPlaylistRevision: target.coreRevision,
         });
-        await loadFromCore();
+        await refreshAfterMutation();
     };
 
     const addToFavorites = async (item: CreatePlaylistEntryInput) => {
@@ -252,7 +262,7 @@ export const usePlaylistState = () => {
                 playlistId,
             });
         }
-        await loadFromCore();
+        await refreshAfterMutation();
         return playlistId;
     };
 
@@ -295,36 +305,111 @@ export const usePlaylistState = () => {
         syncSelectionAfterMutation();
     };
 
-    const loadFromCore = async () => {
-        const snapshot = await playlistReader.getSnapshot();
-        const summaries = snapshot.playlists;
+    const applySnapshot = (snapshot: PlaylistSnapshotDto) => {
+        if (disposed || snapshot.collectionRevision < collectionRevision.value) return;
+        entryCache.updateSummaries(snapshot.playlists);
+        const previous = new Map(playlists.value.map((item) => [item.id, item]));
+        playlists.value = snapshot.playlists.map((summary) => ({
+            id: summary.id,
+            coreRevision: summary.revision,
+            name: summary.name,
+            entryCount: summary.entryCount,
+            entries: previous.get(summary.id)?.coreRevision === summary.revision
+                && previous.get(summary.id)?.entryCount === summary.entryCount
+                ? previous.get(summary.id)!.entries : [],
+            createdAt: summary.createdAt,
+        }));
         loopMode.value = snapshot.loopMode === "shuffle" ? "shuffle" : "list";
         sortMode.value = snapshot.sortMode === "added" ? "added" : "name";
         isLoopOne.value = snapshot.isLoopOne;
         collectionRevision.value = snapshot.collectionRevision;
-        const loaded = await Promise.all(summaries.map(async (summary) => {
-            const entries = [] as PlaylistEntry[];
-            for (let offset = 0; offset < summary.entryCount; offset += 200) {
-                const page = await playlistReader.getEntriesPage(summary.id, offset, 200);
-                entries.push(...page.entries.map((entry) => ({
-                    coreEntryId: entry.id, path: entry.playbackKey, title: entry.title ?? undefined,
-                    iconUrl: entry.artworkRef ?? undefined, addedAt: entry.addedAt,
-                })));
-            }
-            return { id: summary.id, coreRevision: summary.revision, name: summary.name, entries, createdAt: summary.createdAt };
-        }));
-        playlists.value = loaded;
         syncSelectionAfterMutation();
-        if (!unsubscribeFromCore) {
-            unsubscribeFromCore = playlistReader.subscribe(() => {
-                void loadFromCore();
-            });
+    };
+
+    const refreshSummaries = (): Promise<void> => {
+        if (disposed) return Promise.resolve();
+        if (refreshPromise) return refreshPromise;
+        const refresh = Promise.resolve().then(async () => {
+            do {
+                refreshRequested = false;
+                const snapshot = await playlistReader.getSnapshot();
+                if (!disposed && !refreshRequested) applySnapshot(snapshot);
+            } while (refreshRequested && !disposed);
+        });
+        refreshPromise = refresh;
+        void refresh.finally(() => {
+            if (refreshPromise === refresh) {
+                refreshPromise = null;
+                if (refreshRequested && !disposed) void loadFromCore().catch(() => {});
+            }
+        }).catch(() => {});
+        return refresh;
+    };
+
+    const loadActiveEntries = async () => {
+        const playlistId = activePlaylistId.value;
+        const generation = ++entryLoadGeneration;
+        const isWanted = () => !disposed && isDrawerOpen.value && activePlaylistId.value === playlistId;
+        entryLoadError.value = false;
+        isLoadingEntries.value = !!playlistId && isWanted() && entryCache.peek(playlistId) === undefined;
+        if (!playlistId || !isWanted()) return;
+        try {
+            // Retry once if an edit committed between the summary and a page read.
+            for (let attempt = 0; attempt < 2 && isWanted(); attempt += 1) {
+                const entries = await entryCache.load(playlistId, isWanted);
+                if (!isWanted() || generation !== entryLoadGeneration) return;
+                if (entries && entryCache.peek(playlistId) === entries) {
+                    const target = findPlaylistById(playlistId);
+                    if (target && target.entries.length === 0 && entries.length > 0) {
+                        target.entries = entries.map((entry) => ({
+                            coreEntryId: entry.id, path: entry.playbackKey,
+                            title: entry.title ?? undefined, iconUrl: entry.artworkRef ?? undefined,
+                            addedAt: entry.addedAt,
+                        }));
+                    }
+                    return;
+                }
+                refreshRequested = true;
+                await refreshSummaries();
+            }
+            if (generation === entryLoadGeneration && isWanted()) entryLoadError.value = true;
+        } catch {
+            if (generation === entryLoadGeneration && isWanted()) entryLoadError.value = true;
+        } finally {
+            if (generation === entryLoadGeneration) isLoadingEntries.value = false;
         }
     };
 
+    const loadFromCore = async () => {
+        if (!unsubscribeFromCore && !disposed) {
+            unsubscribeFromCore = playlistReader.subscribe(() => {
+                // Publications from concurrent adapters can arrive out of order.
+                // Refresh only summaries, and coalesce events received in flight.
+                refreshRequested = true;
+                void loadFromCore().catch(() => {
+                    if (!disposed && isDrawerOpen.value && activePlaylistId.value) entryLoadError.value = true;
+                });
+            });
+        }
+        await refreshSummaries();
+        await loadActiveEntries();
+    };
+
+    const refreshAfterMutation = async () => {
+        refreshRequested = true;
+        await loadFromCore();
+    };
+
+    watch([activePlaylistId, isDrawerOpen], () => {
+        void loadActiveEntries();
+    });
+
     onUnmounted(() => {
+        disposed = true;
+        entryLoadGeneration += 1;
         unsubscribeFromCore?.();
         playlistReader.dispose();
+        entryCache.dispose();
         unsubscribeFromCore = null;
     });
 
@@ -342,14 +427,14 @@ export const usePlaylistState = () => {
         const target = activePlaylist.value;
         if (!target?.coreRevision) return;
         await tauriPlaylistClient.mutate({ type: "clear", playlistId: target.id, expectedPlaylistRevision: target.coreRevision });
-        await loadFromCore();
+        await refreshAfterMutation();
     };
 
     const removeFromActivePlaylist = async (entry: PlaylistEntry) => {
         const target = activePlaylist.value;
         if (!target?.coreRevision || !entry.coreEntryId) return;
         await tauriPlaylistClient.mutate({ type: "removeEntries", playlistId: target.id, entryIds: [entry.coreEntryId], expectedPlaylistRevision: target.coreRevision });
-        await loadFromCore();
+        await refreshAfterMutation();
     };
 
     const renamePlaylist = async (playlistId: string, name: string) => {
@@ -358,14 +443,14 @@ export const usePlaylistState = () => {
         const normalizedName = name.trim();
         if (!normalizedName) return;
         await tauriPlaylistClient.mutate({ type: "rename", playlistId, name: normalizedName, expectedPlaylistRevision: target.coreRevision });
-        await loadFromCore();
+        await refreshAfterMutation();
     };
 
     const deletePlaylist = async (playlistId: string) => {
         const target = findPlaylistById(playlistId);
         if (isFavoritesPlaylist(playlistId) || !target?.coreRevision) return;
         await tauriPlaylistClient.mutate({ type: "delete", playlistId, expectedPlaylistRevision: target.coreRevision, expectedCollectionRevision: collectionRevision.value });
-        await loadFromCore();
+        await refreshAfterMutation();
     };
 
     const movePlaylist = async (fromPlaylistId: string, toPlaylistId: string) => {
@@ -389,7 +474,7 @@ export const usePlaylistState = () => {
             playlistIds: nextPlaylists.map((item) => item.id),
             expectedCollectionRevision: collectionRevision.value,
         });
-        await loadFromCore();
+        await refreshAfterMutation();
     };
 
     const enterPlaylist = (playlistId: string) => {
@@ -409,19 +494,19 @@ export const usePlaylistState = () => {
     const cycleSortMode = async () => {
         const next = sortMode.value === "name" ? "added" : "name";
         await tauriPlaylistClient.mutate({ type: "setSortMode", sortMode: next });
-        await loadFromCore();
+        await refreshAfterMutation();
     };
 
     const cycleLoopMode = async () => {
         const next = loopMode.value === "list" ? "shuffle" : "list";
         await tauriPlaylistClient.mutate({ type: "setLoopMode", loopMode: next });
-        await loadFromCore();
+        await refreshAfterMutation();
     };
 
     const markActivePlaylistAsPlayback = async () => {
         if (!activePlaylist.value) return;
         await tauriPlaylistClient.mutate({ type: "setPlaybackPlaylist", playlistId: activePlaylist.value.id });
-        await loadFromCore();
+        await refreshAfterMutation();
     };
 
     const toggleLoopOne = async (
@@ -430,7 +515,7 @@ export const usePlaylistState = () => {
         const next = !isLoopOne.value;
         await tauriPlaylistClient.mutate({ type: "setLoopOne", isLoopOne: next });
         await setLoopFile(next);
-        await loadFromCore();
+        await refreshAfterMutation();
     };
 
     const togglePlaylistLoop = async (
@@ -452,6 +537,9 @@ export const usePlaylistState = () => {
         sortMode,
         isLoopOne,
         orderedPlaylist,
+        isLoadingEntries,
+        entryLoadError,
+        loadActiveEntries,
         applyPersistedState,
         loadFromCore,
         toPersistedState,
