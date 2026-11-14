@@ -86,7 +86,7 @@ const {
 const clearNavSelectionDuringLoad = ref(false);
 const isCastPopoverOpen = ref(false);
 const playbackLoadingState = usePlaybackLoadingState();
-const { isLoading, loadingUrl } = playbackLoadingState;
+const { isLoading, loadingUrl, loadError, clearLoadError } = playbackLoadingState;
 const playlistCreationPrompt = usePlaylistCreationPrompt();
 const {
     persistCurrentManualWindow,
@@ -129,6 +129,9 @@ const {
     onPlayHistory,
     onPlayNetwork,
     onUpdateUrl,
+    onSourceLoadState,
+    onPlaybackLoadPrepared,
+    onRetryFailedLoad,
     updateLivePlaybackForDuration,
     resolveMediaTitle,
     onStopPlayback,
@@ -464,8 +467,7 @@ const {
         nowPlaying,
         pendingResume,
         isLoopOne,
-        isLoading,
-        loadingUrl,
+        loadingState: playbackLoadingState,
     });
 
 const onFileLoaded = async () => {
@@ -502,31 +504,8 @@ useAppRuntimeBindings({
     onRemoteSeekFailed: resetSeekLoading,
     onProgress: onProgressWithLivePlaybackUpdate,
     onEndFile,
-    onSourceLoadState: ({ loading, loadingKey, error }) => {
-        if (loading) {
-            isLoading.value = true;
-            loadingUrl.value = loadingKey || player.state.media.url;
-            return;
-        }
-        if (!error) return;
-        if (
-            loadingKey &&
-            loadingKey !== loadingUrl.value &&
-            loadingKey !== player.state.media.url
-        ) {
-            return;
-        }
-        isLoading.value = false;
-        loadingUrl.value = "";
-    },
-    onPlaybackLoadPrepared: ({ playbackKey, resumePosition }) => {
-        player.state.media.url = playbackKey;
-        loadingUrl.value = playbackKey;
-        pendingResume.value = {
-            url: playbackKey,
-            position: resumePosition,
-        };
-    },
+    onSourceLoadState,
+    onPlaybackLoadPrepared,
     onPlaybackSpeedChange: (playbackSpeed) => {
         speed.currentSpeed.value = playbackSpeed;
     },
@@ -615,6 +594,7 @@ useAppStartupBindings({
 
         <PlaybackOverlays
             :is-loading="isLoadingOverlayVisible"
+            :load-error="loadError"
             :loading-speed-bps="loadingDownloadSpeedBps"
             :show-status-overlay="
                 player.state.media.isFileLoaded &&
@@ -629,6 +609,8 @@ useAppStartupBindings({
             :hide-seek-timeline="ui.showControls.value"
             :seek-overlay-left-pulse-token="seekOverlayLeftPulseToken"
             :seek-overlay-right-pulse-token="seekOverlayRightPulseToken"
+            @retry-load="onRetryFailedLoad"
+            @dismiss-load-error="clearLoadError"
         />
 
         <MainPanels

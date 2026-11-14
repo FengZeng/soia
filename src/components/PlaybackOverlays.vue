@@ -6,6 +6,7 @@ type StatusOverlayMode = "play" | "pause";
 const props = defineProps<{
     isLoading: boolean;
     loadingSpeedBps?: number | null;
+    loadError?: string;
     showStatusOverlay: boolean;
     statusOverlayMode: StatusOverlayMode;
     seekOverlayLeftText?: string;
@@ -17,6 +18,27 @@ const props = defineProps<{
     seekOverlayLeftPulseToken?: number;
     seekOverlayRightPulseToken?: number;
 }>();
+
+const emit = defineEmits<{
+    (e: "retry-load"): void;
+    (e: "dismiss-load-error"): void;
+}>();
+
+const loadErrorText = computed(() => props.loadError?.trim() || "");
+const invalidAddressPrefix = "Invalid address.";
+const isInvalidAddress = computed(() =>
+    loadErrorText.value.startsWith(invalidAddressPrefix),
+);
+const loadErrorTitle = computed(() =>
+    isInvalidAddress.value
+        ? "Invalid address"
+        : "Unable to open media",
+);
+const loadErrorDescription = computed(() =>
+    isInvalidAddress.value
+        ? loadErrorText.value.slice(invalidAddressPrefix.length).trim()
+        : loadErrorText.value,
+);
 
 const loadingSpeedText = computed(() => {
     const speed = props.loadingSpeedBps ?? 0;
@@ -49,8 +71,44 @@ const seekOverlayRightDisplay = computed(() =>
 </script>
 
 <template>
-    <div v-if="isLoading" class="loading-overlay ui-surface">
-        <div class="loading-card ui-surface">
+    <div v-if="isLoading || loadErrorText" class="loading-overlay ui-surface">
+        <div
+            v-if="loadErrorText"
+            class="loading-card loading-card--error ui-surface"
+            data-window-no-drag
+            @mousedown.stop
+            @touchstart.stop
+            @click.stop
+            @dblclick.stop
+            @contextmenu.stop
+            @keydown.stop
+        >
+            <div class="load-error-message" role="alert" aria-atomic="true">
+                <div class="load-error-title">{{ loadErrorTitle }}</div>
+                <p v-if="loadErrorDescription" class="load-error-description">
+                    {{ loadErrorDescription }}
+                </p>
+            </div>
+            <div class="load-error-actions">
+                <button
+                    v-if="!isInvalidAddress"
+                    class="load-error-button load-error-button--primary"
+                    type="button"
+                    @click="emit('retry-load')"
+                >
+                    Retry
+                </button>
+                <button
+                    class="load-error-button"
+                    :class="{ 'load-error-button--primary': isInvalidAddress }"
+                    type="button"
+                    @click="emit('dismiss-load-error')"
+                >
+                    Close
+                </button>
+            </div>
+        </div>
+        <div v-else class="loading-card ui-surface">
             <div class="loading-spinner"></div>
             <div class="loading-text">Loading...</div>
             <div v-if="loadingSpeedText" class="loading-speed">
@@ -374,6 +432,82 @@ const seekOverlayRightDisplay = computed(() =>
     font-size: 11px;
     letter-spacing: 0.02em;
     color: rgba(255, 255, 255, 0.78);
+}
+
+.loading-card--error {
+    box-sizing: border-box;
+    width: min(360px, calc(100vw - 32px));
+    height: auto;
+    max-height: calc(100vh - 48px);
+    overflow: auto;
+    padding: 24px;
+    gap: 20px;
+    pointer-events: auto;
+    text-align: center;
+}
+
+.load-error-message {
+    width: 100%;
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+.load-error-title {
+    font-size: 15px;
+    font-weight: 600;
+    line-height: 1.4;
+}
+
+.load-error-description {
+    margin: 10px 0 0;
+    font-size: 12px;
+    line-height: 1.6;
+    opacity: 0.78;
+}
+
+.load-error-actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 8px;
+    width: 100%;
+}
+
+.load-error-button {
+    flex: 1 1 96px;
+    padding: 9px 14px;
+    border: 1px solid var(--glass-border);
+    border-radius: 8px;
+    background: rgba(128, 138, 154, 0.12);
+    color: inherit;
+    font: inherit;
+    font-size: 12px;
+    cursor: pointer;
+}
+
+.load-error-button:only-child {
+    box-sizing: border-box;
+    flex: 0 1 120px;
+    max-width: 100%;
+}
+
+.load-error-button:hover {
+    background: rgba(128, 138, 154, 0.22);
+}
+
+.load-error-button--primary {
+    border-color: transparent;
+    background: #396cd8;
+    color: #fff;
+}
+
+.load-error-button--primary:hover {
+    background: #315fc4;
+}
+
+.load-error-button:focus-visible {
+    outline: 2px solid #8eb4ff;
+    outline-offset: 3px;
 }
 
 :root[data-theme="light"] .loading-card {

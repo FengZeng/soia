@@ -1,5 +1,6 @@
 import type { Ref } from "vue";
 import type { ProgressPayload } from "../types/media";
+import type { PlaybackLoadingState } from "./usePlaybackLoadingState";
 
 type EndFilePayload = {
     reason?: string;
@@ -63,8 +64,7 @@ type UseAppPlaybackEventsOptions = {
     nowPlaying: NowPlayingApi;
     pendingResume: Ref<PendingResume | null>;
     isLoopOne: Ref<boolean>;
-    isLoading: Ref<boolean>;
-    loadingUrl: Ref<string>;
+    loadingState: PlaybackLoadingState;
 };
 
 export const useAppPlaybackEvents = ({
@@ -74,9 +74,9 @@ export const useAppPlaybackEvents = ({
     nowPlaying,
     pendingResume,
     isLoopOne,
-    isLoading,
-    loadingUrl,
+    loadingState,
 }: UseAppPlaybackEventsOptions) => {
+    const { finishLoading, clearLoadError } = loadingState;
     const onFileLoaded = () => {
         const pending = pendingResume.value;
         const resumePosition =
@@ -95,8 +95,8 @@ export const useAppPlaybackEvents = ({
             player.state.media.isLivePlayback,
         );
         void player.setLoopFile(isLoopOne.value);
-        isLoading.value = false;
-        loadingUrl.value = "";
+        finishLoading();
+        clearLoadError();
         nowPlaying.updateNowPlayingMetadata();
         void nowPlaying.captureNowPlayingArtwork();
         void tracks.applyExternalTracksForUrl(
@@ -121,14 +121,14 @@ export const useAppPlaybackEvents = ({
     };
 
     const onEndFile = ({ reason }: EndFilePayload) => {
+        // Open errors are handled by the request-scoped sourceLoadError snapshot.
         if (reason !== "eof") return;
-        isLoading.value = false;
-        loadingUrl.value = "";
+        finishLoading();
     };
 
     const onPlaybackRestart = () => {
-        isLoading.value = false;
-        loadingUrl.value = "";
+        finishLoading();
+        clearLoadError();
     };
 
     return {

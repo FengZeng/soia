@@ -1,5 +1,7 @@
 use super::resolve::ResolvedPlaybackSourceResult;
 use crate::core::playback_loading::LoadCommandMode;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 
 pub(crate) struct PreparedPlaybackSource {
     pub playback_url: String,
@@ -7,6 +9,82 @@ pub(crate) struct PreparedPlaybackSource {
     pub command_mode: LoadCommandMode,
     pub title: Option<String>,
     pub is_live_playback: bool,
+}
+
+fn local_file_path(source: &str) -> Option<PathBuf> {
+    let source = source.trim();
+    if source.is_empty() || source == "-" || source.starts_with('~') {
+        return None;
+    }
+    if Path::new(source).is_absolute() {
+        return Some(PathBuf::from(source));
+    }
+    if source.starts_with("\\\\") {
+        // Non-native UNC paths must not be interpreted as relative local files.
+        return None;
+    }
+    if let Some((scheme, _)) = source.split_once(':') {
+        let mut chars = scheme.chars();
+        let has_scheme = chars.next().is_some_and(|value| value.is_ascii_alphabetic())
+            && chars.all(|value| value.is_ascii_alphanumeric() || matches!(value, '+' | '-' | '.'));
+        if has_scheme {
+            return if scheme.eq_ignore_ascii_case("file") {
+                url::Url::parse(source).ok()?.to_file_path().ok()
+            } else {
+                None
+            };
+        }
+    }
+    Some(PathBuf::from(source))
+}
+
+fn check_local_file_presence(source: &str) -> Result<(), String> {
+    let Some(path) = local_file_path(source) else {
+        return Ok(());
+    };
+    match std::fs::metadata(&path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            if !path.is_absolute()
+                && !source.contains(['/', '\\'])
+                && path.extension().is_none_or(|extension| extension.is_empty())
+            {
+                Err("Invalid address. Please enter a complete media URL or choose a local file.".to_string())
+            } else {
+                Err("File not found. The file may have been moved or deleted.".to_string())
+            }
+        }
+        Err(error) if error.kind() == ErrorKind::PermissionDenied => {
+            Err("Permission denied. The file cannot be accessed.".to_string())
+        }
+        Err(error) if error.kind() == ErrorKind::InvalidInput => {
+            Err("The file path contains invalid characters.".to_string())
+        }
+        // An inaccessible file cannot be confidently described as missing.
+        _ => Ok(()),
+    }
+}
+
+/// Adds a diagnosis only after mpv has failed. This never gates playback requests.
+pub(crate) fn source_failure_hint(source: &str) -> Option<String> {
+    if let Err(message) = check_local_file_presence(source) {
+        return Some(message);
+    }
+    let source = source.trim();
+    let (scheme, payload) = source.split_once(':')?;
+    let scheme = scheme.to_ascii_lowercase();
+    let malformed = match scheme.as_str() {
+        "http" | "https" | "rtsp" | "rtsps" | "rtmp" | "rtmps"
+        | "ftp" | "ftps" | "sftp" | "smb" => {
+            let authority = payload.strip_prefix("//")
+                .and_then(|value| value.split(['/', '?', '#']).next());
+            authority.is_none_or(|value| value.is_empty() || value.contains('\\'))
+                || url::Url::parse(source).map_or(true, |value| value.host_str().is_none())
+        }
+        "file" => url::Url::parse(source).is_err(),
+        // Device URLs and mpv-specific syntaxes are diagnosed by mpv itself.
+        _ => false,
+    };
+    malformed.then(|| "Invalid address. Please enter a complete media URL or choose a local file.".to_string())
 }
 
 fn network_title(file_path: &str) -> Option<String> {
@@ -115,7 +193,176 @@ pub(crate) async fn prepare(
 
 #[cfg(test)]
 mod tests {
-    use super::network_title;
+    use super::{check_local_file_presence, local_file_path, network_title, source_failure_hint};
+    use std::path::PathBuf;
+
+    struct TempMediaDirectory {
+        path: PathBuf,
+    }
+
+    impl TempMediaDirectory {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("soia-playback-load-{}", uuid::Uuid::now_v7()));
+            std::fs::create_dir(&path).unwrap();
+            Self { path }
+        }
+    }
+
+    impl Drop for TempMediaDirectory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn reports_a_deleted_history_file_as_missing() {
+        let directory = TempMediaDirectory::new();
+        let path = directory.path.join("history-video.mkv");
+        std::fs::write(&path, b"media").unwrap();
+        let source = path.to_str().unwrap();
+        assert_eq!(check_local_file_presence(source), Ok(()));
+
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            check_local_file_presence(source),
+            Err("File not found. The file may have been moved or deleted.".to_string()),
+        );
+    }
+
+    #[test]
+    fn checks_decoded_file_urls_with_spaces_and_unicode() {
+        let directory = TempMediaDirectory::new();
+        let path = directory.path.join("影片 100% #1.mkv");
+        std::fs::write(&path, b"media").unwrap();
+        let source = url::Url::from_file_path(&path).unwrap().to_string();
+        let uppercase_scheme = source.replacen("file:", "FILE:", 1);
+        assert_eq!(local_file_path(&source), Some(path.clone()));
+        assert_eq!(local_file_path(&uppercase_scheme), Some(path.clone()));
+        assert_eq!(check_local_file_presence(&source), Ok(()));
+
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            check_local_file_presence(&uppercase_scheme),
+            Err("File not found. The file may have been moved or deleted.".to_string()),
+        );
+    }
+
+    #[test]
+    fn leaves_remote_and_special_sources_to_the_player() {
+        let sources = [
+            "http://example.invalid/missing.mp4",
+            "https://example.invalid/missing.mp4",
+            "http://[invalid",
+            "HTTP://[",
+            "content://media/external/video/42",
+            "edl://%22%https://example.invalid/video",
+            "av://lavfi:testsrc",
+            "fd://0",
+            "data:video/mp4;base64,AAAA",
+            "soia-webdav://1/missing.mp4",
+            "smb://server/share/missing.mp4",
+            "custom+stream.v1://missing",
+            "file://[invalid",
+            "-",
+            "~/Movies/video.mkv",
+            "~~/video.mkv",
+            "",
+            " ",
+        ];
+        for source in sources {
+            assert_eq!(local_file_path(source), None, "{source}");
+            assert_eq!(check_local_file_presence(source), Ok(()), "{source}");
+        }
+        assert_eq!(
+            check_local_file_presence("file:///invalid%00path.mkv"),
+            Err("The file path contains invalid characters.".to_string()),
+        );
+    }
+
+    #[test]
+    fn diagnoses_failed_text_and_malformed_urls_without_rejecting_device_sources() {
+        let missing_text = format!("soia_missing_{}", uuid::Uuid::now_v7().simple());
+        assert_eq!(
+            source_failure_hint(&missing_text).as_deref(),
+            Some("Invalid address. Please enter a complete media URL or choose a local file."),
+        );
+        for source in ["http://", "https:///video.mp4", "http:example.invalid/video", "http://[invalid", "file://[invalid"] {
+            assert_eq!(
+                source_failure_hint(source).as_deref(),
+                Some("Invalid address. Please enter a complete media URL or choose a local file."),
+                "{source}",
+            );
+        }
+        for source in ["https://example.invalid/video.mp4", "dvd://", "bluray://", "av://lavfi:testsrc", "udp://@:1234", "edl://first.mp4;second.mp4"] {
+            assert_eq!(source_failure_hint(source), None, "{source}");
+        }
+    }
+
+    #[test]
+    fn leaves_existing_extensionless_files_to_mpv_and_reports_deleted_paths() {
+        let directory = TempMediaDirectory::new();
+        let path = directory.path.join("Hellotest");
+        std::fs::write(&path, b"media").unwrap();
+        assert_eq!(source_failure_hint(path.to_str().unwrap()), None);
+
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            source_failure_hint(path.to_str().unwrap()).as_deref(),
+            Some("File not found. The file may have been moved or deleted."),
+        );
+    }
+
+    #[test]
+    fn preserves_relative_file_paths_and_distinguishes_uri_schemes() {
+        for source in [
+            "video.mkv",
+            "./Movies/影片.mkv",
+            "../Movies/video.mkv",
+            "Movies/part:one.mkv",
+            "1clip:part.mkv",
+            "video%20name.mkv",
+        ] {
+            assert_eq!(local_file_path(source), Some(PathBuf::from(source)), "{source}");
+        }
+        assert_eq!(local_file_path("  ./video.mkv  "), Some(PathBuf::from("./video.mkv")));
+        assert_eq!(local_file_path("watch:later.mkv"), None);
+        assert_eq!(local_file_path("custom+stream.v1:video.mkv"), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn recognizes_native_absolute_drive_and_unc_paths() {
+        for source in [
+            r"C:\Movies\影片.mkv",
+            "C:/Movies/video.mkv",
+            r"\\server\share\video.mkv",
+            r"\\?\C:\Movies\video.mkv",
+        ] {
+            assert_eq!(local_file_path(source), Some(PathBuf::from(source)), "{source}");
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn leaves_non_native_windows_paths_to_the_player() {
+        for source in [
+            r"C:\Movies\video.mkv",
+            "C:/Movies/video.mkv",
+            r"\\server\share\video.mkv",
+            r"\\?\C:\Movies\video.mkv",
+        ] {
+            assert_eq!(local_file_path(source), None, "{source}");
+            assert_eq!(check_local_file_presence(source), Ok(()), "{source}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn leaves_non_local_file_url_authorities_to_the_player() {
+        let source = "file://nas.invalid/share/video.mkv";
+        assert_eq!(local_file_path(source), None);
+        assert_eq!(check_local_file_presence(source), Ok(()));
+    }
 
     #[test]
     fn uses_network_file_name_as_media_title() {

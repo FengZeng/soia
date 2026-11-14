@@ -1,5 +1,5 @@
 use super::ffi::{
-    mpv_command, mpv_destroy, mpv_event_id, mpv_format, mpv_free, mpv_get_property_string,
+    mpv_command, mpv_destroy, mpv_error_string, mpv_event_id, mpv_format, mpv_free, mpv_get_property_string,
     mpv_get_property, mpv_free_node_contents,
     mpv_node, mpv_observe_property, mpv_wait_event, MpvEventEndFile, MpvEventProperty,
 };
@@ -323,6 +323,54 @@ fn end_file_reason_label(reason: c_int) -> &'static str {
         4 => "error",
         5 => "redirect",
         _ => "unknown",
+    }
+}
+
+fn failed_playback_for_end_file<'a>(
+    reason: c_int,
+    starting_playback: Option<&'a (u64, String)>,
+    loaded_playback: Option<&'a (u64, String)>,
+    redirected_playback: Option<&'a (u64, String)>,
+) -> Option<&'a (u64, String)> {
+    if reason == 4 {
+        starting_playback.or(loaded_playback).or(redirected_playback)
+    } else {
+        None
+    }
+}
+
+fn clear_source_load_error_for_playback(
+    snapshot: &mut crate::core::state::PlaybackSnapshot,
+    playback_key: &str,
+) {
+    if snapshot.source_loading
+        || snapshot.source_load_error.is_none()
+        || snapshot.source_loading_key.as_deref() != Some(playback_key)
+    {
+        return;
+    }
+    snapshot.source_load_error = None;
+    snapshot.source_loading_key = None;
+}
+
+fn playback_error_message(error: c_int, playback_key: &str) -> String {
+    if let Some(message) = crate::playback_source::load::source_failure_hint(playback_key) {
+        return message;
+    }
+    if error >= 0 {
+        return "Failed to open media.".to_string();
+    }
+    let description = unsafe {
+        let value = mpv_error_string(error);
+        if value.is_null() {
+            None
+        } else {
+            Some(CStr::from_ptr(value).to_string_lossy().into_owned())
+        }
+    };
+    match description.filter(|value| !value.trim().is_empty()) {
+        Some(description) => format!("Failed to open media: {description}"),
+        None => "Failed to open media.".to_string(),
     }
 }
 
@@ -790,6 +838,7 @@ pub(super) fn mpv_event_loop(
     let mut is_current_file_loaded: bool = false;
     let mut starting_playback: Option<(u64, String)> = None;
     let mut loaded_playback: Option<(u64, String)> = None;
+    let mut redirected_playback: Option<(u64, String)> = None;
     let mut external_tracks = super::external_tracks::ExternalTrackLoader::default();
 
     unsafe {
@@ -994,6 +1043,9 @@ pub(super) fn mpv_event_loop(
                             .ok()
                             .and_then(|mut pending| pending.pop_front())
                     };
+                    if starting_playback.is_some() {
+                        redirected_playback = None;
+                    }
                     last_media_title = None;
                     update_hdr_content_state(&app_handle, &mut hdr_output, false);
                     publish_playback_snapshot(
@@ -1041,6 +1093,18 @@ pub(super) fn mpv_event_loop(
                     is_playing.store(true, Ordering::Relaxed);
                     is_current_file_loaded = true;
                     loaded_playback = starting_playback.take();
+                    if let Some((generation, key)) = loaded_playback.as_ref().or(redirected_playback.as_ref()) {
+                        let state: tauri::State<'_, AppState> = app_handle.state();
+                        let _ = state.playback_load_coordinator.execute_if_current(*generation, || {
+                            if state.playback_state.current().source_load_error.is_none() {
+                                return;
+                            }
+                            let snapshot = state.playback_state.update(|snapshot| {
+                                clear_source_load_error_for_playback(snapshot, key);
+                            });
+                            emit_event(&app_handle, "playback-snapshot", snapshot);
+                        });
+                    }
                     if let Some((generation, key)) = loaded_playback.as_ref() {
                         let tracks = read_tracks_for_restore(event_client);
                         let sources = app_handle.state::<AppState>().track_selection.saved_external_tracks(*generation, &tracks);
@@ -1805,12 +1869,30 @@ pub(super) fn mpv_event_loop(
                     seek_speed_refresh_active = false;
                     next_seek_speed_refresh_at = None;
                     update_hdr_content_state(&app_handle, &mut hdr_output, false);
-                    let reason = if !(*event).data.is_null() {
+                    let (reason, playback_error) = if !(*event).data.is_null() {
                         let end_file = &*((*event).data as *const MpvEventEndFile);
-                        end_file.reason
+                        (end_file.reason, end_file.error)
                     } else {
-                        -1
+                        (-1, 0)
                     };
+                    if let Some((generation, key)) = failed_playback_for_end_file(
+                        reason,
+                        starting_playback.as_ref(),
+                        loaded_playback.as_ref(),
+                        redirected_playback.as_ref(),
+                    ) {
+                        let state: tauri::State<'_, AppState> = app_handle.state();
+                        let _ = state.playback_load_coordinator.execute_if_current(*generation, || {
+                            warn!("MPV playback failed: generation={generation} error={playback_error}");
+                            crate::commands::playback::publish_source_load_state(
+                                &app_handle,
+                                &state,
+                                false,
+                                Some(key.clone()),
+                                Some(playback_error_message(playback_error, key)),
+                            );
+                        });
+                    }
                     eof_reached.store(reason == 0, Ordering::SeqCst);
                     if reason == 0 && end_file_emitted_for_current_item {
                         #[cfg(debug_assertions)]
@@ -1827,6 +1909,13 @@ pub(super) fn mpv_event_loop(
                             &mut last_buffered_pos,
                             &mut last_video_bitrate,
                         );
+                    }
+                    if reason == 5 {
+                        // Keep the original request only for errors from redirected playlist items.
+                        // Giving those items loaded_playback would also change Core EOF navigation.
+                        redirected_playback = starting_playback.clone()
+                            .or_else(|| loaded_playback.clone())
+                            .or(redirected_playback);
                     }
                     starting_playback = None;
                     loaded_playback = None;
@@ -1850,6 +1939,7 @@ pub(super) fn mpv_event_loop(
                     next_seek_speed_refresh_at = None;
                     starting_playback = None;
                     loaded_playback = None;
+                    redirected_playback = None;
                     if let Err(error) = crate::flush_pending_play_history_entry(&app_handle) {
                         warn!(
                             "MPV Event Loop: failed to flush pending play history on idle: {error}"
@@ -1891,7 +1981,98 @@ pub(super) fn mpv_event_loop(
 
 #[cfg(test)]
 mod tests {
-    use super::{audio_output_unavailable, is_hdr_transfer};
+    use super::{audio_output_unavailable, clear_source_load_error_for_playback, failed_playback_for_end_file, is_hdr_transfer, playback_error_message};
+    use crate::core::playback_loading::PlaybackLoadCoordinator;
+    use crate::core::state::PlaybackSnapshot;
+
+    #[test]
+    fn clears_the_source_error_when_a_redirected_playlist_recovers() {
+        let coordinator = PlaybackLoadCoordinator::new();
+        let redirected = (coordinator.begin(), "playlist.m3u".to_string());
+        let loaded: Option<(u64, String)> = None;
+        let mut snapshot = PlaybackSnapshot {
+            source_loading_key: Some(redirected.1.clone()),
+            source_load_error: Some("Failed to open media".to_string()),
+            ..Default::default()
+        };
+        let (generation, key) = loaded.as_ref().or(Some(&redirected)).unwrap();
+        coordinator.execute_if_current(*generation, || {
+            clear_source_load_error_for_playback(&mut snapshot, key);
+        });
+        assert!(snapshot.source_load_error.is_none());
+        assert!(snapshot.source_loading_key.is_none());
+        assert!(loaded.is_none(), "redirected items must not acquire Core EOF navigation");
+    }
+
+    #[test]
+    fn a_loaded_old_request_does_not_clear_a_newer_source_error() {
+        let coordinator = PlaybackLoadCoordinator::new();
+        let old_generation = coordinator.begin();
+        coordinator.begin();
+        let mut snapshot = PlaybackSnapshot {
+            source_loading_key: Some("same.mp4".to_string()),
+            source_load_error: Some("new request failed".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(coordinator.execute_if_current(old_generation, || {
+            clear_source_load_error_for_playback(&mut snapshot, "same.mp4");
+        }), None);
+        assert_eq!(snapshot.source_load_error.as_deref(), Some("new request failed"));
+
+        clear_source_load_error_for_playback(&mut snapshot, "other.mp4");
+        assert_eq!(snapshot.source_load_error.as_deref(), Some("new request failed"));
+        snapshot.source_loading = true;
+        clear_source_load_error_for_playback(&mut snapshot, "same.mp4");
+        assert_eq!(snapshot.source_load_error.as_deref(), Some("new request failed"));
+    }
+
+    #[test]
+    fn reports_a_confirmed_missing_local_file_in_the_playback_error() {
+        let missing = std::env::temp_dir().join(format!("soia-missing-{}.mp4", uuid::Uuid::now_v7()));
+        assert_eq!(
+            playback_error_message(-13, missing.to_str().unwrap()),
+            "File not found. The file may have been moved or deleted.",
+        );
+        assert!(playback_error_message(-13, "https://example.invalid/missing.mp4")
+            .starts_with("Failed to open media:"));
+    }
+
+    #[test]
+    fn associates_playback_errors_with_the_starting_or_loaded_request() {
+        let starting = (2, "starting.mp4".to_string());
+        let loaded = (1, "loaded.mp4".to_string());
+        assert_eq!(failed_playback_for_end_file(4, Some(&starting), Some(&loaded), None), Some(&starting));
+        assert_eq!(failed_playback_for_end_file(4, None, Some(&loaded), None), Some(&loaded));
+        assert_eq!(failed_playback_for_end_file(4, None, None, None), None);
+        for reason in [0, 2, 3, 5, -1] {
+            assert_eq!(failed_playback_for_end_file(reason, Some(&starting), Some(&loaded), None), None);
+        }
+    }
+
+    #[test]
+    fn associates_redirected_playlist_errors_with_the_original_request() {
+        let redirected = (1, "playlist.m3u".to_string());
+        let loaded = (2, "loaded.mp4".to_string());
+        let starting = (3, "starting.mp4".to_string());
+        assert_eq!(failed_playback_for_end_file(4, None, None, Some(&redirected)), Some(&redirected));
+        assert_eq!(failed_playback_for_end_file(4, None, Some(&loaded), Some(&redirected)), Some(&loaded));
+        assert_eq!(failed_playback_for_end_file(4, Some(&starting), Some(&loaded), Some(&redirected)), Some(&starting));
+        for reason in [0, 2, 3, 5, -1] {
+            assert_eq!(failed_playback_for_end_file(reason, None, None, Some(&redirected)), None);
+        }
+    }
+
+    #[test]
+    fn ignores_errors_from_a_superseded_playback_request() {
+        let coordinator = PlaybackLoadCoordinator::new();
+        let starting = (coordinator.begin(), "same.mp4".to_string());
+        let current_generation = coordinator.begin();
+        let mut reported = false;
+        let (generation, _) = failed_playback_for_end_file(4, Some(&starting), None, None).unwrap();
+        assert_eq!(coordinator.execute_if_current(*generation, || reported = true), None);
+        assert!(!reported);
+        assert_eq!(coordinator.current(), current_generation);
+    }
 
     #[test]
     fn identifies_canonical_hdr_transfer_functions() {

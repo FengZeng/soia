@@ -14,6 +14,7 @@ import {
 } from "../features/playback/playbackDerivedState";
 import { formatLanguageCodeTitle } from "../utils/trackDisplay";
 import { remoteConnectionState } from "./remoteCoreClient";
+import { useRemotePlaybackErrors } from "./useRemotePlaybackErrors";
 
 const state = ref<PlaybackSnapshotDto>({
     protocolVersion: 6, revision: 0, playbackSessionId: null, playbackKey: null, playbackPlaylistId: null, title: null,
@@ -22,7 +23,13 @@ const state = ref<PlaybackSnapshotDto>({
     sourceLoadingKey: null, sourceLoadError: null, speed: 1, volume: 100,
     muted: false, tracks: [], playlistPosition: -1, playlistCount: 0,
 });
-const error = ref("");
+const {
+    requestError,
+    sourceRequestError,
+    error,
+    applySnapshot: applyErrorSnapshot,
+    reportSourceRequestError,
+} = useRemotePlaybackErrors(state);
 const pendingSeek = ref<number | null>(null);
 const sourceUrl = ref("");
 const playbackRates = [2, 1.75, 1.5, 1.25, 1, 0.75, 0.5, 0.25];
@@ -48,7 +55,7 @@ function formatTime(seconds: number) {
 }
 
 watch(remoteConnectionState, (nextState) => {
-    if (nextState === "connected") error.value = "";
+    if (nextState === "connected") requestError.value = "";
 });
 
 const remoteClient = inject(coreClientKey);
@@ -63,15 +70,22 @@ const handleSnapshot = (nextState: PlaybackSnapshotDto) => {
     if (pendingSeek.value !== null && isSeekPositionConfirmed(nextState, pendingSeek.value)) {
         pendingSeek.value = null;
     }
+    applyErrorSnapshot(nextState);
     state.value = nextState;
-    if (nextState.sourceLoadError) error.value = nextState.sourceLoadError;
-    else if (nextState.sourceLoading) error.value = "";
 };
 
 function command(commandToExecute: PlaybackCommandDto) {
+    const sourceSessionId = state.value.playbackSessionId;
+    const loadsSource = commandToExecute.type === "playSource"
+        || commandToExecute.type === "previous"
+        || commandToExecute.type === "next";
     void playbackController.execute(commandToExecute).catch((clientError: CoreClientError) => {
         pendingSeek.value = null;
-        error.value = errorMessage(clientError);
+        if (loadsSource) {
+            reportSourceRequestError(errorMessage(clientError), sourceSessionId, clientError.type);
+        } else {
+            requestError.value = errorMessage(clientError);
+        }
     });
 }
 
@@ -83,10 +97,11 @@ function seek(position: number) {
 function playUrl() {
     const key = sourceUrl.value.trim();
     if (!key) {
-        error.value = "Enter a URL to play.";
+        requestError.value = "Enter a URL to play.";
         return;
     }
-    error.value = "";
+    requestError.value = "";
+    sourceRequestError.value = "";
     command({ type: "playSource", key, title: null });
     sourceUrl.value = "";
 }
@@ -123,7 +138,7 @@ function selectSubtitleTrack(event: Event) {
 let stopPlaybackController: (() => void) | null = null;
 onMounted(() => {
     stopPlaybackController = playbackController.start(handleSnapshot, (clientError) => {
-        error.value = errorMessage(clientError);
+        requestError.value = errorMessage(clientError);
     });
 });
 onBeforeUnmount(() => stopPlaybackController?.());

@@ -64,9 +64,10 @@ export const usePlaybackCommands = (
   const loadPlaybackSource = async (
     keyOrUrl: string,
     preferredTitle?: string,
+    requestId?: string,
   ): Promise<LoadFileResult> => {
     return await invoke<LoadFileResult>("load_playback_source", {
-      payload: { keyOrUrl, preferredTitle },
+      payload: { keyOrUrl, preferredTitle, requestId },
     });
   };
 

@@ -42,6 +42,7 @@ export type PlayerApi = {
   loadPlaybackSource: (
     keyOrUrl: string,
     preferredTitle?: string,
+    requestId?: string,
   ) => Promise<LoadFileResult>;
   pickMediaPathsAuto: () => Promise<string[]>;
   pickFiles: () => Promise<string[]>;

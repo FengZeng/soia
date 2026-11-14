@@ -14,20 +14,16 @@ import type {
 import type { PlaybackSnapshotDto } from "../core-client/generated/PlaybackSnapshotDto";
 import { createPlaybackController } from "../features/playback/playbackController";
 import type { PlayerApi } from "./usePlaybackController";
+import type { SourceLoadState } from "./usePlaybackLoadingState";
 
 type EndFilePayload = {
     reason?: string;
 };
 
-type SourceLoadState = {
-    loading: boolean;
-    loadingKey: string | null;
-    error: string | null;
-};
-
 type PlaybackLoadPreparedPayload = {
     playbackKey: string;
     resumePosition: number;
+    requestId?: string | null;
 };
 
 type PlayerEventApi = Pick<PlayerApi, "state" | "syncFullscreen">;

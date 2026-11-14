@@ -3,6 +3,11 @@ import type { HistoryEntry } from "../types/history";
 import type { NetworkPlayRequest } from "../types/network";
 import type { PlaylistSourceClient } from "../core-client/PlaylistSourceClient";
 import type { PlayerApi } from "./usePlaybackController";
+import {
+    usePlaybackLoadingState,
+    type PlaybackLoadingState,
+    type SourceLoadState,
+} from "./usePlaybackLoadingState";
 import { loadUiState } from "./useUiStateStore";
 import { isLikelyLivePlaybackSource } from "../utils/livePlayback";
 import {
@@ -34,6 +39,15 @@ type PlaybackRequestOptions = {
     isLivePlayback?: boolean;
 };
 
+type PendingPlaybackRequest = {
+    id: number;
+    contextId: string;
+    key: string;
+    sourceKeys: Set<string>;
+    hasPreparedLoad: boolean;
+    retry: () => Promise<unknown>;
+};
+
 type PlaylistCreationConfirmation = {
     shouldCreate: boolean;
     name: string;
@@ -53,10 +67,7 @@ type UsePlaybackFlowOptions = {
     nowPlaying: NowPlayingApi;
     hideAllMenus: () => void;
     isInfoOpen: Ref<boolean>;
-    loadingState?: {
-        isLoading: Ref<boolean>;
-        loadingUrl: Ref<string>;
-    };
+    loadingState?: PlaybackLoadingState;
     onPlaybackIntent?: () => void | Promise<void>;
     requestPlaylistCreation?: (request: {
         defaultName: string;
@@ -137,8 +148,21 @@ export const usePlaybackFlow = ({
     requestPlaylistCreation,
     onPlaylistCreated,
 }: UsePlaybackFlowOptions) => {
-    const isLoading = loadingState?.isLoading ?? ref(false);
-    const loadingUrl = loadingState?.loadingUrl ?? ref("");
+    const playbackLoading = loadingState ?? usePlaybackLoadingState();
+    const {
+        isLoading,
+        loadingUrl,
+        failedUrl,
+        clearLoadError,
+        beginLoading,
+        finishLoading,
+        failLoading,
+        applySourceLoadState,
+    } = playbackLoading;
+    let loadRequestId = 0;
+    let currentLoadContextId: string | null = null;
+    let pendingLoadRequest: PendingPlaybackRequest | null = null;
+    let failedLoadRetry: (() => Promise<unknown>) | null = null;
     const pendingResume = ref<{ url: string; position: number } | null>(null);
     const hideHistory = ref(false);
     const playbackPreferences = ref<PlaybackPreferences>({
@@ -284,6 +308,86 @@ export const usePlaybackFlow = ({
         history.updateTitle(url, player.state.media.title);
     };
 
+    const resetFailedPlayback = () => {
+        pendingResume.value = null;
+        player.state.media.isFileLoaded = false;
+        player.state.playback.isPlaying = false;
+        player.state.playback.isBuffering = false;
+        player.state.playback.downloadSpeedBps = 0;
+        tracks.resetTracks();
+        nowPlaying.clearNowPlaying();
+        hideHistory.value = false;
+    };
+
+    const beginPlaybackRequest = (sources: string[], retry: () => Promise<unknown>) => {
+        const id = ++loadRequestId;
+        const request: PendingPlaybackRequest = {
+            id,
+            contextId: `${playlistSourceClientId}-${id}`,
+            key: sources[0]?.trim() || "",
+            sourceKeys: new Set([sources[0]?.trim() || ""]),
+            hasPreparedLoad: false,
+            retry,
+        };
+        pendingLoadRequest = request;
+        currentLoadContextId = request.contextId;
+        failedLoadRetry = null;
+        clearLoadError();
+        return request;
+    };
+
+    const onLoadError = (error: unknown, request: PendingPlaybackRequest) => {
+        if (request.id !== loadRequestId) return;
+        failedLoadRetry = request.retry;
+        pendingLoadRequest = null;
+        currentLoadContextId = null;
+        failLoading(request.key, error);
+        resetFailedPlayback();
+    };
+
+    const onSourceLoadState = (state: SourceLoadState) => {
+        if (pendingLoadRequest) {
+            // Snapshots have no client request ID. Bind their canonical key through the
+            // identified prepared event first; earlier preparation failures reach the RPC catch.
+            if (!pendingLoadRequest.hasPreparedLoad) return;
+            if (state.loadingKey && !pendingLoadRequest.sourceKeys.has(state.loadingKey)) return;
+        }
+        if (!applySourceLoadState(state, player.state.media.url)) return;
+        // A command result may arrive after mpv has already failed to open it.
+        loadRequestId += 1;
+        pendingLoadRequest = null;
+        currentLoadContextId = null;
+        failedLoadRetry = null;
+        resetFailedPlayback();
+    };
+
+    const onPlaybackLoadPrepared = ({ playbackKey, resumePosition, requestId }: {
+        playbackKey: string;
+        resumePosition: number;
+        requestId?: string | null;
+    }) => {
+        const isLocalRequest = requestId?.startsWith(`${playlistSourceClientId}-`);
+        if (isLocalRequest) {
+            if (requestId !== currentLoadContextId) return;
+            if (pendingLoadRequest) {
+                pendingLoadRequest.sourceKeys.add(playbackKey);
+                pendingLoadRequest.key = playbackKey;
+                pendingLoadRequest.hasPreparedLoad = true;
+            }
+        } else {
+            // Core has accepted an external playback task. Its actual source must also
+            // own file-loaded/history, and a pending local confirmation cannot override it.
+            loadRequestId += 1;
+            pendingLoadRequest = null;
+            currentLoadContextId = null;
+            failedLoadRetry = null;
+            beginLoading(playbackKey);
+        }
+        player.state.media.url = playbackKey;
+        loadingUrl.value = playbackKey;
+        pendingResume.value = { url: playbackKey, position: resumePosition };
+    };
+
     const playSource = async (
         keyOrUrl: string,
         preferredTitle?: string,
@@ -291,7 +395,12 @@ export const usePlaybackFlow = ({
     ) => {
         const requestedKey = keyOrUrl.trim();
         if (!requestedKey) return;
+        const request = beginPlaybackRequest(
+            [requestedKey],
+            () => playSource(requestedKey, preferredTitle, options),
+        );
         await triggerPlaybackIntent();
+        if (request.id !== loadRequestId) return;
         resetPlaybackTimeline();
         hideHistory.value = true;
         nowPlaying.clearArtwork();
@@ -308,12 +417,14 @@ export const usePlaybackFlow = ({
         player.state.playback.isBuffering = false;
         player.state.playback.downloadSpeedBps = 0;
         player.state.playback.hwdecCurrent = "";
-        loadingUrl.value = requestedKey;
-        isLoading.value = true;
+        beginLoading(requestedKey);
         const result = await player.loadPlaybackSource(
             requestedKey,
             preferredTitle?.trim() || undefined,
-        );
+            request.contextId,
+        ).catch((error) => onLoadError(error, request));
+        if (!result || request.id !== loadRequestId) return;
+        pendingLoadRequest = null;
         if (result.superseded) return;
         const playbackKey = result.playbackKey?.trim() || requestedKey;
         player.state.media.url = playbackKey;
@@ -354,19 +465,21 @@ export const usePlaybackFlow = ({
 
     const continuePlaylistSourceOperation = async (
         action: { operationId: string; suggestedName: string; itemCount: number; sourceLabel: string | null },
+        request: PendingPlaybackRequest,
     ) => {
         const confirmation = await confirmPlaylistCreation(
             action.suggestedName,
             action.itemCount,
             action.sourceLabel ?? undefined,
         );
+        if (request.id !== loadRequestId) return;
         const result = await playlistSourceClient.continue({
-            clientId: playlistSourceClientId,
+            clientId: request.contextId,
             operationId: action.operationId,
             createPlaylist: confirmation.shouldCreate,
             playlistName: confirmation.shouldCreate ? confirmation.name : null,
         });
-        if (result.playlistId) {
+        if (result.playlistId && request.id === loadRequestId) {
             try {
                 await onPlaylistCreated?.(result.playlistId);
             } catch (error) {
@@ -380,32 +493,40 @@ export const usePlaybackFlow = ({
         sources: string[],
         preferredTitle?: string,
     ) => {
-        const requestedKey = sources.length === 1 ? sources[0]?.trim() || "" : "";
+        const selectedSources = [...sources];
+        const requestedKey = selectedSources[0]?.trim() || "";
+        const request = beginPlaybackRequest(
+            selectedSources,
+            () => preparePlaylistSourceOperation(selectedSources, preferredTitle),
+        );
         await triggerPlaybackIntent();
+        if (request.id !== loadRequestId) return;
         resetPlaybackTimeline();
         hideHistory.value = true;
         nowPlaying.clearArtwork();
         tracks.resetTracks();
-        if (requestedKey) {
-            player.state.media.url = requestedKey;
-            player.state.media.isLivePlayback = shouldTreatAsLivePlayback(requestedKey);
-            player.state.media.title = rememberPreferredTitle(
-                requestedKey,
-                preferredTitle,
-            );
-            loadingUrl.value = requestedKey;
-            isLoading.value = true;
-        }
+        player.state.media.url = requestedKey;
+        player.state.media.isLivePlayback = shouldTreatAsLivePlayback(requestedKey);
+        player.state.media.title = rememberPreferredTitle(
+            requestedKey,
+            preferredTitle,
+        );
+        beginLoading(requestedKey);
         const prepared = await playlistSourceClient.prepare({
-            clientId: playlistSourceClientId,
-            sources,
+            clientId: request.contextId,
+            sources: selectedSources,
             preferredTitle: preferredTitle ?? null,
-        });
+        }).catch((error) => onLoadError(error, request));
+        if (!prepared || request.id !== loadRequestId) return;
         const result = prepared.type === "clientActionRequired"
-            ? await continuePlaylistSourceOperation(prepared.action)
+            ? await continuePlaylistSourceOperation(prepared.action, request).catch(
+                (error) => onLoadError(error, request),
+            )
             : prepared.result;
+        if (!result || request.id !== loadRequestId) return result;
+        pendingLoadRequest = null;
         if (result.superseded) return result;
-        const playbackKey = result.playbackKey?.trim() || sources[0]?.trim() || "";
+        const playbackKey = result.playbackKey?.trim() || requestedKey;
         const isLivePlayback = prepared.type === "clientActionRequired"
             ? prepared.isLivePlayback ?? result.isLivePlayback
             : result.isLivePlayback;
@@ -499,11 +620,15 @@ export const usePlaybackFlow = ({
     };
 
     const onUpdateUrl = (value: string) => {
+        loadRequestId += 1;
+        pendingLoadRequest = null;
+        currentLoadContextId = null;
+        failedLoadRetry = null;
+        clearLoadError();
         player.state.media.url = value;
         player.state.media.title = "";
         player.state.media.isLivePlayback = false;
-        isLoading.value = false;
-        loadingUrl.value = "";
+        finishLoading();
         player.state.playback.isBuffering = false;
         player.state.playback.downloadSpeedBps = 0;
         player.state.playback.hwdecCurrent = "";
@@ -522,8 +647,12 @@ export const usePlaybackFlow = ({
     };
 
     const onStopPlayback = async () => {
-        isLoading.value = false;
-        loadingUrl.value = "";
+        loadRequestId += 1;
+        pendingLoadRequest = null;
+        currentLoadContextId = null;
+        failedLoadRetry = null;
+        clearLoadError();
+        finishLoading();
         nowPlaying.clearNowPlaying();
         await history.recordStop(
             player.state.media.url,
@@ -548,6 +677,16 @@ export const usePlaybackFlow = ({
         tracks.resetTracks();
         hideAllMenus();
         isInfoOpen.value = false;
+    };
+
+    const onRetryFailedLoad = async () => {
+        const url = failedUrl.value;
+        if (!url) return;
+        if (failedLoadRetry) {
+            await failedLoadRetry();
+        } else {
+            await playSource(url, preferredTitleByUrl.get(url));
+        }
     };
 
     const isLoadingForCurrentUrl = computed(
@@ -577,6 +716,9 @@ export const usePlaybackFlow = ({
         onPlayHistory,
         onPlayNetwork,
         onUpdateUrl,
+        onSourceLoadState,
+        onPlaybackLoadPrepared,
+        onRetryFailedLoad,
         updateLivePlaybackForDuration,
         resolveMediaTitle,
         onStopPlayback,

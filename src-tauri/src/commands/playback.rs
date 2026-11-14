@@ -110,6 +110,8 @@ pub(crate) fn mpv_set_option_string(
 pub(crate) struct LoadPlaybackSourcePayload {
     key_or_url: String,
     #[serde(default)]
+    pub request_id: Option<String>,
+    #[serde(default)]
     preferred_title: Option<String>,
     #[serde(default = "default_auto_play")]
     auto_play: bool,
@@ -121,10 +123,16 @@ impl LoadPlaybackSourcePayload {
     pub(crate) fn new(key_or_url: String, preferred_title: Option<String>) -> Self {
         Self {
             key_or_url,
+            request_id: None,
             preferred_title,
             auto_play: true,
             resume_position: None,
         }
+    }
+
+    fn with_request_id(mut self, request_id: String) -> Self {
+        self.request_id = Some(request_id);
+        self
     }
 
     pub(crate) fn new_cast_navigation(
@@ -133,6 +141,7 @@ impl LoadPlaybackSourcePayload {
     ) -> Self {
         Self {
             key_or_url,
+            request_id: None,
             preferred_title,
             auto_play: false,
             // Cast navigation starts both outputs at the same deterministic position. The
@@ -158,6 +167,7 @@ pub(crate) struct LoadPlaybackSourceResult {
 struct PlaybackLoadPreparedPayload {
     playback_key: String,
     resume_position: f64,
+    request_id: Option<String>,
 }
 
 fn superseded_load_result() -> LoadPlaybackSourceResult {
@@ -278,7 +288,8 @@ pub(crate) async fn prepare_playlist_source_operation(
         let playback = load_source(
             &app,
             &state,
-            LoadPlaybackSourcePayload::new(playback_key, playback_title),
+            LoadPlaybackSourcePayload::new(playback_key, playback_title)
+                .with_request_id(client_id.to_string()),
         )
         .await?;
         return Ok(PreparePlaylistSourceOperationResultDto::Completed {
@@ -401,7 +412,8 @@ pub(crate) async fn continue_playlist_source_operation(
     let playback = load_source(
         &app,
         &state,
-        LoadPlaybackSourcePayload::new(playback_key, playback_title),
+        LoadPlaybackSourcePayload::new(playback_key, playback_title)
+            .with_request_id(client_id.to_string()),
     ).await;
     let playback = match playback {
         Ok(playback) => playback,
@@ -726,6 +738,7 @@ pub(crate) async fn load_source(
     payload: LoadPlaybackSourcePayload,
 ) -> Result<LoadPlaybackSourceResult, String> {
     let request_key = payload.key_or_url.trim().to_string();
+    let request_id = payload.request_id.clone();
     let preferred_title = payload.preferred_title.and_then(|t| {
         let trimmed = t.trim().to_string();
         if trimmed.is_empty() { None } else { Some(trimmed) }
@@ -839,6 +852,7 @@ pub(crate) async fn load_source(
                 PlaybackLoadPreparedPayload {
                     playback_key: source_key.clone(),
                     resume_position,
+                    request_id: request_id.clone(),
                 },
             ) {
                 log::warn!("failed to emit prepared playback load: {error}");
@@ -926,7 +940,31 @@ pub(crate) async fn load_source(
 
 #[cfg(test)]
 mod tests {
-    use super::parse_skip_intro_seconds;
+    use super::{parse_skip_intro_seconds, LoadPlaybackSourcePayload, PlaybackLoadPreparedPayload};
+
+    #[test]
+    fn preserves_optional_client_request_identity_in_prepared_events() {
+        let payload: LoadPlaybackSourcePayload = serde_json::from_value(serde_json::json!({
+            "keyOrUrl": "https://example.invalid/video.mp4",
+            "requestId": "desktop-open-42",
+        })).unwrap();
+        let prepared = serde_json::to_value(PlaybackLoadPreparedPayload {
+            playback_key: "/media/resolved.mp4".to_string(),
+            resume_position: 12.0,
+            request_id: payload.request_id,
+        }).unwrap();
+        assert_eq!(prepared["requestId"], "desktop-open-42");
+        assert_eq!(prepared["playbackKey"], "/media/resolved.mp4");
+    }
+
+    #[test]
+    fn accepts_legacy_load_requests_without_a_client_request_id() {
+        let payload: LoadPlaybackSourcePayload = serde_json::from_value(serde_json::json!({
+            "keyOrUrl": "/media/video.mp4",
+        })).unwrap();
+        assert!(payload.request_id.is_none());
+        assert!(LoadPlaybackSourcePayload::new("/media/video.mp4".to_string(), None).request_id.is_none());
+    }
 
     #[test]
     fn parses_positive_skip_intro_seconds() {
