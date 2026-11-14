@@ -390,26 +390,29 @@ pub fn load_ui_state(app: &tauri::AppHandle) -> Result<UiState, String> {
     })
 }
 
-pub fn load_setting_value(app: &tauri::AppHandle, label: &str) -> Result<Option<String>, String> {
+fn stored_setting_value(state: &UiState, label: &str) -> Option<String> {
+    state.settings.as_ref()?.groups.as_ref()?.iter()
+        .flat_map(|group| &group.items)
+        .find(|item| item.label == label)
+        .map(|item| item.value.trim().to_string())
+}
+
+fn load_stored_setting_value(app: &tauri::AppHandle, label: &str) -> Result<Option<String>, String> {
     let path = ui_state_file_path(app)?;
     let legacy_path = legacy_ui_state_file_path(app)?;
     let cache = ui_state_cache().lock().map_err(|error| error.to_string())?;
     let state = load_state_from_disk(&path, &legacy_path, &cache)?;
 
-    let value = state
-        .settings
-        .and_then(|settings| settings.groups)
-        .and_then(|groups| {
-            groups
-                .into_iter()
-                .flat_map(|group| group.items.into_iter())
-                .find(|item| item.label == label)
-                .map(|item| item.value)
-        })
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty());
+    Ok(stored_setting_value(&state, label))
+}
 
-    Ok(value)
+pub fn load_setting_value(app: &tauri::AppHandle, label: &str) -> Result<Option<String>, String> {
+    Ok(load_stored_setting_value(app, label)?.filter(|value| !value.is_empty()))
+}
+
+pub(crate) fn load_ytdl_path(app: &tauri::AppHandle) -> Result<Option<String>, String> {
+    // An absent setting allows discovery; an explicitly empty path disables the tool.
+    load_stored_setting_value(app, "SOIA_YTDL_PATH")
 }
 
 const YTDL_COOKIES_FROM_BROWSER_LABEL: &str = "SOIA_YTDL_COOKIES_FROM_BROWSER";
@@ -530,6 +533,24 @@ mod tests {
                 "createdAt": 100,
             }],
         })).unwrap()
+    }
+
+    #[test]
+    fn cleared_ytdlp_path_remains_distinct_from_unset_after_reloading_settings() {
+        let directory = TestDirectory::new();
+        let path = directory.0.join(STATE_FILE_NAME);
+        let legacy_path = directory.0.join(LEGACY_STATE_FILE_NAME);
+        let state: UiState = serde_json::from_value(serde_json::json!({
+            "settings": { "groups": [{
+                "title": "Tools",
+                "items": [{ "label": "SOIA_YTDL_PATH", "value": "  " }],
+            }] },
+        })).unwrap();
+        json_io::write_json(&path, &state).unwrap();
+
+        let reloaded = load_state_from_disk(&path, &legacy_path, &None).unwrap();
+        assert_eq!(stored_setting_value(&reloaded, "SOIA_YTDL_PATH"), Some(String::new()));
+        assert!(stored_setting_value(&UiState::default(), "SOIA_YTDL_PATH").is_none());
     }
 
     #[test]

@@ -10,7 +10,7 @@ mod ytdlp;
 #[cfg(target_os = "macos")]
 pub(crate) use ffi::SoiaUtils;
 pub(crate) use handle::MpvHandle;
-pub(crate) use ytdlp::try_resolve as try_resolve_with_ytdlp;
+pub(crate) use ytdlp::{try_resolve as try_resolve_with_ytdlp, ResolvedMpvMedia};
 
 pub(crate) const USE_SMB_STREAM_PROXY: bool = true;
 pub(crate) const USE_WEBDAV_STREAM_PROXY: bool = true;

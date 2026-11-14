@@ -101,6 +101,7 @@ export const applyYtdlSettings = async (
     ytdlCookiesFromBrowser?: string,
     ytdlMaxHeight?: number,
     ytdlVideoCodec?: string,
+    discoverYtdlPath?: boolean,
 ): Promise<YtdlSettingsState | null> => {
     try {
         return await invoke<YtdlSettingsState>("apply_ytdl_settings", {
@@ -108,6 +109,7 @@ export const applyYtdlSettings = async (
             ytdlCookiesFromBrowser,
             ytdlMaxHeight,
             ytdlVideoCodec,
+            discoverYtdlPath,
         });
     } catch {
         return null;

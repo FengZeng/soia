@@ -1,4 +1,4 @@
-use log::info;
+use log::{info, warn};
 
 use crate::media_gateway::ProgressiveRemuxFormat;
 use crate::ytdlp::ResolvedCastStreams;
@@ -174,12 +174,20 @@ pub(crate) async fn resolve(
     }
     let streams = match crate::ytdlp::resolve_for_cast(app, url).await {
         Ok(Some(streams)) => streams,
-        Ok(None) => return Err("yt-dlp did not return a castable stream".to_string()),
-        Err(error) => return Err(error),
+        Ok(None) => return Err(cast_resolution_error("yt-dlp did not return a castable stream")),
+        Err(error) => return Err(cast_resolution_error(&error)),
     };
     // Past this point the original URL is a webpage, not media. Falling back to it would leave the
     // receiver spinning on HTML, so a failure here is reported instead of swallowed.
     Ok(cast_source_from_streams(streams))
+}
+
+fn cast_resolution_error(error: &str) -> String {
+    warn!(
+        "casting: yt-dlp source resolution failed: {}",
+        crate::ytdlp::redact_error_for_log(error),
+    );
+    crate::ytdlp::format_failure_message(error)
 }
 
 fn needs_ytdlp_resolution(url: &str) -> bool {
@@ -354,7 +362,26 @@ fn infer_http_mime(url: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{classify_direct_source, infer_http_mime, needs_ytdlp_resolution, CastMediaSource};
+    use super::{cast_resolution_error, classify_direct_source, infer_http_mime, needs_ytdlp_resolution, CastMediaSource};
+
+    #[test]
+    fn cast_extraction_failures_use_settings_guidance_without_raw_details() {
+        let error = "ERROR: [youtube] private-id: Sign in to confirm you are not a bot. Use --cookies-from-browser. See https://user:password@example.invalid/watch?token=private";
+        assert_eq!(
+            cast_resolution_error(error),
+            "YouTube requires sign-in verification. Configure Browser Cookies in Settings, then try again.",
+        );
+        assert_eq!(
+            cast_resolution_error("ERROR: Could not read browser cookies: Permission denied"),
+            "Browser cookies could not be read. Check Browser Cookies in Settings, then try again.",
+        );
+        assert!(cast_resolution_error("yt-dlp is not configured for webpage casting")
+            .contains("Settings > Video Download Tool (yt-dlp)"));
+        assert_eq!(
+            cast_resolution_error("yt-dlp did not return a castable stream"),
+            "Unable to extract playable media from this page. Check access to the page and try again.",
+        );
+    }
 
     #[test]
     fn classifies_local_http_and_smb_sources_without_leaking_them_to_dtos() {

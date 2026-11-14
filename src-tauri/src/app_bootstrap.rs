@@ -16,7 +16,6 @@ use tauri::Manager;
 use tokio::time::{interval, Duration};
 
 const LOG_LEVEL_SETTING_LABEL: &str = "SOIA_LOG_LEVEL";
-const YTDL_PATH_SETTING_LABEL: &str = "SOIA_YTDL_PATH";
 const NETWORK_PARALLEL_DOWNLOAD_SETTING_LABEL: &str = "NETWORK_PARALLEL_DOWNLOAD";
 const DEFAULT_SPEED_SETTING_LABEL: &str = "Default Speed";
 const DEFAULT_LOG_LEVEL: &str = "Info";
@@ -527,7 +526,10 @@ fn to_mpv_msg_level(level: &str) -> &'static str {
 }
 
 pub(crate) fn resolve_ytdl_path(app: &tauri::AppHandle) -> Option<String> {
-    if let Some(configured_path) = load_setting_value(app, YTDL_PATH_SETTING_LABEL) {
+    if let Some(configured_path) = ui_state_store::load_ytdl_path(app).ok().flatten() {
+        if configured_path.is_empty() {
+            return None;
+        }
         let resolved = normalize_existing_ytdl_path(configured_path);
         if resolved.is_none() {
             warn!("Configured yt-dlp path is unavailable; skipping ytdl startup options");

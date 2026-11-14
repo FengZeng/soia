@@ -10,6 +10,7 @@ const MAX_COMPLETED_OPERATIONS: usize = 64;
 
 struct PendingOperation {
     client_id: String,
+    generation: u64,
     prepared_playlist: PreparedPlaylist,
     playback_key: String,
     playback_title: Option<String>,
@@ -39,6 +40,7 @@ pub(crate) struct PlaylistSourceOperationStore {
 
 pub(crate) enum PlaylistSourceOperationClaim {
     Execute {
+        generation: u64,
         prepared_playlist: PreparedPlaylist,
         playback_key: String,
         playback_title: Option<String>,
@@ -54,6 +56,7 @@ impl PlaylistSourceOperationStore {
     pub(crate) fn begin(
         &self,
         client_id: String,
+        generation: u64,
         prepared_playlist: PreparedPlaylist,
         playback_key: String,
         playback_title: Option<String>,
@@ -68,6 +71,7 @@ impl PlaylistSourceOperationStore {
         let operation_id = uuid::Uuid::now_v7().to_string();
         state.pending.insert(operation_id.clone(), PendingOperation {
             client_id,
+            generation,
             prepared_playlist,
             playback_key,
             playback_title,
@@ -106,6 +110,7 @@ impl PlaylistSourceOperationStore {
             .get(operation_id)
             .expect("checked pending playlist source operation");
         Ok(PlaylistSourceOperationClaim::Execute {
+            generation: operation.generation,
             prepared_playlist: operation.prepared_playlist.clone(),
             playback_key: operation.playback_key.clone(),
             playback_title: operation.playback_title.clone(),
@@ -197,7 +202,7 @@ mod tests {
     fn only_the_originating_client_can_take_an_operation() {
         let store = PlaylistSourceOperationStore::new();
         let operation_id = store
-            .begin("desktop-a".to_string(), prepared(), "https://example.test/video.mp4".to_string(), None)
+            .begin("desktop-a".to_string(), 1, prepared(), "https://example.test/video.mp4".to_string(), None)
             .expect("begin operation");
 
         assert!(store.claim("desktop-b", &operation_id).is_err());
@@ -208,7 +213,7 @@ mod tests {
     fn completed_operation_returns_its_cached_result_to_the_same_client() {
         let store = PlaylistSourceOperationStore::new();
         let operation_id = store
-            .begin("desktop-a".to_string(), prepared(), "https://example.test/video.mp4".to_string(), None)
+            .begin("desktop-a".to_string(), 1, prepared(), "https://example.test/video.mp4".to_string(), None)
             .expect("begin operation");
         let _ = store.claim("desktop-a", &operation_id).expect("claim operation");
         store.complete("desktop-a".to_string(), operation_id.clone(), Ok(result()))
@@ -226,7 +231,7 @@ mod tests {
     fn completed_failure_is_replayed_without_claiming_the_operation_again() {
         let store = PlaylistSourceOperationStore::new();
         let operation_id = store
-            .begin("desktop-a".to_string(), prepared(), "https://example.test/video.mp4".to_string(), None)
+            .begin("desktop-a".to_string(), 1, prepared(), "https://example.test/video.mp4".to_string(), None)
             .expect("begin operation");
         let _ = store.claim("desktop-a", &operation_id).expect("claim operation");
         store.complete(

@@ -4,6 +4,7 @@ export type SourceLoadState = {
     loading: boolean;
     loadingKey: string | null;
     error: string | null;
+    revision?: number;
 };
 
 const loadErrorMessage = (error: unknown): string => {

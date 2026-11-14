@@ -8,6 +8,7 @@ import {
     primaryMonitor,
 } from "@tauri-apps/api/window";
 import type { ProgressPayload } from "../types/media";
+import type { PlaybackEventIdentity, PlaybackLoadCancelledPayload, PlaybackLoadPreparedPayload, PlaybackLoadStartedPayload } from "../types/events";
 import type {
     CoreClient,
 } from "../core-client/CoreClient";
@@ -18,12 +19,6 @@ import type { SourceLoadState } from "./usePlaybackLoadingState";
 
 type EndFilePayload = {
     reason?: string;
-};
-
-type PlaybackLoadPreparedPayload = {
-    playbackKey: string;
-    resumePosition: number;
-    requestId?: string | null;
 };
 
 type PlayerEventApi = Pick<PlayerApi, "state" | "syncFullscreen">;
@@ -52,6 +47,7 @@ type AppEventBindingsOptions = {
     onKeydown: (event: KeyboardEvent) => void;
     onDoubleClick: (event: MouseEvent) => void;
     setWindowControlsVisible: (visible: boolean) => Promise<void>;
+    acceptPlaybackEvent: (identity: PlaybackEventIdentity | null | undefined) => boolean;
     onFileLoaded?: () => void | Promise<void>;
     onPlaybackRestart?: () => void | Promise<void>;
     onRemoteSeekStarted?: () => void;
@@ -59,7 +55,9 @@ type AppEventBindingsOptions = {
     onProgress?: (payload: ProgressPayload) => void;
     onEndFile?: (payload: EndFilePayload) => void | Promise<void>;
     onSourceLoadState?: (state: SourceLoadState) => void;
+    onPlaybackLoadStarted?: (payload: PlaybackLoadStartedPayload) => void;
     onPlaybackLoadPrepared?: (payload: PlaybackLoadPreparedPayload) => void;
+    onPlaybackLoadCancelled?: (payload: PlaybackLoadCancelledPayload) => void;
     onPlaybackSpeedChange?: (speed: number) => void;
     resolveMediaTitle?: (incomingTitle: string, currentUrl: string) => string;
 };
@@ -78,6 +76,7 @@ export const useAppEventBindings = ({
     onKeydown,
     onDoubleClick,
     setWindowControlsVisible,
+    acceptPlaybackEvent,
     onFileLoaded,
     onPlaybackRestart,
     onRemoteSeekStarted,
@@ -85,12 +84,16 @@ export const useAppEventBindings = ({
     onProgress,
     onEndFile,
     onSourceLoadState,
+    onPlaybackLoadStarted,
     onPlaybackLoadPrepared,
+    onPlaybackLoadCancelled,
     onPlaybackSpeedChange,
     resolveMediaTitle,
 }: AppEventBindingsOptions) => {
     let stopPlaybackController: (() => void) | null = null;
+    let unlistenPlaybackLoadStarted: UnlistenFn | null = null;
     let unlistenPlaybackLoadPrepared: UnlistenFn | null = null;
+    let unlistenPlaybackLoadCancelled: UnlistenFn | null = null;
     let unlistenFileLoaded: UnlistenFn | null = null;
     let unlistenPlaybackRestart: UnlistenFn | null = null;
     let unlistenRemoteSeekStarted: UnlistenFn | null = null;
@@ -164,6 +167,7 @@ export const useAppEventBindings = ({
             loading: snapshot.sourceLoading,
             loadingKey: snapshot.sourceLoadingKey,
             error: snapshot.sourceLoadError,
+            revision: snapshot.revision,
         });
         if (onProgress) {
             onProgress({
@@ -192,12 +196,23 @@ export const useAppEventBindings = ({
         const playbackController = createPlaybackController(coreClient);
         stopPlaybackController = playbackController.start(applyPlaybackSnapshot);
 
+        unlistenPlaybackLoadStarted = await listen<PlaybackLoadStartedPayload>(
+            "playback-load-started",
+            (event) => onPlaybackLoadStarted?.(event.payload),
+        );
+
         unlistenPlaybackLoadPrepared = await listen<PlaybackLoadPreparedPayload>(
             "playback-load-prepared",
             (event) => onPlaybackLoadPrepared?.(event.payload),
         );
 
-        unlistenFileLoaded = await listen("file_loaded", () => {
+        unlistenPlaybackLoadCancelled = await listen<PlaybackLoadCancelledPayload>(
+            "playback-load-cancelled",
+            (event) => onPlaybackLoadCancelled?.(event.payload),
+        );
+
+        unlistenFileLoaded = await listen<PlaybackEventIdentity | null>("file_loaded", (event) => {
+            if (!acceptPlaybackEvent(event.payload)) return;
             player.state.media.isFileLoaded = true;
             player.state.media.lastLoadedUrl = player.state.media.url;
             ui.resetInactivityTimer();
@@ -206,7 +221,8 @@ export const useAppEventBindings = ({
             }
         });
 
-        unlistenPlaybackRestart = await listen("mpv-playback-restart", () => {
+        unlistenPlaybackRestart = await listen<PlaybackEventIdentity | null>("mpv-playback-restart", (event) => {
+            if (!acceptPlaybackEvent(event.payload)) return;
             if (onPlaybackRestart) {
                 void onPlaybackRestart();
             }
@@ -363,7 +379,9 @@ export const useAppEventBindings = ({
 
     onUnmounted(() => {
         stopPlaybackController?.();
+        unlistenPlaybackLoadStarted?.();
         unlistenPlaybackLoadPrepared?.();
+        unlistenPlaybackLoadCancelled?.();
         unlistenFileLoaded?.();
         unlistenPlaybackRestart?.();
         unlistenRemoteSeekStarted?.();

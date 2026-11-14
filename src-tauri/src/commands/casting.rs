@@ -41,15 +41,26 @@ pub(crate) async fn connect_cast_device(
     state: tauri::State<'_, AppState>,
     device_id: String,
 ) -> Result<CastSnapshotDto, CastErrorDto> {
-    let _playback_command_lock = state.playback_command_lock.lock().await;
+    let generation = state.playback_load_coordinator.current();
     let playback = state.playback_state.current();
+    let output = crate::core::playback_service::PlaybackService::current_output_target(&state);
     let playback_key = playback.playback_key.clone().ok_or_else(|| media_error("no current playback source"))?;
-    let source = crate::casting::source::resolve(&app, &playback_key)
-        .await
+    let source = state.playback_load_coordinator.run_until_current(generation,
+        crate::casting::source::resolve(&app, &playback_key),
+    ).await.ok_or_else(|| media_error("playback source changed while preparing casting"))?
         .map_err(|error| media_error(&error))?;
-    let title = playback.title.clone();
-    let duration = (playback.duration > 0.0).then_some(playback.duration);
-    let position = playback.position.max(0.0);
+    let _playback_command_lock = state.playback_command_lock.lock().await;
+    let current = state.playback_state.current();
+    if state.playback_load_coordinator.current() != generation
+        || current.playback_session_id != playback.playback_session_id
+        || current.source_loading
+        || crate::core::playback_service::PlaybackService::current_output_target(&state) != output
+    {
+        return Err(media_error("playback source changed while preparing casting"));
+    }
+    let title = current.title.clone();
+    let duration = (current.duration > 0.0).then_some(current.duration);
+    let position = current.position.max(0.0);
     let app_for_media = app.clone();
     let result = state
         .casting_service
@@ -70,6 +81,32 @@ pub(crate) async fn connect_cast_device(
             )
         })
         .await;
+    let result = if result.is_ok() && state.playback_load_coordinator.current() != generation {
+        let _ = state.casting_service.command(CastProtocolCommand::Stop).await;
+        let _ = state.casting_service.disconnect().await;
+        Err(media_error("playback source changed while connecting the receiver"))
+    } else { result };
+    let result = match result {
+        Ok(_) => {
+            let controls = if !current.is_playing {
+                state.casting_service.command(CastProtocolCommand::Pause).await.map(|_| ())
+            } else { Ok(()) };
+            let controls = if controls.is_ok() && current.volume != playback.volume {
+                state.casting_service.command(CastProtocolCommand::SetVolume { volume: current.volume }).await.map(|_| ())
+            } else { controls };
+            match controls {
+                Ok(()) if state.playback_load_coordinator.current() == generation => {
+                    Ok(state.casting_service.current_snapshot())
+                }
+                result => {
+                    let _ = state.casting_service.command(CastProtocolCommand::Stop).await;
+                    let _ = state.casting_service.disconnect().await;
+                    Err(result.err().unwrap_or_else(|| media_error("playback source changed while applying receiver controls")))
+                }
+            }
+        }
+        Err(error) => Err(error),
+    };
     let result = match result {
         Ok(snapshot) => match state.playback_service.pause_local_for_cast_handoff() {
             Ok(()) => Ok(snapshot),
@@ -98,7 +135,7 @@ pub(crate) async fn connect_cast_device(
     }
     if let Ok(snapshot) = &result {
         if let Some(session_id) = snapshot.session_id.as_deref() {
-            start_cast_status_poll(app.clone(), session_id.to_string());
+            start_cast_status_poll(app.clone(), session_id.to_string(), generation);
         }
     }
     result
@@ -107,15 +144,13 @@ pub(crate) async fn connect_cast_device(
 /// Reloads the currently selected receiver with a new playback source. The receiver transport is
 /// reused, while CastingService allocates a new Core session ID and media lease. Local mpv is
 /// intentionally updated by the navigation command only after the remote LOAD succeeds.
-pub(crate) async fn reload_active_cast_source(
+pub(crate) async fn reload_active_cast_source_prepared(
     app: &tauri::AppHandle,
     state: &AppState,
-    playback_key: String,
+    source: CastMediaSource,
     title: Option<String>,
+    generation: u64,
 ) -> Result<CastSnapshotDto, CastErrorDto> {
-    let source = crate::casting::source::resolve(app, &playback_key)
-        .await
-        .map_err(|error| media_error(&error))?;
     let app_for_media = app.clone();
     let result = state
         .casting_service
@@ -139,7 +174,7 @@ pub(crate) async fn reload_active_cast_source(
     emit_cast_snapshot(app, &state.casting_service.current_snapshot());
     if let Ok(snapshot) = &result {
         if let Some(session_id) = snapshot.session_id.as_deref() {
-            start_cast_status_poll(app.clone(), session_id.to_string());
+            start_cast_status_poll(app.clone(), session_id.to_string(), generation);
         }
     }
     result
@@ -230,7 +265,7 @@ fn emit_devices(app: &tauri::AppHandle, devices: &[CastDeviceDto]) {
     }
 }
 
-fn start_cast_status_poll(app: tauri::AppHandle, session_id: String) {
+fn start_cast_status_poll(app: tauri::AppHandle, session_id: String, generation: u64) {
     tauri::async_runtime::spawn(async move {
         let initial_snapshot = app.state::<AppState>().casting_service.current_snapshot();
         let mut has_been_active = matches!(
@@ -351,10 +386,15 @@ fn start_cast_status_poll(app: tauri::AppHandle, session_id: String) {
             let ended_naturally = state.casting_service.active_media_ended_naturally(&session_id)
                 || reached_end_while_playing;
             if receiver_stopped || ended_naturally {
-                let _playback_command_lock = state.playback_command_lock.lock().await;
+                let mut _playback_command_lock = Some(state.playback_command_lock.lock().await);
                 let current = state.casting_service.current_snapshot();
                 if current.session_id.as_deref() != Some(session_id.as_str()) {
                     break;
+                }
+                if state.playback_load_coordinator.current() != generation
+                    && state.playback_state.current().source_loading
+                {
+                    continue;
                 }
                 if ended_naturally
                     && !eof_auto_advance_attempted
@@ -367,15 +407,30 @@ fn start_cast_status_poll(app: tauri::AppHandle, session_id: String) {
                         .ok()
                         .and_then(|key| key.clone());
                     if let Some(ended_key) = ended_key {
-                        let advanced = crate::commands::navigation::advance_after_eof_locked(
+                        let ended_local_session = state.playback_state.current().playback_session_id;
+                        drop(_playback_command_lock.take());
+                        let advanced = crate::commands::navigation::advance_after_eof(
                             &app,
                             &state,
                             &ended_key,
+                            generation,
+                            crate::core::playback_service::PlaybackOutputTarget::Cast { session_id: session_id.clone() },
                         )
                         .await;
                         if advanced {
                             emit_cast_snapshot(&app, &state.casting_service.current_snapshot());
                             break;
+                        }
+                        _playback_command_lock = Some(state.playback_command_lock.lock().await);
+                        let latest = state.casting_service.current_snapshot();
+                        if latest.session_id.as_deref() != Some(session_id.as_str()) {
+                            break;
+                        }
+                        if state.playback_state.current().playback_session_id != ended_local_session {
+                            break;
+                        }
+                        if state.playback_state.current().source_loading {
+                            continue;
                         }
                     }
                 }

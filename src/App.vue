@@ -130,7 +130,10 @@ const {
     onPlayNetwork,
     onUpdateUrl,
     onSourceLoadState,
+    onPlaybackLoadStarted,
     onPlaybackLoadPrepared,
+    onPlaybackLoadCancelled,
+    acceptPlaybackEvent,
     onRetryFailedLoad,
     updateLivePlaybackForDuration,
     resolveMediaTitle,
@@ -498,6 +501,7 @@ useAppRuntimeBindings({
     onKeydown,
     onDoubleClick,
     setWindowControlsVisible,
+    acceptPlaybackEvent,
     onFileLoaded,
     onPlaybackRestart,
     onRemoteSeekStarted: beginSeekLoading,
@@ -505,7 +509,9 @@ useAppRuntimeBindings({
     onProgress: onProgressWithLivePlaybackUpdate,
     onEndFile,
     onSourceLoadState,
+    onPlaybackLoadStarted,
     onPlaybackLoadPrepared,
+    onPlaybackLoadCancelled,
     onPlaybackSpeedChange: (playbackSpeed) => {
         speed.currentSpeed.value = playbackSpeed;
     },

@@ -20,13 +20,13 @@ pub(crate) struct YtdlpCookieSettings {
     pub(crate) browser: Option<String>,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct YtdlpFormatSettings {
     pub(crate) max_height: u32,
     pub(crate) video_codec: YtdlpVideoCodec,
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub(crate) enum YtdlpVideoCodec {
     #[default]
     Auto,

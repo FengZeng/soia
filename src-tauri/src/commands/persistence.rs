@@ -8,7 +8,6 @@ use std::process::Command;
 use tauri::Manager;
 
 const LOG_LEVEL_SETTING_LABEL: &str = "SOIA_LOG_LEVEL";
-const YTDL_PATH_SETTING_LABEL: &str = "SOIA_YTDL_PATH";
 const DEFAULT_LOG_LEVEL: &str = "Info";
 const DEFAULT_SOIA_BUNDLE_IDENTIFIER: &str = "com.soia.player";
 
@@ -146,7 +145,7 @@ fn persisted_log_level(app: &tauri::AppHandle) -> Option<String> {
 }
 
 fn persisted_ytdl_path(app: &tauri::AppHandle) -> Option<String> {
-    crate::store::ui_state_store::load_setting_value(app, YTDL_PATH_SETTING_LABEL)
+    crate::store::ui_state_store::load_ytdl_path(app)
         .ok()
         .flatten()
 }
@@ -182,11 +181,14 @@ fn resolve_current_log_level(app: &tauri::AppHandle, configured_level: Option<St
 fn resolve_current_ytdl_path(
     app: &tauri::AppHandle,
     configured_path: Option<String>,
+    discover_empty_path: bool,
 ) -> Option<String> {
     match configured_path {
         Some(value) => configured_ytdl_path(Some(value)),
         None => {
-            if let Some(value) = persisted_ytdl_path(app) {
+            if let Some(value) = persisted_ytdl_path(app)
+                .filter(|value| !discover_empty_path || !value.is_empty())
+            {
                 return configured_ytdl_path(Some(value));
             }
             configured_ytdl_path(std::env::var("SOIA_YTDL_PATH").ok()).or_else(default_ytdl_path)
@@ -213,6 +215,7 @@ fn resolve_current_ytdlp_settings(
     configured_cookies_from_browser: Option<String>,
     configured_max_height: Option<u32>,
     configured_video_codec: Option<String>,
+    discover_empty_path: bool,
 ) -> crate::ytdlp::YtdlpSettings {
     let max_height = configured_max_height.unwrap_or_else(|| {
         crate::store::ui_state_store::load_ytdl_max_height(app)
@@ -221,7 +224,7 @@ fn resolve_current_ytdlp_settings(
         .map(|value| crate::ytdlp::YtdlpVideoCodec::from_setting(&value))
         .unwrap_or_else(|| crate::store::ui_state_store::load_ytdl_video_codec(app));
     crate::ytdlp::YtdlpSettings::new(
-        resolve_current_ytdl_path(app, configured_path),
+        resolve_current_ytdl_path(app, configured_path, discover_empty_path),
         resolve_current_ytdl_cookies_from_browser(app, configured_cookies_from_browser),
         crate::ytdlp::YtdlpFormatSettings { max_height, video_codec },
     )
@@ -586,6 +589,7 @@ pub(crate) fn apply_ytdl_settings(
     ytdl_cookies_from_browser: Option<String>,
     ytdl_max_height: Option<u32>,
     ytdl_video_codec: Option<String>,
+    discover_ytdl_path: Option<bool>,
 ) -> Result<YtdlSettingsState, String> {
     let settings = resolve_current_ytdlp_settings(
         &app,
@@ -593,6 +597,7 @@ pub(crate) fn apply_ytdl_settings(
         ytdl_cookies_from_browser,
         ytdl_max_height,
         ytdl_video_codec,
+        discover_ytdl_path.unwrap_or(false),
     );
 
     crate::ytdlp::store_runtime_settings(settings.clone());

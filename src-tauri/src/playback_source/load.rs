@@ -9,6 +9,7 @@ pub(crate) struct PreparedPlaybackSource {
     pub command_mode: LoadCommandMode,
     pub title: Option<String>,
     pub is_live_playback: bool,
+    pub resolution_error: Option<String>,
 }
 
 fn local_file_path(source: &str) -> Option<PathBuf> {
@@ -98,8 +99,25 @@ fn network_title(file_path: &str) -> Option<String> {
 async fn prepare_direct_source(
     app: &tauri::AppHandle,
     url: String,
+    resolution_error: Option<String>,
 ) -> PreparedPlaybackSource {
-    let resolved_media = crate::mpv::try_resolve_with_ytdlp(app, &url).await;
+    let resolution = match resolution_error {
+        // A playlist extractor already tried this source; do not repeat that failed request.
+        Some(error) => Err(error),
+        None => crate::mpv::try_resolve_with_ytdlp(app, &url).await,
+    };
+    prepare_direct_source_result(url, resolution)
+}
+
+fn prepare_direct_source_result(
+    url: String,
+    resolution: Result<Option<crate::mpv::ResolvedMpvMedia>, String>,
+) -> PreparedPlaybackSource {
+    let (resolved_media, resolution_error) = match resolution {
+        Ok(media) => (media, None),
+        // A probing failure must not prevent mpv from opening a native media URL.
+        Err(error) => (None, Some(error)),
+    };
     let playback_url = resolved_media
         .as_ref()
         .map(|resolved| resolved.url.clone())
@@ -116,6 +134,7 @@ async fn prepare_direct_source(
             .as_ref()
             .map(|resolved| resolved.is_live_playback)
             .unwrap_or(false),
+        resolution_error,
     }
 }
 
@@ -163,16 +182,18 @@ async fn prepare_network_source(
         command_mode: LoadCommandMode::Direct,
         title,
         is_live_playback: false,
+        resolution_error: None,
     })
 }
 
 pub(crate) async fn prepare(
     app: &tauri::AppHandle,
     source: ResolvedPlaybackSourceResult,
+    resolution_error: Option<String>,
 ) -> Result<PreparedPlaybackSource, String> {
     match source {
         ResolvedPlaybackSourceResult::Local { file_path, .. } => {
-            Ok(prepare_direct_source(app, file_path).await)
+            Ok(prepare_direct_source(app, file_path, resolution_error).await)
         }
         ResolvedPlaybackSourceResult::Webdav {
             connection_id,
@@ -181,7 +202,7 @@ pub(crate) async fn prepare(
         } => prepare_network_source(app, "webdav", &connection_id, &file_path).await,
         ResolvedPlaybackSourceResult::Dlna { resource_url, .. }
         | ResolvedPlaybackSourceResult::DirectSmb { resource_url, .. } => {
-            Ok(prepare_direct_source(app, resource_url).await)
+            Ok(prepare_direct_source(app, resource_url, resolution_error).await)
         }
         ResolvedPlaybackSourceResult::Smb {
             connection_id,
@@ -193,7 +214,7 @@ pub(crate) async fn prepare(
 
 #[cfg(test)]
 mod tests {
-    use super::{check_local_file_presence, local_file_path, network_title, source_failure_hint};
+    use super::{check_local_file_presence, local_file_path, network_title, prepare_direct_source_result, source_failure_hint};
     use std::path::PathBuf;
 
     struct TempMediaDirectory {
@@ -212,6 +233,34 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.path);
         }
+    }
+
+    #[test]
+    fn failed_resolution_preserves_native_fallback_and_its_diagnostic() {
+        let source = "https://media.example/stream";
+        let error = "yt-dlp could not resolve this website.";
+        let prepared = prepare_direct_source_result(source.to_string(), Err(error.to_string()));
+        assert_eq!(prepared.playback_url, source);
+        assert_eq!(prepared.resolution_error.as_deref(), Some(error));
+
+        let prepared = prepare_direct_source_result(source.to_string(), Ok(None));
+        assert_eq!(prepared.playback_url, source);
+        assert!(prepared.resolution_error.is_none());
+    }
+
+    #[test]
+    fn successful_resolution_keeps_the_resolved_media_without_an_error() {
+        let prepared = prepare_direct_source_result("https://media.example/page".to_string(), Ok(Some(
+            crate::mpv::ResolvedMpvMedia {
+                url: "https://media.example/stream".to_string(),
+                title: Some("Resolved media".to_string()),
+                is_live_playback: true,
+            },
+        )));
+        assert_eq!(prepared.playback_url, "https://media.example/stream");
+        assert_eq!(prepared.title.as_deref(), Some("Resolved media"));
+        assert!(prepared.is_live_playback);
+        assert!(prepared.resolution_error.is_none());
     }
 
     #[test]

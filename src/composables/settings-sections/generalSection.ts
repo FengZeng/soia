@@ -370,23 +370,25 @@ export const useGeneralSettingsSection = (isWindowsPlatform: boolean) => {
         ytdlVideoCodec: findYtdlVideoCodecItem(groups)?.value ?? null,
     });
 
-    const applyYtdlOptions = (groups: SettingGroup[]): Promise<void> => {
+    const applyYtdlOptions = (groups: SettingGroup[], discoverYtdlPath = false): Promise<void> => {
         const request = buildYtdlRequest(groups);
         const requestKey = JSON.stringify(request);
         const applyRequest = async () => {
-            if (requestKey === lastAppliedYtdlRequestKey) {
+            if (!discoverYtdlPath && requestKey === lastAppliedYtdlRequestKey) {
                 return;
             }
 
-            const requestedYtdlPath = request.ytdlPath || undefined;
-            const cookiesValue = request.ytdlCookiesFromBrowser;
-            const requestedCookiesFromBrowser =
-                cookiesValue && cookiesValue !== "Off" ? cookiesValue : undefined;
+            // Explicit empty/Off values clear runtime options before persistence catches up.
+            const requestedYtdlPath = discoverYtdlPath && !request.ytdlPath
+                ? undefined
+                : request.ytdlPath ?? undefined;
+            const requestedCookiesFromBrowser = request.ytdlCookiesFromBrowser ?? undefined;
             const applied = await applyYtdlSettings(
                 requestedYtdlPath,
                 requestedCookiesFromBrowser,
                 parseMaxHeight(request.ytdlMaxResolution ?? undefined),
                 request.ytdlVideoCodec ?? undefined,
+                discoverYtdlPath,
             );
             if (applied) {
                 lastAppliedYtdlRequestKey = requestKey;
@@ -585,10 +587,10 @@ export const useGeneralSettingsSection = (isWindowsPlatform: boolean) => {
         }, STREAM_PROXY_APPLY_DELAY_MS);
     };
 
-    const initializeStorageBackedOptions = async (groups: SettingGroup[]) => {
+    const initializeStorageBackedOptions = async (groups: SettingGroup[], discoverYtdlPath = false) => {
         await Promise.all([
             applyLoggingOptions(groups),
-            applyYtdlOptions(groups),
+            applyYtdlOptions(groups, discoverYtdlPath),
             applyProxyOptions(groups),
             applyImageDurationOptions(groups),
             applyStreamProxyOptions(groups),
@@ -715,13 +717,16 @@ export const useGeneralSettingsSection = (isWindowsPlatform: boolean) => {
 
     const resetGeneralSettings = () => {
         settingGroups.value = cloneSettingGroups();
-        void initializeStorageBackedOptions(settingGroups.value);
+        void initializeStorageBackedOptions(settingGroups.value, true);
         applyVisualSettings(settingGroups.value);
     };
 
     const loadGeneralSettings = async (storedGroups?: StoredSettingGroup[]) => {
         const groups = mergeSettingGroups(storedGroups);
-        await initializeStorageBackedOptions(groups);
+        const hasStoredYtdlPath = storedGroups?.some((group) =>
+            group.items.some((item) => item.label === YTDL_PATH_SETTING_LABEL),
+        ) ?? false;
+        await initializeStorageBackedOptions(groups, !hasStoredYtdlPath);
         settingGroups.value = groups;
         lastWallpaperModeValue = findWallpaperModeValue(groups);
         lastMpvConfigPathValue = groups

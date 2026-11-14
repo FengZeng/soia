@@ -42,6 +42,7 @@ pub(crate) struct PlaybackService {
     sender: mpsc::Sender<QueuedCommand>,
     recent_results: Mutex<VecDeque<CachedCommandResult>>,
     local_presentation_before_cast: Mutex<Option<LocalPlaybackPresentation>>,
+    commands_in_flight: super::playback_loading::CommandResultFlights,
 }
 
 struct QueuedCommand {
@@ -80,6 +81,7 @@ impl PlaybackService {
             sender,
             recent_results: Mutex::new(VecDeque::with_capacity(COMMAND_RESULT_CACHE_CAPACITY)),
             local_presentation_before_cast: Mutex::new(None),
+            commands_in_flight: Default::default(),
         }
     }
 
@@ -201,6 +203,16 @@ impl PlaybackService {
         state: &AppState,
         envelope: CommandEnvelopeDto,
     ) -> Result<CommandResultDto, CoreErrorDto> {
+        self.commands_in_flight.run(&envelope.client_id, &envelope.command_id,
+            self.execute_once(app, state, envelope.clone())).await
+    }
+
+    async fn execute_once(
+        &self,
+        app: &tauri::AppHandle,
+        state: &AppState,
+        envelope: CommandEnvelopeDto,
+    ) -> Result<CommandResultDto, CoreErrorDto> {
         if envelope.command_id.trim().is_empty() || envelope.client_id.trim().is_empty() {
             return Err(CoreErrorDto::InvalidCommand { message: "commandId and clientId are required".into() });
         }
@@ -209,8 +221,29 @@ impl PlaybackService {
                 message: "navigation commands must be dispatched through the navigation service".into(),
             });
         }
+        if let Some(result) = self.cached_result(&envelope.client_id, &envelope.command_id) {
+            return result;
+        }
+        let stop_generation = if matches!(&envelope.command, PlaybackCommandDto::Stop) {
+            let (generation, cancelled) = state.playback_load_coordinator.cancel();
+            state.playback_load_coordinator.execute_if_current(generation, || {
+                crate::commands::playback::publish_source_load_cancelled(app, cancelled);
+                crate::commands::playback::publish_source_load_state(app, state, false, None, None);
+            });
+            Some(generation)
+        } else {
+            None
+        };
         let _admission_lock = state.playback_command_lock.lock().await;
         if let Some(result) = self.cached_result(&envelope.client_id, &envelope.command_id) {
+            return result;
+        }
+        if stop_generation.is_some_and(|generation| state.playback_load_coordinator.current() != generation) {
+            let result = Ok(CommandResultDto {
+                command_id: envelope.command_id.clone(),
+                applied_snapshot_revision: state.playback_state.current().revision,
+            });
+            self.cache_result(&envelope.client_id, &envelope.command_id, result.clone());
             return result;
         }
 
@@ -271,6 +304,22 @@ impl PlaybackService {
             }
         }
         let result = applied.and_then(|()| {
+                if matches!(&command, PlaybackCommandDto::Stop) {
+                    if let Some(generation) = stop_generation {
+                        state.playback_load_coordinator.execute_if_current(generation, || {
+                            let snapshot = state.playback_state.update(|snapshot| {
+                                snapshot.is_playing = false;
+                                snapshot.is_buffering = false;
+                                snapshot.download_speed_bps = 0.0;
+                            });
+                            crate::commands::playback::emit_playback_snapshot(app, &snapshot);
+                        });
+                    }
+                    return Ok(CommandResultDto {
+                        command_id: envelope.command_id.clone(),
+                        applied_snapshot_revision: state.playback_state.current().revision,
+                    });
+                }
                 let observed_snapshot = state.playback_state.current();
                 if command_is_already_reflected(&command, &observed_snapshot) {
                     return Ok(CommandResultDto {
