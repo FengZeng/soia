@@ -36,6 +36,7 @@ import { usePlaylistCreationPrompt } from "./composables/usePlaylistCreationProm
 import { usePlaybackContextMenu } from "./composables/usePlaybackContextMenu";
 import { useRemoteControlQrDialog } from "./composables/useRemoteControlQrDialog";
 import { useAudioOutput } from "./composables/useAudioOutput";
+import { useAudioEffects } from "./composables/useAudioEffects";
 import { tauriCoreClient } from "./core-client/tauriPlaybackClient";
 import { tauriPlaylistSourceClient } from "./core-client/tauriPlaylistSourceClient";
 
@@ -197,8 +198,22 @@ const {
 
 const playbackVolume = usePlaybackVolumePersistence(player);
 const audioOutput = useAudioOutput();
+const audioEffects = useAudioEffects();
 const isPassthroughActive = computed(
     () => audioOutput.status.value.passthroughActive,
+);
+const audioEffectsUnavailable = computed(
+    () =>
+        !audioOutput.isReady.value ||
+        audioOutput.settings.value.mode === "passthrough" ||
+        isPassthroughActive.value,
+);
+watch(
+    audioEffectsUnavailable,
+    (unavailable) => {
+        void audioEffects.setSuspended(unavailable);
+    },
+    { immediate: true },
 );
 const setVolumeWhenAvailable = async (volume: number) => {
     if (isPassthroughActive.value) return;
@@ -474,12 +489,15 @@ const {
     });
 
 const onFileLoaded = async () => {
+    audioEffects.bindAudioEffectsForMedia(player.state.media.url);
+    const audioEffectsApplied = audioEffects.reapplyEffects();
     await onFileLoadedBase();
     if (subtitlesDisabled.value) {
         await tracks.setSubtitlesDisabled(true);
     }
     await adjustments.applyColorAdjustmentsForMedia(player.state.media.url);
     await adjustments.applyCropZoomForMedia(player.state.media.url);
+    await audioEffectsApplied;
     await subtitleAppearance.applySubtitleAppearanceOptions();
 };
 
@@ -712,6 +730,7 @@ useAppStartupBindings({
             "
             :status-badges="statusBadges"
             :audio-passthrough-active="isPassthroughActive"
+            :audio-effects-unavailable="audioEffectsUnavailable"
             :current-speed="speed.currentSpeed.value"
             :current-zoom="currentZoom"
             :playback-rates="speed.playbackRates"

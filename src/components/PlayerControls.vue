@@ -21,6 +21,7 @@ const props = defineProps<{
     isHidden: boolean;
     statusBadges: string[];
     audioPassthroughActive: boolean;
+    audioEffectsUnavailable: boolean;
     currentSpeed: number;
     currentZoom: number;
     playbackRates: number[];
@@ -305,6 +306,7 @@ onUnmounted(() => {
                         :show-speed-menu="showSpeedMenu"
                         :show-settings-menu="showSettingsMenu"
                         :speed-locked="audioPassthroughActive"
+                        :audio-effects-unavailable="audioEffectsUnavailable"
                         :audio-delay="audioDelay"
                         :sub-delay="subDelay"
                         :secondary-sub-delay="secondarySubDelay"

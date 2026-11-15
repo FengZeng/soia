@@ -31,6 +31,8 @@ pub struct UiState {
     #[serde(default)]
     pub audio: Option<crate::audio_output::AudioSettings>,
     #[serde(default)]
+    pub audio_effects: Option<AudioEffectsState>,
+    #[serde(default)]
     pub playback_adjustments: Option<PlaybackAdjustmentsState>,
     #[serde(default)]
     pub playback: Option<PlaybackState>,
@@ -58,6 +60,7 @@ impl Default for UiState {
             remote_control_enabled: None,
             rendering: None,
             audio: None,
+            audio_effects: None,
             playback_adjustments: None,
             playback: None,
             subtitle_appearance: None,
@@ -80,6 +83,11 @@ impl UiState {
             remote_control_enabled: incoming.remote_control_enabled.or(self.remote_control_enabled),
             rendering: incoming.rendering.or(self.rendering),
             audio: incoming.audio.or(self.audio),
+            audio_effects: match (self.audio_effects, incoming.audio_effects) {
+                (Some(curr), Some(inc)) => Some(curr.merge(inc)),
+                (None, inc) => inc,
+                (curr, None) => curr,
+            },
             playback_adjustments: match (self.playback_adjustments, incoming.playback_adjustments) {
                 (Some(curr), Some(inc)) => Some(curr.merge(inc)),
                 (None, inc) => inc,
@@ -172,6 +180,42 @@ pub struct ColorAdjustmentsState {
     pub gamma: Option<f64>,
     #[serde(default)]
     pub hue: Option<f64>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioEffectsState {
+    #[serde(default)]
+    pub global_enabled: Option<bool>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub preset: Option<String>,
+    #[serde(default)]
+    pub surround_depth: Option<f64>,
+    #[serde(default)]
+    pub ambience: Option<f64>,
+    #[serde(default)]
+    pub clarity: Option<f64>,
+    #[serde(default)]
+    pub bass_boost: Option<f64>,
+    #[serde(default)]
+    pub dynamic_boost: Option<f64>,
+}
+
+impl AudioEffectsState {
+    fn merge(self, incoming: AudioEffectsState) -> AudioEffectsState {
+        AudioEffectsState {
+            global_enabled: incoming.global_enabled.or(self.global_enabled),
+            enabled: incoming.enabled.or(self.enabled),
+            preset: incoming.preset.or(self.preset),
+            surround_depth: incoming.surround_depth.or(self.surround_depth),
+            ambience: incoming.ambience.or(self.ambience),
+            clarity: incoming.clarity.or(self.clarity),
+            bass_boost: incoming.bass_boost.or(self.bass_boost),
+            dynamic_boost: incoming.dynamic_boost.or(self.dynamic_boost),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -709,6 +753,31 @@ mod tests {
             .audio
             .expect("audio settings")
             .passthrough_enabled());
+    }
+
+    #[test]
+    fn audio_effects_survive_ui_state_json_round_trip() {
+        let state = UiState {
+            audio_effects: Some(AudioEffectsState {
+                global_enabled: Some(true),
+                enabled: Some(true),
+                preset: Some("movies".to_string()),
+                surround_depth: Some(28.0),
+                ambience: Some(16.0),
+                clarity: Some(45.0),
+                bass_boost: Some(35.0),
+                dynamic_boost: Some(45.0),
+            }),
+            ..UiState::default()
+        };
+
+        let json = serde_json::to_string(&state).expect("serialize ui state");
+        let restored: UiState = serde_json::from_str(&json).expect("deserialize ui state");
+        let effects = restored.audio_effects.expect("audio effects");
+
+        assert_eq!(effects.global_enabled, Some(true));
+        assert_eq!(effects.preset.as_deref(), Some("movies"));
+        assert_eq!(effects.dynamic_boost, Some(45.0));
     }
 
     #[test]

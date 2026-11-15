@@ -4,6 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import type { MediaTrack } from "../../types/media";
 import type { SubtitleTarget } from "../../composables/useSubtitleState";
+import { useAudioEffects } from "../../composables/useAudioEffects";
 import {
     getAudioTrackDetails,
     getAudioTrackHoverTitle,
@@ -13,6 +14,7 @@ import {
     getSubtitleTrackTitle,
 } from "../../utils/trackDisplay";
 import ControlSlider from "./ControlSlider.vue";
+import AudioEffectsPanel from "./AudioEffectsPanel.vue";
 
 const props = defineProps<{
     currentSpeed: number;
@@ -21,6 +23,7 @@ const props = defineProps<{
     showSpeedMenu: boolean;
     showSettingsMenu: boolean;
     speedLocked: boolean;
+    audioEffectsUnavailable: boolean;
     castingDisabled?: boolean;
     castingDisabledReason?: string;
     audioDelay: number;
@@ -124,6 +127,41 @@ const subtitleFontOptions = [
 
 const isSameTrackId = (left: MediaTrack["id"], right: MediaTrack["id"]) =>
     String(left) === String(right);
+
+const {
+    audioEffectsState,
+    globalAudioEffectsEnabled,
+    setGlobalAudioEffectsEnabled,
+    setPreset: setAudioEffectPreset,
+    setParameter: setAudioEffectParameter,
+} = useAudioEffects();
+
+type AudioSettingsTab = "tracks" | "effects";
+const activeAudioSettingsTab = ref<AudioSettingsTab>("tracks");
+const tracksAudioSettingsTab = ref<HTMLButtonElement | null>(null);
+const effectsAudioSettingsTab = ref<HTMLButtonElement | null>(null);
+
+const selectAudioSettingsTab = (
+    tab: AudioSettingsTab,
+    shouldFocus = false,
+) => {
+    activeAudioSettingsTab.value = tab;
+    if (!shouldFocus) return;
+    void nextTick(() => {
+        const tabButton =
+            tab === "tracks"
+                ? tracksAudioSettingsTab.value
+                : effectsAudioSettingsTab.value;
+        tabButton?.focus();
+    });
+};
+
+const moveAudioSettingsTabFocus = () => {
+    selectAudioSettingsTab(
+        activeAudioSettingsTab.value === "tracks" ? "effects" : "tracks",
+        true,
+    );
+};
 
 const currentRatio = ref<string>("Auto");
 const internalZoom = ref<number>(1.0);
@@ -572,7 +610,7 @@ watch(
                 :aria-description="props.castingDisabledReason"
                 :data-disabled-reason="props.castingDisabled ? props.castingDisabledReason : undefined"
                 @click.stop="emit('toggle-menu', 'audio')"
-                :title="props.castingDisabledReason || 'Audio Tracks'"
+                :title="props.castingDisabledReason || 'Audio'"
             >
                 <svg
                     xmlns="http://www.w3.org/2000/svg"
@@ -588,9 +626,9 @@ watch(
             <transition name="fade-up">
                 <div
                     v-if="showAudioMenu && !props.castingDisabled"
-                    class="track-menu track-menu--wide track-menu--audio"
+                    class="track-menu track-menu--wide track-menu--audio track-menu--audio-settings"
                 >
-                    <div class="track-menu__header">
+                    <div v-if="activeAudioSettingsTab === 'tracks'" class="track-menu__header">
                         <span>Audio</span>
                         <button
                             class="icon-button track-menu__header-action"
@@ -608,60 +646,142 @@ watch(
                             </svg>
                         </button>
                     </div>
-                    <div class="track-menu__list">
-                        <button
-                            v-for="row in audioTrackRows"
-                            :key="row.track.id"
-                            class="track-menu__item track-menu__item--audio"
-                            :class="{ 'track-menu__item--active': row.track.selected }"
-                            type="button"
-                            :title="row.hoverTitle"
-                            @click="emit('select-audio', row.track)"
-                        >
-                            <span class="track-menu__check">
-                                <svg
-                                    v-if="row.track.selected"
-                                    viewBox="0 0 24 24"
-                                    fill="currentColor"
+                    <div class="audio-settings">
+                        <div class="audio-settings__content">
+                            <div
+                                v-show="activeAudioSettingsTab === 'tracks'"
+                                id="audio-settings-panel-tracks"
+                                class="audio-settings__panel"
+                                role="tabpanel"
+                                aria-labelledby="audio-settings-tab-tracks"
+                            >
+                                <div
+                                    class="track-menu__list audio-settings__track-list"
                                 >
-                                    <path
-                                        d="M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"
-                                    />
-                                </svg>
-                            </span>
-                            <span class="track-menu__text track-menu__text--audio">
-                                <span class="track-menu__audio-title">
-                                    {{ row.title }}
-                                </span>
-                                <span
-                                    v-if="row.details.length"
-                                    class="track-menu__audio-details"
-                                >
-                                    <span
-                                        v-for="detail in row.details"
-                                        :key="detail"
-                                        class="track-menu__audio-detail"
+                                    <button
+                                        v-for="row in audioTrackRows"
+                                        :key="row.track.id"
+                                        class="track-menu__item track-menu__item--audio"
+                                        :class="{
+                                            'track-menu__item--active':
+                                                row.track.selected,
+                                        }"
+                                        type="button"
+                                        :title="row.hoverTitle"
+                                        @click="emit('select-audio', row.track)"
                                     >
-                                        {{ detail }}
-                                    </span>
-                                </span>
-                            </span>
-                        </button>
-                    </div>
-                    <div v-if="props.hasAudioTracks" class="track-menu__footer">
-                        <ControlSlider
-                            label="Delay"
-                            :value="audioDelay"
-                            :min="-delaySliderMax"
-                            :max="delaySliderMax"
-                            :step="0.1"
-                            unit="s"
-                            :show-sign="true"
-                            :precision="1"
-                            :show-hover-tooltip="true"
-                            @change="emit('set-audio-delay', $event)"
-                            @reset="emit('set-audio-delay', 0)"
-                        />
+                                        <span class="track-menu__check">
+                                            <svg
+                                                v-if="row.track.selected"
+                                                viewBox="0 0 24 24"
+                                                fill="currentColor"
+                                            >
+                                                <path
+                                                    d="M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"
+                                                />
+                                            </svg>
+                                        </span>
+                                        <span
+                                            class="track-menu__text track-menu__text--audio"
+                                        >
+                                            <span class="track-menu__audio-title">
+                                                {{ row.title }}
+                                            </span>
+                                            <span
+                                                v-if="row.details.length"
+                                                class="track-menu__audio-details"
+                                            >
+                                                <span
+                                                    v-for="detail in row.details"
+                                                    :key="detail"
+                                                    class="track-menu__audio-detail"
+                                                >
+                                                    {{ detail }}
+                                                </span>
+                                            </span>
+                                        </span>
+                                    </button>
+                                </div>
+                                <div
+                                    v-if="props.hasAudioTracks"
+                                    class="track-menu__footer"
+                                >
+                                    <ControlSlider
+                                        label="Delay"
+                                        :value="audioDelay"
+                                        :min="-delaySliderMax"
+                                        :max="delaySliderMax"
+                                        :step="0.1"
+                                        unit="s"
+                                        :show-sign="true"
+                                        :precision="1"
+                                        :show-hover-tooltip="true"
+                                        @change="emit('set-audio-delay', $event)"
+                                        @reset="emit('set-audio-delay', 0)"
+                                    />
+                                </div>
+                            </div>
+                            <AudioEffectsPanel
+                                v-show="activeAudioSettingsTab === 'effects'"
+                                id="audio-settings-panel-effects"
+                                role="tabpanel"
+                                aria-labelledby="audio-settings-tab-effects"
+                                :state="audioEffectsState"
+                                :global-enabled="globalAudioEffectsEnabled"
+                                :unavailable="props.audioEffectsUnavailable"
+                                @set-global-enabled="setGlobalAudioEffectsEnabled"
+                                @set-preset="setAudioEffectPreset"
+                                @set-parameter="setAudioEffectParameter"
+                            />
+                        </div>
+                        <nav
+                            class="video-settings__tabs"
+                            aria-label="Audio settings"
+                            role="tablist"
+                        >
+                            <button
+                                id="audio-settings-tab-tracks"
+                                ref="tracksAudioSettingsTab"
+                                class="video-settings__tab"
+                                type="button"
+                                role="tab"
+                                :class="{
+                                    'video-settings__tab--active':
+                                        activeAudioSettingsTab === 'tracks',
+                                }"
+                                :aria-selected="activeAudioSettingsTab === 'tracks'"
+                                aria-controls="audio-settings-panel-tracks"
+                                :tabindex="activeAudioSettingsTab === 'tracks' ? 0 : -1"
+                                @click="selectAudioSettingsTab('tracks')"
+                                @keydown.left.prevent="moveAudioSettingsTabFocus"
+                                @keydown.right.prevent="moveAudioSettingsTabFocus"
+                                @keydown.home.prevent="selectAudioSettingsTab('tracks', true)"
+                                @keydown.end.prevent="selectAudioSettingsTab('effects', true)"
+                            >
+                                Tracks
+                            </button>
+                            <button
+                                id="audio-settings-tab-effects"
+                                ref="effectsAudioSettingsTab"
+                                class="video-settings__tab"
+                                type="button"
+                                role="tab"
+                                :class="{
+                                    'video-settings__tab--active':
+                                        activeAudioSettingsTab === 'effects',
+                                }"
+                                :aria-selected="activeAudioSettingsTab === 'effects'"
+                                aria-controls="audio-settings-panel-effects"
+                                :tabindex="activeAudioSettingsTab === 'effects' ? 0 : -1"
+                                @click="selectAudioSettingsTab('effects')"
+                                @keydown.left.prevent="moveAudioSettingsTabFocus"
+                                @keydown.right.prevent="moveAudioSettingsTabFocus"
+                                @keydown.home.prevent="selectAudioSettingsTab('tracks', true)"
+                                @keydown.end.prevent="selectAudioSettingsTab('effects', true)"
+                            >
+                                Effects
+                            </button>
+                        </nav>
                     </div>
                 </div>
             </transition>
@@ -1485,15 +1605,51 @@ watch(
     align-items: center;
     padding-top: 11px;
     padding-bottom: 11px;
-    width: max-content;
-    min-width: 100%;
-    max-width: 360px;
+    box-sizing: border-box;
+    width: 100%;
+    min-width: 0;
+    max-width: none;
 }
 
 .track-menu--audio {
     width: max-content;
     min-width: 240px;
     max-width: 360px;
+}
+
+.track-menu--audio-settings {
+    width: min(340px, calc(100vw - 24px));
+    max-height: min(430px, calc(100vh - 90px));
+}
+
+.track-menu--audio-settings > .track-menu__header {
+    margin-bottom: 0;
+}
+
+.audio-settings {
+    display: flex;
+    min-height: 0;
+    flex: 1;
+    flex-direction: column;
+}
+
+.audio-settings__content {
+    display: flex;
+    min-width: 0;
+    min-height: 0;
+    flex: 1;
+    flex-direction: column;
+}
+
+.audio-settings__panel {
+    display: flex;
+    min-height: 0;
+    flex: 1;
+    flex-direction: column;
+}
+
+.audio-settings__track-list {
+    overflow-x: hidden;
 }
 
 .track-menu__item--audio .track-menu__check {
@@ -1503,7 +1659,7 @@ watch(
 .track-menu__text--audio {
     min-width: 0;
     width: 100%;
-    max-width: calc(360px - 68px);
+    max-width: none;
     flex: 1;
     display: flex;
     align-items: center;
@@ -1523,14 +1679,18 @@ watch(
 
 .track-menu__audio-details {
     display: flex;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
     justify-content: flex-end;
     gap: 4px;
     margin-left: auto;
-    flex: 0 1 auto;
+    min-width: 0;
+    max-width: none;
+    flex: 0 0 auto;
+    white-space: nowrap;
 }
 
 .track-menu__audio-detail {
+    flex: 0 0 auto;
     max-width: 100%;
     border: 1px solid rgba(255, 255, 255, 0.13);
     border-radius: 5px;
@@ -1539,7 +1699,8 @@ watch(
     color: rgba(255, 255, 255, 0.72);
     font-size: 11px;
     line-height: 1.15;
-    overflow-wrap: anywhere;
+    overflow-wrap: normal;
+    white-space: nowrap;
 }
 
 .track-menu__item--subtitle {
