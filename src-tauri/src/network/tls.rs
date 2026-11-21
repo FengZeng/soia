@@ -229,7 +229,21 @@ pub(crate) async fn trust_local_certificate(
     target_url: &Url,
 ) -> Result<String, String> {
     ensure_local_direct_target(app, target_url).await?;
+    let certificate_hex = inspect_local_certificate(target_url).await?;
+    crate::store::network_connection_store::save_tls_certificate(
+        app,
+        &connection.id,
+        &connection.base_url,
+        &certificate_hex,
+    )?;
+    log::info!(
+        "trusted first-use TLS certificate for local WebDAV connection id={}",
+        connection.id
+    );
+    Ok(certificate_hex)
+}
 
+async fn inspect_local_certificate(target_url: &Url) -> Result<String, String> {
     // This probe deliberately carries no WebDAV credentials. Redirects are disabled so an
     // untrusted endpoint cannot move the probe to a different host before it is pinned.
     let client = Client::builder()
@@ -242,7 +256,7 @@ pub(crate) async fn trust_local_certificate(
         .build()
         .map_err(|error| error.to_string())?;
     let response = client
-        .head(target_url.clone())
+        .head(certificate_probe_url(target_url))
         .send()
         .await
         .map_err(|error| format!("failed to inspect local HTTPS certificate: {error}"))?;
@@ -257,18 +271,22 @@ pub(crate) async fn trust_local_certificate(
         .get::<reqwest::tls::TlsInfo>()
         .and_then(reqwest::tls::TlsInfo::peer_certificate)
         .ok_or_else(|| "local HTTPS server did not provide a certificate".to_string())?;
-    let certificate_hex = encode_hex(certificate);
-    crate::store::network_connection_store::save_tls_certificate(
-        app,
-        &connection.id,
-        &connection.base_url,
-        &certificate_hex,
-    )?;
-    log::info!(
-        "trusted first-use TLS certificate for local WebDAV connection id={}",
-        connection.id
-    );
-    Ok(certificate_hex)
+    Ok(encode_hex(certificate))
+}
+
+fn certificate_probe_url(target_url: &Url) -> Url {
+    let mut url = target_url.clone();
+    let _ = url.set_password(None);
+    let _ = url.set_username("");
+    url
+}
+
+async fn needs_local_webdav_pin(client: &Client, target_url: &Url) -> Result<bool, String> {
+    match client.head(certificate_probe_url(target_url)).send().await {
+        Ok(_) => Ok(false),
+        Err(error) if is_certificate_error(&error) => Ok(true),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 pub(crate) async fn ensure_connection_certificate(
@@ -280,6 +298,8 @@ pub(crate) async fn ensure_connection_certificate(
         return Ok(connection.clone());
     }
 
+    // An unpinned server may have changed its certificate since browsing.
+    // Use a fresh client so a pooled connection cannot hide the change.
     let builder = Client::builder()
         .timeout(Duration::from_secs(15))
         .connect_timeout(Duration::from_secs(10))
@@ -287,10 +307,8 @@ pub(crate) async fn ensure_connection_certificate(
     let strict_client = crate::network::proxy::configure_client_builder(app, builder)?
         .build()
         .map_err(|error| error.to_string())?;
-    match strict_client.head(target_url.clone()).send().await {
-        Ok(_) => return Ok(connection.clone()),
-        Err(error) if !is_certificate_error(&error) => return Err(error.to_string()),
-        Err(_) => {}
+    if !needs_local_webdav_pin(&strict_client, target_url).await? {
+        return Ok(connection.clone());
     }
 
     let certificate = trust_local_certificate(app, connection, target_url).await?;
@@ -301,8 +319,37 @@ pub(crate) async fn ensure_connection_certificate(
 
 #[cfg(test)]
 mod tests {
-    use super::{contains_certificate_error, decode_hex, encode_hex, is_local_ip};
+    use super::{
+        configure_pinned_client_builder, contains_certificate_error, decode_hex, encode_hex,
+        inspect_local_certificate, is_local_ip, needs_local_webdav_pin,
+    };
+    use reqwest::{Client, Url};
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
     use std::net::IpAddr;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+
+    const TEST_CA: &[u8] = include_bytes!("fixtures/webdav_tls/test-ca.der");
+    const TRUSTED_SERVER: &[u8] = include_bytes!("fixtures/webdav_tls/trusted-server.der");
+    const SELF_SIGNED_SERVER: &[u8] = include_bytes!("fixtures/webdav_tls/self-signed-server.der");
+    // This key belongs only to the loopback fixture.
+    const TEST_SERVER_KEY: &[u8] = include_bytes!("fixtures/webdav_tls/test-server-key.der");
+
+    fn acceptor(certificate: &'static [u8]) -> TlsAcceptor {
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(TEST_SERVER_KEY));
+        let config = rustls::ServerConfig::builder_with_provider(
+            Arc::new(rustls::crypto::ring::default_provider()),
+        )
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![CertificateDer::from(certificate)], key)
+        .unwrap();
+        TlsAcceptor::from(Arc::new(config))
+    }
 
     #[test]
     fn identifies_local_addresses() {
@@ -327,6 +374,62 @@ mod tests {
     fn certificate_hex_round_trips() {
         let certificate = [0, 1, 15, 16, 127, 128, 255];
         assert_eq!(decode_hex(&encode_hex(&certificate)).unwrap(), certificate);
+    }
+
+    #[tokio::test]
+    async fn playback_rechecks_the_same_origin_when_its_certificate_changes() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!(
+            "https://probe:test-password@{}/dav/",
+            listener.local_addr().unwrap()
+        )).unwrap();
+        let server = tokio::spawn(async move {
+            let trusted = acceptor(TRUSTED_SERVER);
+            let self_signed = acceptor(SELF_SIGNED_SERVER);
+            for (server, accepted) in [
+                (&trusted, true),
+                (&self_signed, false),
+                (&self_signed, true),
+                (&self_signed, true),
+            ] {
+                let (socket, _) = listener.accept().await.unwrap();
+                let tls = server.accept(socket).await;
+                if !accepted {
+                    assert!(tls.is_err(), "strict handshake must reject the changed certificate");
+                    continue;
+                }
+                let mut tls = tls.unwrap();
+                let mut headers = Vec::new();
+                while !headers.ends_with(b"\r\n\r\n") {
+                    headers.push(tls.read_u8().await.unwrap());
+                }
+                let headers = String::from_utf8(headers).unwrap().to_ascii_lowercase();
+                assert!(headers.starts_with("head /dav/ http/1.1\r\n"));
+                assert!(!headers.contains("\r\nauthorization:"));
+                tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await.unwrap();
+                tls.shutdown().await.unwrap();
+            }
+        });
+
+        let strict_client = || Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .add_root_certificate(reqwest::Certificate::from_der(TEST_CA).unwrap())
+            .build().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            assert!(!needs_local_webdav_pin(&strict_client(), &url).await.unwrap());
+            assert!(needs_local_webdav_pin(&strict_client(), &url).await.unwrap());
+
+            let certificate = inspect_local_certificate(&url).await.unwrap();
+            assert_eq!(certificate, encode_hex(SELF_SIGNED_SERVER));
+            let pinned_client = configure_pinned_client_builder(
+                Client::builder().timeout(Duration::from_secs(2)),
+                Some(&certificate),
+            ).unwrap().build().unwrap();
+            assert!(!needs_local_webdav_pin(&pinned_client, &url).await.unwrap());
+            server.await.unwrap();
+        }).await.unwrap();
     }
 
     #[test]

@@ -1,9 +1,12 @@
 use crate::store::network_connection_store::NetworkConnectionRecord;
-use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, CONTROLS};
-use reqwest::Method;
-use std::cmp::Ordering;
+use percent_encoding::percent_decode_str;
+use reqwest::{Client, Method};
+use std::collections::VecDeque;
+use std::sync::Mutex;
 use std::time::Duration;
 use url::Url;
+
+mod requests;
 
 const PROPFIND_BODY: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <d:propfind xmlns:d="DAV:">
@@ -16,20 +19,16 @@ const PROPFIND_BODY: &str = r#"<?xml version="1.0" encoding="utf-8"?>
   </d:prop>
 </d:propfind>"#;
 
-// URL path segment encoding set for playback URLs.
-// Keep this strict enough for WebDAV servers that reject reserved chars like '[' and ']'.
-const PLAYBACK_PATH_SEGMENT_ENCODE_SET: &AsciiSet = &CONTROLS
-    .add(b' ')
-    .add(b'"')
-    .add(b'#')
-    .add(b'<')
-    .add(b'>')
-    .add(b'?')
-    .add(b'`')
-    .add(b'{')
-    .add(b'}')
-    .add(b'[')
-    .add(b']');
+const BROWSE_CLIENT_LIMIT: usize = 16;
+
+#[derive(PartialEq, Eq)]
+enum BrowseClientPolicy {
+    Strict { proxy: Option<String> },
+    Pinned { certificate: String },
+}
+
+static BROWSE_CLIENTS: Mutex<VecDeque<(BrowseClientPolicy, Client)>> =
+    Mutex::new(VecDeque::new());
 
 #[derive(Clone)]
 pub struct WebdavBrowseEntry {
@@ -41,6 +40,7 @@ pub struct WebdavBrowseEntry {
     pub created_at: Option<String>,
 }
 
+#[derive(Clone)]
 pub struct WebdavBrowseResult {
     pub path: String,
     pub entries: Vec<WebdavBrowseEntry>,
@@ -76,25 +76,6 @@ fn decode_path_segments(url: &Url) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn encode_segment_for_playback(segment: &str) -> String {
-    let decoded = percent_decode_str(segment).decode_utf8_lossy();
-    utf8_percent_encode(decoded.as_ref(), PLAYBACK_PATH_SEGMENT_ENCODE_SET).to_string()
-}
-
-fn normalize_playback_url_path(url: &mut Url) {
-    let encoded_segments: Vec<String> = url
-        .path_segments()
-        .map(|segments| segments.map(encode_segment_for_playback).collect())
-        .unwrap_or_default();
-
-    let encoded_path = if encoded_segments.is_empty() {
-        "/".to_string()
-    } else {
-        format!("/{}", encoded_segments.join("/"))
-    };
-    url.set_path(&encoded_path);
-}
-
 fn parse_base_url(connection: &NetworkConnectionRecord) -> Result<Url, String> {
     let normalized_base_url = super::normalize_http_base_url(&connection.base_url);
     let mut url =
@@ -113,33 +94,58 @@ fn parse_base_url(connection: &NetworkConnectionRecord) -> Result<Url, String> {
 
 fn build_target_url(base: &Url, root_segments: &[String], path: &str) -> Result<Url, String> {
     let mut url = base.clone();
-    let normalized = normalize_path(path);
-    let mut target_segments = root_segments.to_vec();
-    if normalized != "/" {
-        target_segments.extend(
-            normalized
-                .trim_start_matches('/')
-                .split('/')
-                .filter(|segment| !segment.is_empty())
-                .map(|segment| segment.to_string()),
-        );
-    }
-
     {
         let mut segments = url
             .path_segments_mut()
             .map_err(|_| "WebDAV URL path cannot be modified".to_string())?;
-        segments.clear();
-        for segment in target_segments {
-            segments.push(&segment);
-        }
+        let relative = path.split('/').filter(|segment| !segment.is_empty());
+        segments.clear().extend(root_segments.iter().map(String::as_str).chain(relative));
     }
 
-    if url.path().is_empty() {
-        url.set_path("/");
+    // Some WebDAV servers require these escapes. Preserve existing escapes
+    // from the segment encoder, especially literal percent signs in names.
+    if url.path().contains(['[', ']']) {
+        let path = url.path().replace('[', "%5B").replace(']', "%5D");
+        url.set_path(&path);
     }
 
     Ok(url)
+}
+
+fn browse_client(proxy_key: Option<&str>, certificate: Option<&str>) -> Result<Client, String> {
+    let policy = match certificate {
+        Some(certificate) => BrowseClientPolicy::Pinned { certificate: certificate.to_owned() },
+        None => BrowseClientPolicy::Strict { proxy: proxy_key.map(str::to_owned) },
+    };
+    let mut clients = BROWSE_CLIENTS.lock().map_err(|error| error.to_string())?;
+    if let Some(index) = clients.iter().position(|(key, _)| key == &policy) {
+        if let Some(entry) = clients.remove(index) {
+            let client = entry.1.clone();
+            clients.push_back(entry);
+            return Ok(client);
+        }
+    }
+
+    let builder = Client::builder()
+        .timeout(Duration::from_secs(15))
+        .pool_idle_timeout(Duration::from_secs(30))
+        .pool_max_idle_per_host(4)
+        .redirect(crate::network::tls::no_tls_downgrade_redirects());
+    let builder = match &policy {
+        BrowseClientPolicy::Strict { proxy: Some(proxy) } => {
+            builder.proxy(reqwest::Proxy::all(proxy).map_err(|error| error.to_string())?)
+        }
+        BrowseClientPolicy::Strict { proxy: None } => builder,
+        BrowseClientPolicy::Pinned { certificate } => {
+            crate::network::tls::configure_pinned_client_builder(builder, Some(certificate))?
+        }
+    };
+    let client = builder.build().map_err(|error| error.to_string())?;
+    if clients.len() == BROWSE_CLIENT_LIMIT {
+        clients.pop_front();
+    }
+    clients.push_back((policy, client.clone()));
+    Ok(client)
 }
 
 fn apply_auth(
@@ -153,9 +159,9 @@ fn apply_auth(
     let password = if connection.password.is_empty() {
         None
     } else {
-        Some(connection.password.clone())
+        Some(connection.password.as_str())
     };
-    request.basic_auth(username.to_string(), password)
+    request.basic_auth(username, password)
 }
 
 fn node_text(node: roxmltree::Node<'_, '_>, tag_name: &str) -> Option<String> {
@@ -197,42 +203,43 @@ pub async fn list_directory(
     connection: &NetworkConnectionRecord,
     path: &str,
 ) -> Result<WebdavBrowseResult, String> {
+    let proxy_key = if connection.tls_certificate_der.is_none() {
+        crate::network::proxy::current_proxy_key(app)?
+    } else {
+        None
+    };
+    requests::share_directory_request(app, connection, normalize_path(path), proxy_key).await
+}
+
+async fn request_directory(
+    app: &tauri::AppHandle,
+    connection: &NetworkConnectionRecord,
+    normalized_path: &str,
+    proxy_key: Option<&str>,
+) -> Result<WebdavBrowseResult, String> {
     let base_url = parse_base_url(connection)?;
     let root_segments = decode_path_segments(&base_url);
-    let normalized_path = normalize_path(path);
-    let target_url = build_target_url(&base_url, &root_segments, &normalized_path)?;
+    let target_url = build_target_url(&base_url, &root_segments, normalized_path)?;
 
     let propfind = Method::from_bytes(b"PROPFIND").map_err(|e| e.to_string())?;
-    let send = |client: &reqwest::Client| {
+    let send = |client: &Client| {
         apply_auth(
             client
                 .request(propfind.clone(), target_url.clone())
                 .header("Depth", "1")
                 .header("Content-Type", "application/xml; charset=utf-8")
-                .body(PROPFIND_BODY.to_string()),
+                .body(PROPFIND_BODY),
             connection,
         )
         .send()
     };
-    let build_client = |certificate: Option<&str>| -> Result<reqwest::Client, String> {
-        let builder = reqwest::Client::builder()
-            .timeout(Duration::from_secs(15))
-            .redirect(crate::network::tls::no_tls_downgrade_redirects());
-        let builder = crate::network::tls::configure_pinned_client_builder(builder, certificate)?;
-        let builder = if certificate.is_some() {
-            builder
-        } else {
-            crate::network::proxy::configure_client_builder(app, builder)?
-        };
-        builder
-            .build()
-            .map_err(|error| error.to_string())
-    };
-    let client = build_client(connection.tls_certificate_der.as_deref())?;
+    let saved_certificate = connection.tls_certificate_der.as_deref();
+    let client = browse_client(proxy_key, saved_certificate)?;
     let response = match send(&client).await {
         Ok(response) => response,
         Err(error)
-            if connection.tls_certificate_der.is_none()
+            if saved_certificate.is_none()
+                && proxy_key.is_none()
                 && base_url.scheme() == "https"
                 && crate::network::tls::is_certificate_error(&error) =>
         {
@@ -244,7 +251,7 @@ pub async fn list_directory(
             )
             .await
             .map_err(|trust_error| format!("{strict_error}; {trust_error}"))?;
-            let client = build_client(Some(&certificate))?;
+            let client = browse_client(proxy_key, Some(&certificate))?;
             send(&client).await.map_err(|error| error.to_string())?
         }
         Err(error) => return Err(error.to_string()),
@@ -305,14 +312,10 @@ pub async fn list_directory(
         });
     }
 
-    entries.sort_by(|left, right| match (left.is_dir, right.is_dir) {
-        (true, false) => Ordering::Less,
-        (false, true) => Ordering::Greater,
-        _ => left.name.to_lowercase().cmp(&right.name.to_lowercase()),
-    });
+    entries.sort_by_cached_key(|entry| (!entry.is_dir, entry.name.to_lowercase()));
 
     Ok(WebdavBrowseResult {
-        path: normalized_path,
+        path: normalized_path.to_owned(),
         entries,
     })
 }
@@ -323,14 +326,13 @@ pub fn build_playback_url(
 ) -> Result<String, String> {
     let base_url = parse_base_url(connection)?;
     let root_segments = decode_path_segments(&base_url);
-    let mut target_url = build_target_url(&base_url, &root_segments, file_path)?;
-    normalize_playback_url_path(&mut target_url);
-    Ok(target_url.to_string())
+    build_target_url(&base_url, &root_segments, &normalize_path(file_path))
+        .map(|target| target.to_string())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{build_playback_url, parse_base_url};
+    use super::{apply_auth, browse_client, build_playback_url, parse_base_url};
     use crate::store::network_connection_store::NetworkConnectionRecord;
 
     fn connection(base_url: &str) -> NetworkConnectionRecord {
@@ -375,5 +377,53 @@ mod tests {
         let url = build_playback_url(&connection("192.168.31.25:5244/dav"), "/movies/a b[1].mkv")
             .unwrap();
         assert_eq!(url, "http://192.168.31.25:5244/dav/movies/a%20b%5B1%5D.mkv");
+    }
+
+    #[test]
+    fn playback_url_preserves_literal_escapes_in_webdav_names() {
+        let connection = connection("https://example.test/dav%2520");
+        let url = build_playback_url(&connection, "/movies/clip%20 [中字].mkv").unwrap();
+        assert_eq!(
+            url,
+            "https://example.test/dav%2520/movies/clip%2520%20%5B%E4%B8%AD%E5%AD%97%5D.mkv"
+        );
+    }
+
+    #[tokio::test]
+    async fn reuses_the_http_connection_with_authentication_set_per_request() {
+        use axum::extract::ConnectInfo;
+        use axum::http::{header, HeaderMap};
+        use std::net::SocketAddr;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let app = axum::Router::new().fallback(
+            |ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap| async move {
+                let auth = headers.get(header::AUTHORIZATION).unwrap().to_str().unwrap();
+                format!("{} {auth}", peer.port())
+            },
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
+                .await
+                .unwrap();
+        });
+
+        let mut connection = connection(&url);
+        let mut responses = Vec::new();
+        for username in ["one", "two"] {
+            connection.username = username.to_owned();
+            let request = browse_client(None, None).unwrap().request(
+                reqwest::Method::from_bytes(b"PROPFIND").unwrap(),
+                &url,
+            );
+            responses.push(apply_auth(request, &connection).send().await.unwrap().text().await.unwrap());
+        }
+        server.abort();
+        let (first_peer, first_auth) = responses[0].split_once(' ').unwrap();
+        let (second_peer, second_auth) = responses[1].split_once(' ').unwrap();
+        assert_eq!(first_peer, second_peer);
+        assert_eq!(first_auth, "Basic b25lOg==");
+        assert_eq!(second_auth, "Basic dHdvOg==");
     }
 }
