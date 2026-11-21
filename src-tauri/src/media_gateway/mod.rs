@@ -9,15 +9,16 @@ use registry::MediaSourceRegistry;
 use log::{debug, info, warn};
 use percent_encoding::percent_decode_str;
 use reqwest::header::{
-    HeaderName, HeaderValue, ACCEPT_ENCODING, ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE,
-    CONTENT_TYPE, RANGE, USER_AGENT,
+    HeaderMap, HeaderName, HeaderValue, ACCEPT_ENCODING, ACCEPT_RANGES, CONTENT_ENCODING,
+    CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, IF_RANGE, RANGE, USER_AGENT,
 };
 use reqwest::blocking::{Client as BlockingClient, Response as BlockingResponse};
 use futures_util::future::BoxFuture;
-use futures_util::stream::{FuturesUnordered, StreamExt};
+use futures_util::stream::{self, Stream, StreamExt};
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::File;
+use std::future::Future;
 use std::io::{Read, Seek, SeekFrom};
 use std::net::{IpAddr, Ipv4Addr, TcpListener as StdTcpListener};
 use std::path::{Path, PathBuf};
@@ -27,6 +28,7 @@ use std::time::{Duration, Instant};
 use tauri::AppHandle;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use url::Url;
 
 const HTTP_USER_AGENT: &str = "Lavf/61.7.100";
@@ -34,6 +36,7 @@ const MAX_REQUEST_HEADER_BYTES: usize = 128 * 1024;
 const FETCH_REMOTE_MAX_RETRIES: usize = 2;
 const FETCH_REMOTE_RETRY_DELAY: Duration = Duration::from_millis(500);
 const UPSTREAM_RETRY_AFTER_MAX_DELAY: Duration = Duration::from_secs(30);
+const UPSTREAM_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const PARALLEL_RANGE_MIN_BYTES: u64 = 16 * 1024 * 1024;
 const PARALLEL_RANGE_CHUNK_BYTES: u64 = 2 * 1024 * 1024;
 const PARALLEL_RANGE_CONNECTIONS: usize = 3;
@@ -73,6 +76,9 @@ pub(crate) struct FfmpegByteStream {
     position: u64,
     size: Option<u64>,
     parallel_reader: Option<ParallelRangeReader>,
+    parallel_slots: Arc<Semaphore>,
+    parallel_version: Option<RangeVersion>,
+    can_probe_parallel: bool,
     cancelled: Arc<AtomicBool>,
     download_speed_recorder: DownloadSpeedRecorder,
 }
@@ -85,13 +91,16 @@ struct FfmpegRangeRequest {
     basic_auth: Option<BasicAuth>,
     client: BlockingClient,
     cancelled: Arc<AtomicBool>,
+    version: Option<RangeVersion>,
 }
 
 struct ParallelRangeReader {
     request: FfmpegRangeRequest,
     size: u64,
-    chunks: BTreeMap<u64, Vec<u8>>,
+    chunks: BTreeMap<u64, ParallelRangeChunk>,
     pending: HashSet<u64>,
+    slots: Arc<Semaphore>,
+    cancelled: Arc<AtomicBool>,
     receiver: mpsc::Receiver<ParallelRangeResult>,
     sender: mpsc::Sender<ParallelRangeResult>,
     download_speed_recorder: DownloadSpeedRecorder,
@@ -99,7 +108,12 @@ struct ParallelRangeReader {
 
 struct ParallelRangeResult {
     start: u64,
-    data: Result<Vec<u8>, String>,
+    data: Result<ParallelRangeChunk, String>,
+}
+
+struct ParallelRangeChunk {
+    bytes: Vec<u8>,
+    _permit: OwnedSemaphorePermit,
 }
 
 static LOOPBACK_MEDIA_BASE_URL: OnceLock<String> = OnceLock::new();
@@ -349,10 +363,23 @@ impl DownloadSpeedRecorder {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 struct ByteRange {
     start: u64,
     end: u64,
+}
+
+impl ByteRange {
+    fn chunk(start: u64, end: u64) -> Self {
+        Self {
+            start,
+            end: start.saturating_add(PARALLEL_RANGE_CHUNK_BYTES - 1).min(end),
+        }
+    }
+
+    fn len(self) -> u64 {
+        self.end - self.start + 1
+    }
 }
 
 #[derive(Clone)]
@@ -361,6 +388,56 @@ struct ParallelRangePlan {
     response_end: u64,
     total_size: u64,
     content_length: u64,
+    version: RangeVersion,
+}
+
+#[derive(Clone)]
+struct RangeVersion {
+    resolved_url: Url,
+    etag: HeaderValue,
+}
+
+impl RangeVersion {
+    fn response_etag(headers: &HeaderMap) -> Option<&HeaderValue> {
+        let values = headers.get_all(ETAG);
+        let mut tags = values.iter();
+        let etag = tags.next()?;
+        tags.next().is_none().then_some(etag)
+    }
+
+    fn from_response(resolved_url: &Url, headers: &HeaderMap) -> Option<Self> {
+        let etag = Self::response_etag(headers)?;
+        let value = etag.as_bytes();
+        if value.len() < 2
+            || !value.starts_with(b"\"")
+            || !value.ends_with(b"\"")
+            || value[1..value.len() - 1]
+                .iter()
+                .any(|&byte| byte <= b' ' || byte == b'"' || byte == 0x7f)
+        {
+            return None;
+        }
+        Some(Self {
+            resolved_url: resolved_url.clone(),
+            etag: etag.clone(),
+        })
+    }
+
+    fn validate(
+        &self,
+        status: StatusCode,
+        resolved_url: &Url,
+        headers: &HeaderMap,
+    ) -> Result<(), String> {
+        if status != StatusCode::PARTIAL_CONTENT {
+            return Err(format!("upstream returned {status} for a conditional Range request"));
+        }
+        // A strong ETag identifies a version of a particular resource, including after redirects.
+        if resolved_url != &self.resolved_url || Self::response_etag(headers) != Some(&self.etag) {
+            return Err("upstream resource changed during range requests".to_string());
+        }
+        Ok(())
+    }
 }
 
 pub(crate) trait MediaSourceBackend: Send + Sync {
@@ -1077,6 +1154,9 @@ impl FfmpegAvioInput {
             position: 0,
             size: None,
             parallel_reader: None,
+            parallel_slots: Arc::new(Semaphore::new(PARALLEL_RANGE_CONNECTIONS)),
+            parallel_version: None,
+            can_probe_parallel: true,
             cancelled,
             download_speed_recorder: DownloadSpeedRecorder::new(self.download_speed_meter.clone()),
         })
@@ -1100,6 +1180,9 @@ impl FfmpegByteStream {
         if let Some(reader) = self.parallel_reader.as_mut() {
             match reader.read_at(self.position, buffer) {
                 Ok(read) => {
+                    if read > 0 {
+                        self.can_probe_parallel = false;
+                    }
                     self.position = self.position.saturating_add(read as u64);
                     return Ok(read);
                 }
@@ -1109,6 +1192,9 @@ impl FfmpegByteStream {
                         self.position
                     );
                     self.parallel_reader = None;
+                    if self.cancelled.load(Ordering::Acquire) {
+                        return Err(error);
+                    }
                 }
             }
         }
@@ -1191,11 +1277,24 @@ impl FfmpegByteStream {
     }
 
     fn open_at(&mut self, position: u64) -> Result<(), String> {
+        // Before the decoder receives any bytes, a failed prefetch can fall back to a fresh stream.
+        if self.can_probe_parallel && self.parallel_version.take().is_some() {
+            self.size = None;
+        }
+        self.can_probe_parallel = false;
         let response = self.request_at(position, None)?;
         if position > 0 && response.status() != StatusCode::PARTIAL_CONTENT {
             return Err("media gateway source does not support byte-range seeking".to_string());
         }
-        if let Some(size) = response_size(&response, position)? {
+        if self.parallel_version.is_some() {
+            let size = self.size.expect("parallel reader recorded the full content length");
+            validate_range_response(
+                response.status(),
+                response.headers(),
+                ByteRange { start: position, end: size - 1 },
+                size,
+            )?;
+        } else if let Some(size) = response_size(&response, position)? {
             self.size = Some(size);
         }
         self.response = Some(response);
@@ -1203,7 +1302,7 @@ impl FfmpegByteStream {
     }
 
     fn request_at(&self, position: u64, end: Option<u64>) -> Result<BlockingResponse, String> {
-        self.range_request().fetch(position, end)
+        self.range_request().fetch(position, end, None)
     }
 
     fn range_request(&self) -> FfmpegRangeRequest {
@@ -1214,29 +1313,47 @@ impl FfmpegByteStream {
             basic_auth: self.basic_auth.clone(),
             client: self.client.clone(),
             cancelled: self.cancelled.clone(),
+            version: self.parallel_version.clone(),
         }
     }
 
     fn try_start_parallel_reader(&mut self) {
-        if !parallel_range_enabled() || is_parallel_range_excluded_url(&self.remote_url) {
+        // Old workers may still be unwinding after a seek. Use the normal stream
+        // if they hold all of the prefetch slots.
+        if self.parallel_slots.available_permits() == 0
+            || !parallel_range_enabled()
+            || is_parallel_range_excluded_url(&self.remote_url)
+        {
             return;
         }
-        let Ok(response) = self.request_at(0, Some(0)) else {
-            return;
-        };
-        if response.status() != StatusCode::PARTIAL_CONTENT {
-            return;
+        if self.parallel_version.is_none() {
+            if !self.can_probe_parallel {
+                return;
+            }
+            let Ok(response) = self.request_at(0, Some(0)) else {
+                return;
+            };
+            let Some(version) = RangeVersion::from_response(response.url(), response.headers()) else {
+                return;
+            };
+            let Ok(Some(size)) = response_size(&response, 0) else {
+                return;
+            };
+            let probe_range = ByteRange { start: 0, end: 0 };
+            if size < PARALLEL_RANGE_MIN_BYTES
+                || validate_range_response(response.status(), response.headers(), probe_range, size)
+                    .is_err()
+            {
+                return;
+            }
+            self.size = Some(size);
+            self.parallel_version = Some(version);
         }
-        let Ok(Some(size)) = response_size(&response, 0) else {
-            return;
-        };
-        if size < PARALLEL_RANGE_MIN_BYTES {
-            return;
-        }
-        self.size = Some(size);
+        let size = self.size.expect("parallel reader recorded the full content length");
         self.parallel_reader = Some(ParallelRangeReader::new(
             self.range_request(),
             size,
+            self.parallel_slots.clone(),
             self.download_speed_recorder.clone(),
         ));
         debug!(
@@ -1250,7 +1367,12 @@ impl FfmpegByteStream {
 }
 
 impl FfmpegRangeRequest {
-    fn fetch(&self, position: u64, end: Option<u64>) -> Result<BlockingResponse, String> {
+    fn fetch(
+        &self,
+        position: u64,
+        end: Option<u64>,
+        reader_cancelled: Option<&AtomicBool>,
+    ) -> Result<BlockingResponse, String> {
         wait_until_source_available_blocking(
             &self.remote_url,
             self.available_at,
@@ -1263,21 +1385,36 @@ impl FfmpegRangeRequest {
         let mut last_error = String::new();
         let mut retry_delay = FETCH_REMOTE_RETRY_DELAY;
         for attempt in 0..=FETCH_REMOTE_MAX_RETRIES {
-            if self.cancelled.load(Ordering::Acquire) {
+            let cancelled = || {
+                self.cancelled.load(Ordering::Acquire)
+                    || reader_cancelled.is_some_and(|state| state.load(Ordering::Acquire))
+            };
+            if cancelled() {
                 return Err("FFmpeg input was cancelled".to_string());
             }
             if attempt > 0 {
                 std::thread::sleep(retry_delay);
+                if cancelled() {
+                    return Err("FFmpeg input was cancelled".to_string());
+                }
             }
             let mut request = self
                 .client
                 .get(&self.remote_url)
                 .header(ACCEPT_ENCODING, "identity")
                 .header(RANGE, &range);
+            if let Some(version) = &self.version {
+                request = request.header(IF_RANGE, &version.etag);
+            }
             request = apply_blocking_basic_auth(request, self.basic_auth.as_ref());
             request = apply_blocking_headers(request, &self.headers);
             match request.send() {
-                Ok(response) if response.status().is_success() => return Ok(response),
+                Ok(response) if response.status().is_success() => {
+                    if let Some(version) = &self.version {
+                        version.validate(response.status(), response.url(), response.headers())?;
+                    }
+                    return Ok(response);
+                }
                 Ok(response) => {
                     let status = response.status();
                     let retry_after = retryable_upstream_status(status)
@@ -1314,6 +1451,7 @@ impl ParallelRangeReader {
     fn new(
         request: FfmpegRangeRequest,
         size: u64,
+        slots: Arc<Semaphore>,
         download_speed_recorder: DownloadSpeedRecorder,
     ) -> Self {
         let (sender, receiver) = mpsc::channel();
@@ -1322,6 +1460,8 @@ impl ParallelRangeReader {
             size,
             chunks: BTreeMap::new(),
             pending: HashSet::new(),
+            slots,
+            cancelled: Arc::new(AtomicBool::new(false)),
             receiver,
             sender,
             download_speed_recorder,
@@ -1333,16 +1473,16 @@ impl ParallelRangeReader {
             return Ok(0);
         }
         let chunk_start = position / PARALLEL_RANGE_CHUNK_BYTES * PARALLEL_RANGE_CHUNK_BYTES;
-        self.schedule_window(chunk_start);
+        self.schedule_window(chunk_start)?;
         loop {
             if let Some(chunk) = self.chunks.get(&chunk_start) {
                 let chunk_offset = position.saturating_sub(chunk_start) as usize;
-                if chunk_offset >= chunk.len() {
+                if chunk_offset >= chunk.bytes.len() {
                     return Err("parallel range chunk ended before the requested offset".to_string());
                 }
-                let read = buffer.len().min(chunk.len() - chunk_offset);
-                buffer[..read].copy_from_slice(&chunk[chunk_offset..chunk_offset + read]);
-                if chunk_offset + read == chunk.len() {
+                let read = buffer.len().min(chunk.bytes.len() - chunk_offset);
+                buffer[..read].copy_from_slice(&chunk.bytes[chunk_offset..chunk_offset + read]);
+                if chunk_offset + read == chunk.bytes.len() {
                     self.chunks.remove(&chunk_start);
                 }
                 return Ok(read);
@@ -1350,14 +1490,13 @@ impl ParallelRangeReader {
             match self.receiver.recv_timeout(Duration::from_millis(100)) {
                 Ok(result) => {
                     self.pending.remove(&result.start);
-                    let bytes = result.data?;
-                    self.chunks.insert(result.start, bytes);
-                    self.schedule_window(chunk_start);
+                    self.chunks.insert(result.start, result.data?);
+                    self.schedule_window(chunk_start)?;
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) if self.request.cancelled.load(Ordering::Acquire) => {
                     return Err("FFmpeg input was cancelled".to_string());
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => self.schedule_window(chunk_start)?,
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     return Err("parallel range workers stopped unexpectedly".to_string());
                 }
@@ -1365,76 +1504,98 @@ impl ParallelRangeReader {
         }
     }
 
-    fn schedule_window(&mut self, window_start: u64) {
+    fn schedule_window(&mut self, window_start: u64) -> Result<(), String> {
         for index in 0..PARALLEL_RANGE_CONNECTIONS {
             let start = window_start.saturating_add(index as u64 * PARALLEL_RANGE_CHUNK_BYTES);
             if start >= self.size || self.chunks.contains_key(&start) || self.pending.contains(&start) {
                 continue;
             }
-            let end = start
-                .saturating_add(PARALLEL_RANGE_CHUNK_BYTES - 1)
-                .min(self.size - 1);
-            self.pending.insert(start);
+            // A seek drops the reader, but its blocking workers can still be returning from I/O.
+            let Ok(permit) = self.slots.clone().try_acquire_owned() else {
+                break;
+            };
+            let range = ByteRange::chunk(start, self.size - 1);
+            let total_size = self.size;
             let request = self.request.clone();
             let sender = self.sender.clone();
+            let cancelled = self.cancelled.clone();
             let recorder = self.download_speed_recorder.clone();
-            std::thread::spawn(move || {
-                let started_at = Instant::now();
-                let data = request
-                    .fetch(start, Some(end))
-                    .and_then(|response| {
-                        if response.status() != StatusCode::PARTIAL_CONTENT {
-                            return Err(format!(
-                                "parallel range request returned {} instead of 206 for range={start}-{end}",
-                                response.status()
-                            ));
-                        }
-                        let content_range = response
-                            .headers()
-                            .get(CONTENT_RANGE)
-                            .and_then(|value| value.to_str().ok())
-                            .and_then(parse_content_range)
-                            .ok_or_else(|| "parallel range response is missing Content-Range".to_string())?;
-                        if content_range.0 != start || content_range.1 != end {
-                            return Err(format!(
-                                "parallel range response mismatch: expected={start}-{end} actual={}-{}",
-                                content_range.0,
-                                content_range.1,
-                            ));
-                        }
-                        let expected_size = end.saturating_sub(start).saturating_add(1) as usize;
-                        let bytes = response
-                            .bytes()
-                            .map_err(|error| format!("parallel range body read failed: {error}"))?;
-                        if bytes.len() != expected_size {
-                            return Err(format!(
-                                "parallel range length mismatch: expected={expected_size} actual={} range={start}-{end}",
-                                bytes.len()
-                            ));
-                        }
-                        Ok(bytes.to_vec())
-                    });
-                if let Ok(bytes) = &data {
-                    recorder.record_transfer(bytes.len(), started_at, Instant::now());
-                }
-                let _ = sender.send(ParallelRangeResult { start, data });
-            });
+            std::thread::Builder::new()
+                .spawn(move || {
+                    let data = fetch_blocking_parallel_range(
+                        &request, range, total_size, &cancelled, &recorder,
+                    )
+                    .map(|bytes| ParallelRangeChunk { bytes, _permit: permit });
+                    let _ = sender.send(ParallelRangeResult { start, data });
+                })
+                .map_err(|error| format!("failed to start an FFmpeg range worker: {error}"))?;
+            self.pending.insert(start);
         }
+        Ok(())
     }
 }
 
+impl Drop for ParallelRangeReader {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+}
+
+fn fetch_blocking_parallel_range(
+    request: &FfmpegRangeRequest,
+    range: ByteRange,
+    total_size: u64,
+    reader_cancelled: &AtomicBool,
+    recorder: &DownloadSpeedRecorder,
+) -> Result<Vec<u8>, String> {
+    let check_cancelled = || {
+        if reader_cancelled.load(Ordering::Acquire) || request.cancelled.load(Ordering::Acquire) {
+            return Err("FFmpeg input was cancelled".to_string());
+        }
+        Ok(())
+    };
+    check_cancelled()?;
+    let mut response = request.fetch(range.start, Some(range.end), Some(reader_cancelled))?;
+    validate_range_response(response.status(), response.headers(), range, total_size)?;
+
+    let expected_size = range.len() as usize;
+    let mut bytes = vec![0; expected_size + 1];
+    let mut received = 0;
+    while received < bytes.len() {
+        check_cancelled()?;
+        let started_at = Instant::now();
+        let read = response
+            .read(&mut bytes[received..])
+            .map_err(|error| format!("parallel range body read failed: {error}"))?;
+        if read == 0 {
+            break;
+        }
+        recorder.record_transfer(read, started_at, Instant::now());
+        received += read;
+    }
+    if received != expected_size {
+        return Err(format!(
+            "upstream range body length differs from Content-Range: expected {expected_size} bytes, received {received}",
+        ));
+    }
+    bytes.truncate(expected_size);
+    Ok(bytes)
+}
+
 fn response_size(response: &BlockingResponse, requested_start: u64) -> Result<Option<u64>, String> {
-    if let Some(value) = response.headers().get(CONTENT_RANGE) {
-        let value = value
-            .to_str()
-            .map_err(|_| "media gateway returned an invalid Content-Range header".to_string())?;
-        let (start, _, total) = parse_content_range(value)
+    if response.status() == StatusCode::PARTIAL_CONTENT {
+        let (start, end, total) = response
+            .headers()
+            .get(CONTENT_RANGE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(parse_content_range)
             .ok_or_else(|| "media gateway returned an invalid Content-Range header".to_string())?;
         if start != requested_start {
             return Err(format!(
                 "media gateway range response started at {start}, expected {requested_start}"
             ));
         }
+        validate_range_response(response.status(), response.headers(), ByteRange { start, end }, total)?;
         return Ok(Some(total));
     }
     Ok(response
@@ -1453,6 +1614,7 @@ fn build_blocking_client(
     let proxy_key = crate::network::proxy::current_proxy_key(app_handle)?;
     let builder = BlockingClient::builder()
         .connect_timeout(Duration::from_secs(15))
+        .timeout(UPSTREAM_READ_TIMEOUT)
         .pool_idle_timeout(Duration::from_secs(30))
         .redirect(crate::network::tls::no_tls_downgrade_redirects())
         .no_gzip()
@@ -2345,8 +2507,14 @@ async fn handle_http_stream_source(
 ) -> Result<(), String> {
     debug!("media gateway: fetch {}", redact_url(remote_url));
 
-    let response = match fetch_remote(app_handle, remote_url, range).await {
-        Ok(response) => response,
+    let upstream = async {
+        wait_until_source_available(remote_url).await;
+        let client = build_client(app_handle, remote_url)?;
+        let response = fetch_remote(&client, remote_url, range).await?;
+        Ok::<_, String>((client, response))
+    };
+    let (client, response) = match upstream.await {
+        Ok(upstream) => upstream,
         Err(error) => {
             warn!(
                 "media gateway: upstream fetch failed url={} error={error}",
@@ -2432,7 +2600,7 @@ async fn handle_http_stream_source(
     }
 
     stream_response(
-        app_handle,
+        &client,
         stream,
         method,
         remote_url,
@@ -2724,11 +2892,10 @@ fn parse_remote_url(target: &str) -> Option<String> {
 }
 
 async fn fetch_remote(
-    app_handle: &AppHandle,
+    client: &Client,
     remote_url: &str,
     range: Option<&str>,
 ) -> Result<Response, String> {
-    wait_until_source_available(remote_url).await;
     let mut last_error = String::new();
     let mut retry_delay = FETCH_REMOTE_RETRY_DELAY;
     for attempt in 0..=FETCH_REMOTE_MAX_RETRIES {
@@ -2741,7 +2908,6 @@ async fn fetch_remote(
             );
             tokio::time::sleep(retry_delay).await;
         }
-        let client = build_client(app_handle, remote_url)?;
         let mut request = client
             .get(remote_url)
             .header(ACCEPT_ENCODING, "identity");
@@ -2880,6 +3046,7 @@ fn build_client(app_handle: &AppHandle, remote_url: &str) -> Result<Client, Stri
         }
         let builder = Client::builder()
             .connect_timeout(Duration::from_secs(15))
+            .read_timeout(UPSTREAM_READ_TIMEOUT)
             .pool_idle_timeout(Duration::from_secs(30))
             .redirect(crate::network::tls::no_tls_downgrade_redirects())
             .no_gzip()
@@ -2909,6 +3076,7 @@ fn build_client(app_handle: &AppHandle, remote_url: &str) -> Result<Client, Stri
 
     let builder = Client::builder()
         .connect_timeout(Duration::from_secs(15))
+        .read_timeout(UPSTREAM_READ_TIMEOUT)
         .pool_idle_timeout(Duration::from_secs(30))
         .redirect(crate::network::tls::no_tls_downgrade_redirects())
         .no_gzip()
@@ -3247,11 +3415,10 @@ fn parse_content_range(value: &str) -> Option<(u64, u64, u64)> {
         return None;
     }
     let (start, end) = range.split_once('-')?;
-    Some((
-        start.trim().parse::<u64>().ok()?,
-        end.trim().parse::<u64>().ok()?,
-        total.trim().parse::<u64>().ok()?,
-    ))
+    let start = start.trim().parse::<u64>().ok()?;
+    let end = end.trim().parse::<u64>().ok()?;
+    let total = total.trim().parse::<u64>().ok()?;
+    (start <= end && end < total).then_some((start, end, total))
 }
 
 fn is_parallel_range_excluded_url(remote_url: &str) -> bool {
@@ -3269,6 +3436,7 @@ fn parallel_range_plan(
     content_length: Option<u64>,
     content_range: Option<&str>,
     accept_ranges: &str,
+    version: RangeVersion,
 ) -> Option<ParallelRangePlan> {
     if !accept_ranges
         .split(',')
@@ -3287,18 +3455,23 @@ fn parallel_range_plan(
             response_end: content_length.checked_sub(1)?,
             total_size: content_length,
             content_length,
+            version,
         }
     } else if status == StatusCode::PARTIAL_CONTENT {
         let requested_start = parse_open_ended_range(request_range)?;
         let (response_start, response_end, total_size) = parse_content_range(content_range?)?;
-        if response_start != requested_start {
+        let range_length = response_end - response_start + 1;
+        if response_start != requested_start
+            || content_length.is_some_and(|length| length != range_length)
+        {
             return None;
         }
         ParallelRangePlan {
             response_start,
             response_end,
             total_size,
-            content_length: response_end.checked_sub(response_start)?.saturating_add(1),
+            content_length: range_length,
+            version,
         }
     } else {
         return None;
@@ -3310,144 +3483,272 @@ fn parallel_range_plan(
     Some(plan)
 }
 
-fn split_byte_ranges(start: u64, end: u64) -> Vec<ByteRange> {
-    let mut ranges = Vec::new();
-    let mut next = start;
-    while next <= end {
-        let chunk_end = next.saturating_add(PARALLEL_RANGE_CHUNK_BYTES - 1).min(end);
-        ranges.push(ByteRange {
-            start: next,
-            end: chunk_end,
-        });
-        if chunk_end == u64::MAX {
-            break;
-        }
-        next = chunk_end + 1;
+fn prefetch_parallel_ranges<F, T>(
+    start: u64,
+    end: u64,
+    mut fetch: impl FnMut(ByteRange) -> F,
+) -> impl Stream<Item = (ByteRange, T)>
+where
+    F: Future<Output = T>,
+{
+    let ranges = std::iter::successors(
+        (start <= end).then(|| ByteRange::chunk(start, end)),
+        move |range| {
+            let next_start = range.end.checked_add(1)?;
+            (next_start <= end).then(|| ByteRange::chunk(next_start, end))
+        },
+    );
+    // buffered counts in-flight and completed-but-unconsumed futures in the same window.
+    stream::iter(ranges)
+        .map(move |range| {
+            let future = fetch(range);
+            async move { (range, future.await) }
+        })
+        .buffered(PARALLEL_RANGE_CONNECTIONS)
+}
+
+fn validate_range_response(
+    status: StatusCode,
+    headers: &HeaderMap,
+    range: ByteRange,
+    total_size: u64,
+) -> Result<(), String> {
+    if status != StatusCode::PARTIAL_CONTENT {
+        return Err(format!(
+            "upstream returned {status} instead of 206 for bytes={}-{}",
+            range.start, range.end,
+        ));
     }
-    ranges
+    let content_range = headers
+        .get(CONTENT_RANGE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(parse_content_range);
+    if content_range != Some((range.start, range.end, total_size)) {
+        return Err(format!(
+            "upstream Content-Range {content_range:?} does not match bytes {}-{}/{}",
+            range.start, range.end, total_size,
+        ));
+    }
+    if headers.get(CONTENT_LENGTH).is_some_and(|value| {
+        value.to_str().ok().and_then(|value| value.parse::<u64>().ok()) != Some(range.len())
+    }) {
+        return Err("upstream range Content-Length does not match Content-Range".to_string());
+    }
+    if !is_identity_content_encoding(headers) {
+        return Err("upstream returned an encoded range".to_string());
+    }
+    Ok(())
+}
+
+fn is_identity_content_encoding(headers: &HeaderMap) -> bool {
+    headers.get(CONTENT_ENCODING).is_none_or(|value| {
+        value.as_bytes().eq_ignore_ascii_case(b"identity")
+    })
+}
+
+async fn read_http_chunk(
+    response: &mut Response,
+    recorder: &DownloadSpeedRecorder,
+) -> Result<Option<impl std::ops::Deref<Target = [u8]>>, String> {
+    let started_at = Instant::now();
+    let chunk = response
+        .chunk()
+        .await
+        .map_err(|error| error.without_url().to_string())?;
+    if let Some(chunk) = &chunk {
+        recorder.record_transfer(chunk.len(), started_at, Instant::now());
+    }
+    Ok(chunk)
+}
+
+async fn fetch_validated_range(
+    client: &Client,
+    remote_url: &str,
+    range: ByteRange,
+    total_size: u64,
+    version: &RangeVersion,
+) -> Result<Response, String> {
+    let request = client
+        .get(remote_url)
+        .header(ACCEPT_ENCODING, "identity")
+        .header(RANGE, format!("bytes={}-{}", range.start, range.end))
+        .header(IF_RANGE, &version.etag);
+    let request = apply_basic_auth(request, remote_url);
+    let request = apply_headers(request, remote_url);
+    let response = request
+        .send()
+        .await
+        .map_err(|error| error.without_url().to_string())?;
+    validate_range_response(response.status(), response.headers(), range, total_size)?;
+    version.validate(response.status(), response.url(), response.headers())?;
+    Ok(response)
 }
 
 async fn fetch_range_bytes(
-    app_handle: &AppHandle,
+    client: &Client,
     remote_url: &str,
     range: ByteRange,
+    total_size: u64,
+    version: &RangeVersion,
     download_speed_recorder: &DownloadSpeedRecorder,
-) -> Result<(u64, Vec<u8>), String> {
-    let client = build_client(app_handle, remote_url)?;
-    let mut request = client
-        .get(remote_url)
-        .header(ACCEPT_ENCODING, "identity")
-        .header(RANGE, format!("bytes={}-{}", range.start, range.end));
-    request = apply_basic_auth(request, remote_url);
-    request = apply_headers(request, remote_url);
-    let mut response = request.send().await.map_err(|error| error.to_string())?;
-    if response.status() != StatusCode::PARTIAL_CONTENT {
-        return Err(format!(
-            "parallel range request failed: status={} range={}-{}",
-            response.status(),
-            range.start,
-            range.end
-        ));
-    }
-    let expected_len = range.end.saturating_sub(range.start).saturating_add(1) as usize;
+) -> Result<Vec<u8>, String> {
+    let mut response = fetch_validated_range(client, remote_url, range, total_size, version).await?;
+    let expected_len = range.len() as usize;
     let mut bytes = Vec::with_capacity(expected_len);
-    loop {
-        let read_started_at = Instant::now();
-        let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? else {
-            break;
-        };
-        download_speed_recorder.record_transfer(
-            chunk.len(),
-            read_started_at,
-            Instant::now(),
-        );
-        bytes.extend_from_slice(&chunk);
-        if bytes.len() > expected_len {
-            break;
+    while let Some(chunk) = read_http_chunk(&mut response, download_speed_recorder).await? {
+        if chunk.len() > expected_len - bytes.len() {
+            return Err("upstream range body exceeds Content-Range".to_string());
         }
+        bytes.extend_from_slice(&chunk);
     }
     if bytes.len() != expected_len {
         return Err(format!(
-            "parallel range length mismatch: expected={} actual={} range={}-{}",
-            expected_len,
+            "upstream range body ended early: expected {expected_len} bytes, received {}",
             bytes.len(),
-            range.start,
-            range.end
         ));
     }
-    Ok((range.start, bytes))
+    Ok(bytes)
 }
 
 async fn stream_parallel_range_response(
-    app_handle: &AppHandle,
+    client: &Client,
     stream: &mut TcpStream,
     remote_url: &str,
     plan: ParallelRangePlan,
-    first_chunk: Vec<u8>,
+    mut response: Response,
     download_speed_recorder: &DownloadSpeedRecorder,
 ) -> Result<(), String> {
+    let mut forwarded = 0;
+    // Deliver the first bytes from the original request before opening more ranges.
+    // Keep that response available until the first separate range validates.
+    let prefix_error = loop {
+        if forwarded >= PARALLEL_RANGE_CHUNK_BYTES {
+            break None;
+        }
+        let chunk = match read_http_chunk(&mut response, download_speed_recorder).await {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => break Some("upstream response ended before the first range could be read".to_string()),
+            Err(error) => break Some(error),
+        };
+        let length = chunk.len() as u64;
+        if length > plan.content_length - forwarded {
+            return Err("upstream response body exceeds its advertised length".to_string());
+        }
+        stream.write_all(&chunk).await.map_err(|error| error.to_string())?;
+        forwarded += length;
+    };
+    let start = plan.response_start + forwarded;
+    if start > plan.response_end {
+        return Ok(());
+    }
+    let remaining = ByteRange { start, end: plan.response_end };
+    if let Some(error) = prefix_error {
+        drop(response);
+        return recover_http_range(
+            client, stream, remote_url, remaining, plan.total_size, &plan.version,
+            None, &error, download_speed_recorder,
+        ).await;
+    }
+
     info!(
-        "media gateway: parallel range enabled url={} start={} end={} total={} chunk={} connections={}",
+        "media gateway: prefetching parallel ranges url={} start={} end={} total={} chunk={} connections={}",
         redact_url(remote_url),
-        plan.response_start,
+        start,
         plan.response_end,
         plan.total_size,
         PARALLEL_RANGE_CHUNK_BYTES,
         PARALLEL_RANGE_CONNECTIONS
     );
 
-    let ranges = split_byte_ranges(plan.response_start, plan.response_end);
-    let mut next_range_index = 1;
-    let mut next_write_start = plan.response_start;
-    let mut pending = FuturesUnordered::new();
-    let mut completed: HashMap<u64, Vec<u8>> = HashMap::new();
-    completed.insert(plan.response_start, first_chunk);
+    stream_parallel_ranges(
+        client,
+        stream,
+        remote_url,
+        remaining,
+        plan.total_size,
+        &plan.version,
+        Some(response),
+        download_speed_recorder,
+    )
+    .await
+}
 
-    loop {
-        while pending.len() < PARALLEL_RANGE_CONNECTIONS && next_range_index < ranges.len() {
-            let range = ranges[next_range_index].clone();
-            next_range_index += 1;
-            pending.push(fetch_range_bytes(
-                app_handle,
-                remote_url,
-                range,
-                download_speed_recorder,
-            ));
-        }
-
-        if let Some(bytes) = completed.remove(&next_write_start) {
-            stream
-                .write_all(&bytes)
-                .await
-                .map_err(|error| error.to_string())?;
-            next_write_start = next_write_start.saturating_add(bytes.len() as u64);
-            if next_write_start > plan.response_end {
+async fn stream_parallel_ranges(
+    client: &Client,
+    stream: &mut TcpStream,
+    remote_url: &str,
+    remaining: ByteRange,
+    total_size: u64,
+    version: &RangeVersion,
+    mut original_response: Option<Response>,
+    download_speed_recorder: &DownloadSpeedRecorder,
+) -> Result<(), String> {
+    let (failed_range, range_error) = {
+        let chunks = prefetch_parallel_ranges(remaining.start, remaining.end, |range| {
+            fetch_range_bytes(client, remote_url, range, total_size, version, download_speed_recorder)
+        });
+        futures_util::pin_mut!(chunks);
+        loop {
+            let Some((range, result)) = chunks.next().await else {
                 return Ok(());
+            };
+            match result {
+                Ok(bytes) => {
+                    drop(original_response.take());
+                    stream.write_all(&bytes).await.map_err(|error| error.to_string())?;
+                }
+                Err(error) => break (range, error),
             }
-            continue;
         }
+    };
 
-        let Some(result) = pending.next().await else {
-            return Ok(());
-        };
-        let (start, bytes) = result?;
-        if start == next_write_start {
-            stream
-                .write_all(&bytes)
-                .await
-                .map_err(|error| error.to_string())?;
-            next_write_start = next_write_start.saturating_add(bytes.len() as u64);
-            if next_write_start > plan.response_end {
-                return Ok(());
-            }
-        } else {
-            completed.insert(start, bytes);
+    let remaining = ByteRange { start: failed_range.start, end: remaining.end };
+    recover_http_range(
+        client, stream, remote_url, remaining, total_size, version,
+        original_response, &range_error, download_speed_recorder,
+    ).await
+}
+
+async fn recover_http_range(
+    client: &Client,
+    stream: &mut TcpStream,
+    remote_url: &str,
+    remaining: ByteRange,
+    total_size: u64,
+    version: &RangeVersion,
+    original_response: Option<Response>,
+    range_error: &str,
+    download_speed_recorder: &DownloadSpeedRecorder,
+) -> Result<(), String> {
+    // Headers are already committed. Resume from the first unwritten byte using one request.
+    // If the origin cannot serve that exact suffix, let the caller close the truncated response.
+    debug!(
+        "media gateway: resuming response as a single range url={} offset={} error={range_error}",
+        redact_url(remote_url),
+        remaining.start,
+    );
+    let mut response = match original_response {
+        Some(response) => response,
+        None => fetch_validated_range(client, remote_url, remaining, total_size, version)
+            .await
+            .map_err(|error| format!("parallel range failed: {range_error}; resume failed: {error}"))?,
+    };
+    let mut bytes_left = remaining.len();
+    while let Some(chunk) = read_http_chunk(&mut response, download_speed_recorder).await? {
+        if chunk.len() as u64 > bytes_left {
+            return Err("upstream resume body exceeds Content-Range".to_string());
         }
+        stream.write_all(&chunk).await.map_err(|error| error.to_string())?;
+        bytes_left -= chunk.len() as u64;
     }
+    if bytes_left != 0 {
+        return Err(format!("upstream resume body ended {bytes_left} bytes early"));
+    }
+    Ok(())
 }
 
 async fn stream_response(
-    app_handle: &AppHandle,
+    client: &Client,
     stream: &mut TcpStream,
     method: &str,
     remote_url: &str,
@@ -3473,56 +3774,30 @@ async fn stream_response(
         .and_then(|value| value.to_str().ok())
         .map(|value| value.to_string())
         .unwrap_or_else(|| "bytes".to_string());
-    let parallel_plan = if method == "GET" && parallel_range_enabled() {
-        parallel_range_plan(
-            remote_url,
-            request_range,
-            status,
-            content_length,
-            content_range.as_deref(),
-            &accept_ranges,
-        )
+    let parallel_plan = if method == "GET"
+        && parallel_range_enabled()
+        && is_identity_content_encoding(response.headers())
+    {
+        RangeVersion::from_response(response.url(), response.headers()).and_then(|version| {
+            parallel_range_plan(
+                remote_url,
+                request_range,
+                status,
+                content_length,
+                content_range.as_deref(),
+                &accept_ranges,
+                version,
+            )
+        })
     } else {
         None
     };
-    let parallel_first_chunk = if let Some(plan) = parallel_plan.as_ref() {
-        let first_range = ByteRange {
-            start: plan.response_start,
-            end: plan
-                .response_start
-                .saturating_add(PARALLEL_RANGE_CHUNK_BYTES - 1)
-                .min(plan.response_end),
-        };
-        match fetch_range_bytes(app_handle, remote_url, first_range, download_speed_recorder).await {
-            Ok((start, bytes)) if start == plan.response_start => Some(bytes),
-            Ok((start, _)) => {
-                warn!(
-                    "media gateway: parallel range preflight returned unexpected start={} expected={} url={}",
-                    start,
-                    plan.response_start,
-                    redact_url(remote_url)
-                );
-                None
-            }
-            Err(error) => {
-                debug!(
-                    "media gateway: parallel range disabled after preflight url={} error={}",
-                    redact_url(remote_url),
-                    error
-                );
-                None
-            }
-        }
-    } else {
-        None
-    };
-
     write_response(
         stream,
         status.as_u16(),
         status.canonical_reason().unwrap_or("OK"),
         &content_type,
-        content_length,
+        parallel_plan.as_ref().map(|plan| plan.content_length).or(content_length),
         content_range.as_deref(),
         Some(&accept_ranges),
     )
@@ -3532,29 +3807,19 @@ async fn stream_response(
         return Ok(());
     }
 
-    if let (Some(plan), Some(first_chunk)) = (parallel_plan, parallel_first_chunk) {
-        drop(response);
+    if let Some(plan) = parallel_plan {
         return stream_parallel_range_response(
-            app_handle,
+            client,
             stream,
             remote_url,
             plan,
-            first_chunk,
+            response,
             download_speed_recorder,
         )
         .await;
     }
 
-    loop {
-        let read_started_at = Instant::now();
-        let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? else {
-            break;
-        };
-        download_speed_recorder.record_transfer(
-            chunk.len(),
-            read_started_at,
-            Instant::now(),
-        );
+    while let Some(chunk) = read_http_chunk(&mut response, download_speed_recorder).await? {
         stream
             .write_all(&chunk)
             .await
@@ -3620,23 +3885,32 @@ mod tests {
         handle_lan_connection_with_context,
         lookup_media_source, media_source_registry, parse_content_range, parse_request,
         infer_media_mime, parse_cast_media_token, parse_cast_media_route, parse_single_byte_range,
-        retry_after_delay_value, retryable_upstream_status,
+        prefetch_parallel_ranges, retry_after_delay_value, retryable_upstream_status,
         rewrite_playlist, rewrite_playlist_for_endpoint, revoke_cast_media_session,
-        CastMediaEndpoint, ResourceRegistration,
-        DownloadSpeedMeter, DownloadSpeedMeterHandle,
+        stream_parallel_range_response, stream_parallel_ranges, validate_range_response, ByteRange, CastMediaEndpoint,
+        FfmpegByteStream, ParallelRangePlan, ParallelRangeReader, RangeVersion, ResourceRegistration,
+        new_download_speed_meter, DownloadSpeedMeter, DownloadSpeedMeterHandle, DownloadSpeedRecorder,
         LocalFileMediaSourceBackend,
         MediaSourceBackend,
-        LOOPBACK_MEDIA_BASE_URL,
+        LOOPBACK_MEDIA_BASE_URL, PARALLEL_RANGE_CHUNK_BYTES, PARALLEL_RANGE_CONNECTIONS,
     };
     use super::lease::CastMediaLease;
     use super::registry::{MediaSourceRegistry, MEDIA_SOURCE_IDLE_TIMEOUT};
     use futures_util::future::BoxFuture;
+    use futures_util::stream::Stream;
+    use reqwest::header::{HeaderMap, HeaderValue, CONTENT_LENGTH, CONTENT_RANGE, ETAG};
+    use reqwest::{Client, StatusCode};
+    use std::cell::Cell;
     use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll};
     use std::time::{Duration, Instant};
     use tauri::AppHandle;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::Semaphore;
+    use url::Url;
 
     struct TestBackend {
         origin: String,
@@ -3809,6 +4083,307 @@ mod tests {
         assert_eq!(parse_single_byte_range("bytes=100-", 100), None);
         assert_eq!(parse_single_byte_range("bytes=9-8", 100), None);
         assert_eq!(parse_single_byte_range("bytes=0-1,3-4", 100), None);
+    }
+
+    #[test]
+    fn slow_first_chunk_bounds_the_number_of_prefetched_ranges() {
+        let scheduled = Cell::new(0);
+        let completed = Cell::new(0);
+        let (release, first) = tokio::sync::oneshot::channel();
+        let mut first = Some(first);
+        let completed = &completed;
+        let chunks = prefetch_parallel_ranges(0, u64::MAX - 1, |range| {
+            scheduled.set(scheduled.get() + 1);
+            let first = if range.start == 0 { first.take() } else { None };
+            async move {
+                if let Some(wait) = first {
+                    wait.await.unwrap();
+                }
+                completed.set(completed.get() + 1);
+            }
+        });
+        futures_util::pin_mut!(chunks);
+        let mut context = Context::from_waker(futures_util::task::noop_waker_ref());
+
+        for _ in 0..4 {
+            assert!(chunks.as_mut().poll_next(&mut context).is_pending());
+            assert_eq!(scheduled.get(), PARALLEL_RANGE_CONNECTIONS);
+            assert_eq!(completed.get(), PARALLEL_RANGE_CONNECTIONS - 1);
+        }
+
+        release.send(()).unwrap();
+        let Poll::Ready(Some((range, ()))) = chunks.as_mut().poll_next(&mut context) else {
+            panic!("the first range should be ready after release");
+        };
+        assert_eq!(range.start, 0);
+        assert_eq!(range.end, PARALLEL_RANGE_CHUNK_BYTES - 1);
+    }
+
+    #[test]
+    fn range_headers_must_match_both_offsets_and_total_size() {
+        let range = ByteRange { start: 10, end: 19 };
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_LENGTH, HeaderValue::from_static("10"));
+        for value in ["bytes 9-18/100", "bytes 10-19/101", "bytes 10-18/100", "bytes 19-10/100", "bytes 10-19/19"] {
+            headers.insert(CONTENT_RANGE, HeaderValue::from_static(value));
+            assert!(validate_range_response(StatusCode::PARTIAL_CONTENT, &headers, range, 100).is_err());
+        }
+        headers.insert(CONTENT_RANGE, HeaderValue::from_static("bytes 10-19/100"));
+        assert!(validate_range_response(StatusCode::PARTIAL_CONTENT, &headers, range, 100).is_ok());
+        headers.insert(CONTENT_LENGTH, HeaderValue::from_static("9"));
+        assert!(validate_range_response(StatusCode::PARTIAL_CONTENT, &headers, range, 100).is_err());
+    }
+
+    #[test]
+    fn parallel_ranges_require_a_strong_etag_for_the_same_resolved_resource() {
+        let url = Url::parse("https://example.test/video").unwrap();
+        let mut headers = HeaderMap::new();
+        assert!(RangeVersion::from_response(&url, &headers).is_none());
+        for invalid in ["W/\"v1\"", "unquoted", "\"v1\", \"v2\""] {
+            headers.insert(ETAG, HeaderValue::from_static(invalid));
+            assert!(RangeVersion::from_response(&url, &headers).is_none());
+        }
+        headers.insert(ETAG, HeaderValue::from_static("\"v1\""));
+        let version = RangeVersion::from_response(&url, &headers).unwrap();
+        assert!(version.validate(StatusCode::PARTIAL_CONTENT, &url, &headers).is_ok());
+        assert!(version.validate(StatusCode::OK, &url, &headers).is_err());
+        let other_url = url.join("other-video").unwrap();
+        assert!(version.validate(StatusCode::PARTIAL_CONTENT, &other_url, &headers).is_err());
+        headers.insert(ETAG, HeaderValue::from_static("\"v2\""));
+        assert!(version.validate(StatusCode::PARTIAL_CONTENT, &url, &headers).is_err());
+        headers.remove(ETAG);
+        assert!(version.validate(StatusCode::PARTIAL_CONTENT, &url, &headers).is_err());
+    }
+
+    #[tokio::test]
+    async fn ffmpeg_first_parallel_read_can_fall_back_without_an_etag() {
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/video", origin.local_addr().unwrap());
+        let origin_task = tokio::spawn(async move {
+            let (mut first, _) = origin.accept().await.unwrap();
+            let request = read_origin_request(&mut first).await;
+            assert!(request.contains("\r\nrange: bytes=0-2\r\n"));
+            assert!(request.contains("\r\nif-range: \"v1\"\r\n"));
+            first.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-2/3\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc")
+                .await.unwrap();
+            drop(first);
+
+            let (mut fallback, _) = origin.accept().await.unwrap();
+            let request = read_origin_request(&mut fallback).await;
+            assert!(request.contains("\r\nrange: bytes=0-\r\n"));
+            assert!(!request.contains("\r\nif-range:"));
+            fallback.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4\r\nabcd\r\n0\r\n\r\n")
+                .await.unwrap();
+        });
+        let read = tokio::task::spawn_blocking(move || {
+            let version = RangeVersion {
+                resolved_url: Url::parse(&url).unwrap(),
+                etag: HeaderValue::from_static("\"v1\""),
+            };
+            let mut avio = FfmpegByteStream {
+                remote_url: url,
+                headers: Vec::new(),
+                available_at: None,
+                basic_auth: None,
+                client: reqwest::blocking::Client::builder()
+                    .no_proxy()
+                    .timeout(Duration::from_secs(2))
+                    .build().unwrap(),
+                response: None,
+                position: 0,
+                size: Some(3),
+                parallel_reader: None,
+                parallel_slots: Arc::new(Semaphore::new(PARALLEL_RANGE_CONNECTIONS)),
+                parallel_version: Some(version),
+                can_probe_parallel: true,
+                cancelled: Arc::new(AtomicBool::new(false)),
+                download_speed_recorder: DownloadSpeedRecorder::new(new_download_speed_meter()),
+            };
+            // Start with a successful probe so the first read exercises the real worker and fallback.
+            avio.parallel_reader = Some(ParallelRangeReader::new(
+                avio.range_request(), 3, avio.parallel_slots.clone(), avio.download_speed_recorder.clone(),
+            ));
+            let mut bytes = Vec::new();
+            let mut byte = [0];
+            while avio.read(&mut byte).unwrap() != 0 {
+                bytes.push(byte[0]);
+            }
+            assert!(avio.parallel_version.is_none());
+            bytes
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let bytes = read.await.unwrap();
+            origin_task.await.unwrap();
+            assert_eq!(bytes, b"abcd");
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn invalid_parallel_range_resumes_at_the_first_unwritten_byte() {
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/video", origin.local_addr().unwrap());
+        let origin_task = tokio::spawn(async move {
+            for (content_range, body) in [("bytes 0-2/4", "abc"), ("bytes 1-3/4", "bcd")] {
+                let (mut socket, _) = tokio::time::timeout(Duration::from_secs(2), origin.accept())
+                    .await.unwrap().unwrap();
+                let request = read_origin_request(&mut socket).await;
+                assert!(request.contains("\r\nrange: bytes=1-3\r\n"));
+                assert!(request.contains("\r\nif-range: \"v1\"\r\n"));
+                let response = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: {content_range}\r\nContent-Length: 3\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n{body}",
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut playback = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (mut gateway, _) = listener.accept().await.unwrap();
+        let http = Client::builder().no_proxy().read_timeout(Duration::from_secs(2)).build().unwrap();
+        let recorder = DownloadSpeedRecorder::new(new_download_speed_meter());
+        let version = RangeVersion {
+            resolved_url: Url::parse(&url).unwrap(),
+            etag: HeaderValue::from_static("\"v1\""),
+        };
+        gateway.write_all(b"a").await.unwrap();
+        stream_parallel_ranges(
+            &http, &mut gateway, &url, ByteRange { start: 1, end: 3 }, 4, &version, None, &recorder,
+        ).await.unwrap();
+        drop(gateway);
+        let mut bytes = Vec::new();
+        playback.read_to_end(&mut bytes).await.unwrap();
+        assert_eq!(bytes, b"abcd");
+        origin_task.await.unwrap();
+    }
+
+    async fn read_origin_request(socket: &mut TcpStream) -> String {
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(socket.read_u8().await.unwrap());
+        }
+        String::from_utf8(request).unwrap().to_ascii_lowercase()
+    }
+
+    #[tokio::test]
+    async fn parallel_stream_forwards_the_original_prefix_before_requesting_ranges() {
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/video", origin.local_addr().unwrap());
+        let (first_byte_read, wait_for_first_byte) = tokio::sync::oneshot::channel();
+        let total_size = PARALLEL_RANGE_CHUNK_BYTES + 3;
+        let origin_task = tokio::spawn(async move {
+            let (mut original, _) = origin.accept().await.unwrap();
+            assert!(!read_origin_request(&mut original).await.contains("\r\nrange:"));
+            let headers = format!("HTTP/1.1 200 OK\r\nContent-Length: {total_size}\r\nETag: \"v1\"\r\n\r\na");
+            original.write_all(headers.as_bytes()).await.unwrap();
+            wait_for_first_byte.await.unwrap();
+            original.write_all(&vec![b'a'; PARALLEL_RANGE_CHUNK_BYTES as usize - 1]).await.unwrap();
+
+            let (mut extra, _) = origin.accept().await.unwrap();
+            let expected = format!("\r\nrange: bytes={}-{}\r\n", PARALLEL_RANGE_CHUNK_BYTES, total_size - 1);
+            let request = read_origin_request(&mut extra).await;
+            assert!(request.contains(&expected));
+            assert!(request.contains("\r\nif-range: \"v1\"\r\n"));
+            extra.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+            original.write_all(b"bcd").await.unwrap();
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut playback = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (mut gateway, _) = listener.accept().await.unwrap();
+        let http = Client::builder().no_proxy().read_timeout(Duration::from_secs(2)).build().unwrap();
+        let recorder = DownloadSpeedRecorder::new(new_download_speed_meter());
+        let forward = async {
+            let response = http.get(&url).send().await.unwrap();
+            let plan = ParallelRangePlan {
+                response_start: 0,
+                response_end: total_size - 1,
+                total_size,
+                content_length: total_size,
+                version: RangeVersion::from_response(response.url(), response.headers()).unwrap(),
+            };
+            stream_parallel_range_response(&http, &mut gateway, &url, plan, response, &recorder)
+                .await.unwrap();
+            gateway.shutdown().await.unwrap();
+        };
+        let read = async {
+            assert_eq!(playback.read_u8().await.unwrap(), b'a');
+            first_byte_read.send(()).unwrap();
+            let mut bytes = Vec::new();
+            playback.read_to_end(&mut bytes).await.unwrap();
+            assert_eq!(bytes.len() as u64, total_size - 1);
+            let (prefix, suffix) = bytes.split_at(PARALLEL_RANGE_CHUNK_BYTES as usize - 1);
+            assert!(prefix.iter().all(|byte| *byte == b'a'));
+            assert_eq!(suffix, b"bcd");
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(forward, read);
+            origin_task.await.unwrap();
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn early_prefix_eof_resumes_at_the_first_unwritten_range_byte() {
+        let (result, bytes) = resume_after_prefix_failure(true, "v1").await;
+        assert!(result.is_ok());
+        assert_eq!(bytes, b"abcdef");
+    }
+
+    #[tokio::test]
+    async fn prefix_read_error_does_not_splice_a_replacement_resource() {
+        let (result, bytes) = resume_after_prefix_failure(false, "v2").await;
+        assert!(result.unwrap_err().contains("upstream resource changed"));
+        assert_eq!(bytes, b"abc");
+    }
+
+    async fn resume_after_prefix_failure(
+        chunked_prefix: bool,
+        resumed_tag: &'static str,
+    ) -> (Result<(), String>, Vec<u8>) {
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/video", origin.local_addr().unwrap());
+        let origin_task = tokio::spawn(async move {
+            let (mut first, _) = origin.accept().await.unwrap();
+            assert!(read_origin_request(&mut first).await.contains("\r\nrange: bytes=10-\r\n"));
+            let prefix = if chunked_prefix {
+                "Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n"
+            } else {
+                "Content-Length: 6\r\n\r\nabc"
+            };
+            let initial = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 10-15/16\r\nETag: \"v1\"\r\nConnection: close\r\n{prefix}",
+            );
+            first.write_all(initial.as_bytes()).await.unwrap();
+            drop(first);
+
+            let (mut second, _) = origin.accept().await.unwrap();
+            let request = read_origin_request(&mut second).await;
+            assert!(request.contains("\r\nrange: bytes=13-15\r\n"));
+            assert!(request.contains("\r\nif-range: \"v1\"\r\n"));
+            let resumed = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 13-15/16\r\nContent-Length: 3\r\nETag: \"{resumed_tag}\"\r\nConnection: close\r\n\r\ndef",
+            );
+            second.write_all(resumed.as_bytes()).await.unwrap();
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut playback = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (mut gateway, _) = listener.accept().await.unwrap();
+        let http = Client::builder().no_proxy().read_timeout(Duration::from_secs(2)).build().unwrap();
+        let recorder = DownloadSpeedRecorder::new(new_download_speed_meter());
+        let response = http.get(&url).header("range", "bytes=10-").send().await.unwrap();
+        let plan = ParallelRangePlan {
+            response_start: 10,
+            response_end: 15,
+            total_size: 16,
+            content_length: 6,
+            version: RangeVersion::from_response(response.url(), response.headers()).unwrap(),
+        };
+        let result = stream_parallel_range_response(&http, &mut gateway, &url, plan, response, &recorder)
+            .await;
+        drop(gateway);
+        let mut bytes = Vec::new();
+        playback.read_to_end(&mut bytes).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), origin_task).await.unwrap().unwrap();
+        (result, bytes)
     }
 
     #[test]
