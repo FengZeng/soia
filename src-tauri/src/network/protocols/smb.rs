@@ -2,12 +2,11 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, CONTROLS};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
-use tokio::time;
+use tokio::time::{self, Instant};
 use url::Url;
 
 use crate::store::network_connection_store::NetworkConnectionRecord;
@@ -194,38 +193,45 @@ struct MdnsRecord {
 }
 
 pub async fn discover_devices_with_callback<F>(
-    timeout_secs: u64,
+    deadline: Instant,
     mut on_device: F,
 ) -> Result<Vec<SmbDevice>, String>
 where
     F: FnMut(SmbDevice),
 {
-    let timeout_secs = timeout_secs.max(1);
     log::info!(
-        "SMB mDNS scan started: service={}, timeout={}s",
+        "SMB mDNS scan started: service={}, budget={}ms",
         SMB_SERVICE_NAME,
-        timeout_secs
+        deadline.saturating_duration_since(Instant::now()).as_millis()
     );
 
-    let (socket, receives_multicast) = create_mdns_socket().await?;
+    let Ok(socket) = time::timeout_at(deadline, create_mdns_socket()).await else {
+        return Ok(Vec::new());
+    };
+    let (socket, receives_multicast) = socket?;
     let target: SocketAddr = MDNS_MULTICAST_ADDR
         .parse()
         .map_err(|e| format!("Invalid mDNS multicast address: {}", e))?;
 
-    send_query(
-        &socket,
-        target,
-        &[(SMB_SERVICE_NAME, DNS_TYPE_PTR)],
-        !receives_multicast,
+    let Ok(query) = time::timeout_at(
+        deadline,
+        send_query(
+            &socket,
+            target,
+            &[(SMB_SERVICE_NAME, DNS_TYPE_PTR)],
+            !receives_multicast,
+        ),
     )
-    .await?;
+    .await else {
+        return Ok(Vec::new());
+    };
+    query?;
     log::info!(
         "SMB mDNS PTR query sent to {} (multicast_listener={})",
         MDNS_MULTICAST_ADDR,
         receives_multicast
     );
 
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
     let mut buffer = [0u8; 9000];
     let mut services: HashMap<String, SmbService> = HashMap::new();
     let mut queried_services = HashSet::new();
@@ -234,8 +240,7 @@ where
     let mut packets = 0usize;
 
     while Instant::now() < deadline {
-        let remain = deadline.saturating_duration_since(Instant::now());
-        let recv = time::timeout(remain, socket.recv_from(&mut buffer)).await;
+        let recv = time::timeout_at(deadline, socket.recv_from(&mut buffer)).await;
         let Ok(Ok((len, addr))) = recv else {
             break;
         };
@@ -317,7 +322,14 @@ where
                 .iter()
                 .map(|(name, record_type)| (name.as_str(), *record_type))
                 .collect::<Vec<_>>();
-            send_query(&socket, target, &queries, !receives_multicast).await?;
+            let Ok(query) = time::timeout_at(
+                deadline,
+                send_query(&socket, target, &queries, !receives_multicast),
+            )
+            .await else {
+                break;
+            };
+            query?;
         }
         if !host_queries.is_empty() {
             let queries = host_queries
@@ -326,7 +338,14 @@ where
                 .map(|(name, record_type)| (name.as_str(), *record_type))
                 .collect::<Vec<_>>();
             if !queries.is_empty() {
-                send_query(&socket, target, &queries, !receives_multicast).await?;
+                let Ok(query) = time::timeout_at(
+                    deadline,
+                    send_query(&socket, target, &queries, !receives_multicast),
+                )
+                .await else {
+                    break;
+                };
+                query?;
             }
         }
 

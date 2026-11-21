@@ -2,7 +2,9 @@ use crate::network::types::{DiscoveredNetworkConnection, NetworkBrowseEntry, Net
 use crate::store::network_connection_store::NetworkConnectionRecord;
 use serde::Serialize;
 use std::borrow::Cow;
+use std::time::Duration;
 use tauri::Emitter;
+use tokio::time::Instant;
 
 const NETWORK_DISCOVERY_FOUND_EVENT: &str = "network-discovery-found";
 
@@ -294,72 +296,78 @@ pub(crate) async fn discover_connections(
     timeout_secs: Option<u64>,
     scan_id: Option<&str>,
 ) -> Result<Vec<DiscoveredNetworkConnection>, String> {
+    use crate::network::protocols::{dlna, smb};
+
     let protocol = protocol
         .map(|value| value.trim().to_ascii_lowercase())
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| "all".to_string());
-    let timeout_secs = timeout_secs.unwrap_or(3);
+    let deadline = Instant::now()
+        .checked_add(Duration::from_secs(timeout_secs.unwrap_or(3).max(1)))
+        .ok_or_else(|| "Network scan timeout is too large".to_string())?;
 
-    let mut result: Vec<DiscoveredNetworkConnection> = Vec::new();
-    if protocol == "all" || protocol == "http-dlna" || protocol == "dlna" {
-        let devices = crate::network::protocols::dlna::discover_devices_with_callback(
-            app,
-            timeout_secs,
-            |item| {
-                emit_discovered_connection(
-                    app,
-                    scan_id,
-                    DiscoveredNetworkConnection {
-                        protocol: "http-dlna".to_string(),
-                        usn: Some(item.usn),
-                        location: item.location,
-                        friendly_name: item.friendly_name,
-                        server: item.server,
-                        st: Some(item.st),
-                    },
-                );
-            },
-        )
-        .await?;
-        result.extend(devices.into_iter().map(|item| DiscoveredNetworkConnection {
+    let scan_dlna = async {
+        if !matches!(protocol.as_str(), "all" | "http-dlna" | "dlna") {
+            return None;
+        }
+        let to_connection = |item: dlna::DlnaDevice| DiscoveredNetworkConnection {
             protocol: "http-dlna".to_string(),
             usn: Some(item.usn),
             location: item.location,
             friendly_name: item.friendly_name,
             server: item.server,
             st: Some(item.st),
-        }));
-    }
-    if protocol == "all" || protocol == "smb" || protocol == "samba" {
-        let devices = crate::network::protocols::smb::discover_devices_with_callback(
-            timeout_secs,
-            |item| {
-                emit_discovered_connection(
-                    app,
-                    scan_id,
-                    DiscoveredNetworkConnection {
-                        protocol: "smb".to_string(),
-                        usn: Some(item.instance_name),
-                        location: item.location,
-                        friendly_name: item.friendly_name,
-                        server: item.server,
-                        st: Some(item.service_type),
-                    },
-                );
-            },
-        )
-        .await?;
-        result.extend(devices.into_iter().map(|item| DiscoveredNetworkConnection {
+        };
+        let result = dlna::discover_devices_with_callback(app, deadline, |item| {
+            emit_discovered_connection(app, scan_id, to_connection(item));
+        })
+        .await;
+        Some(result.map(|devices| devices.into_iter().map(to_connection).collect()))
+    };
+    let scan_smb = async {
+        if !matches!(protocol.as_str(), "all" | "smb" | "samba") {
+            return None;
+        }
+        let to_connection = |item: smb::SmbDevice| DiscoveredNetworkConnection {
             protocol: "smb".to_string(),
             usn: Some(item.instance_name),
             location: item.location,
             friendly_name: item.friendly_name,
             server: item.server,
             st: Some(item.service_type),
-        }));
-    }
+        };
+        let result = smb::discover_devices_with_callback(deadline, |item| {
+            emit_discovered_connection(app, scan_id, to_connection(item));
+        })
+        .await;
+        Some(result.map(|devices| devices.into_iter().map(to_connection).collect()))
+    };
 
-    Ok(result)
+    let (dlna, smb) = tokio::join!(scan_dlna, scan_smb);
+    combine_discovery_results(dlna, smb)
+}
+
+fn combine_discovery_results(
+    dlna: Option<Result<Vec<DiscoveredNetworkConnection>, String>>,
+    smb: Option<Result<Vec<DiscoveredNetworkConnection>, String>>,
+) -> Result<Vec<DiscoveredNetworkConnection>, String> {
+    match (dlna, smb) {
+        (Some(Ok(mut dlna)), Some(Ok(smb))) => {
+            dlna.extend(smb);
+            Ok(dlna)
+        }
+        (Some(Err(dlna)), Some(Err(smb))) => Err(format!("DLNA discovery: {dlna}; SMB discovery: {smb}")),
+        (Some(Err(error)), Some(Ok(devices))) => {
+            log::warn!("DLNA discovery failed: {error}");
+            Ok(devices)
+        }
+        (Some(Ok(devices)), Some(Err(error))) => {
+            log::warn!("SMB discovery failed: {error}");
+            Ok(devices)
+        }
+        (Some(result), None) | (None, Some(result)) => result,
+        (None, None) => Ok(Vec::new()),
+    }
 }
 
 pub(crate) fn resolve_network_playback_url(
@@ -429,5 +437,28 @@ fn normalize_input_path(path: Option<String>, protocol: BrowseProtocol) -> Strin
         fallback.to_string()
     } else {
         trimmed.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{combine_discovery_results, DiscoveredNetworkConnection};
+
+    #[test]
+    fn discovery_keeps_devices_when_one_protocol_fails() {
+        let smb = DiscoveredNetworkConnection {
+            protocol: "smb".into(),
+            location: "smb://nas.test".into(),
+            usn: None,
+            friendly_name: None,
+            server: None,
+            st: None,
+        };
+        let devices = combine_discovery_results(
+            Some(Err("DLNA unavailable".into())),
+            Some(Ok(vec![smb])),
+        ).unwrap();
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].protocol, "smb");
     }
 }

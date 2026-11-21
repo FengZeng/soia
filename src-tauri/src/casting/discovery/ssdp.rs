@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use std::net::{SocketAddr, ToSocketAddrs};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::net::UdpSocket;
-use tokio::time;
+use tokio::time::{self, Instant};
 
 const SSDP_MULTICAST_ADDR: &str = "239.255.255.250:1900";
 
@@ -19,6 +19,26 @@ pub(crate) async fn discover(
     search_target: &str,
     timeout: Duration,
 ) -> Result<Vec<SsdpResponse>, String> {
+    let socket = send_search(search_target).await?;
+    let deadline = Instant::now() + timeout.max(Duration::from_secs(1));
+    let mut responses = Vec::new();
+    receive_responses(&socket, deadline, |response| responses.push(response)).await;
+    Ok(responses)
+}
+
+pub(crate) async fn discover_until(
+    search_target: &str,
+    deadline: Instant,
+    on_response: impl FnMut(SsdpResponse),
+) -> Result<(), String> {
+    let Ok(socket) = time::timeout_at(deadline, send_search(search_target)).await else {
+        return Ok(());
+    };
+    receive_responses(&socket?, deadline, on_response).await;
+    Ok(())
+}
+
+async fn send_search(search_target: &str) -> Result<UdpSocket, String> {
     let socket = UdpSocket::bind("0.0.0.0:0")
         .await
         .map_err(|error| format!("failed to bind SSDP socket: {error}"))?;
@@ -33,14 +53,18 @@ pub(crate) async fn discover(
         .send_to(request.as_bytes(), target)
         .await
         .map_err(|error| format!("failed to send SSDP discovery request: {error}"))?;
+    Ok(socket)
+}
 
-    let deadline = Instant::now() + timeout.max(Duration::from_secs(1));
-    let mut responses = Vec::new();
+async fn receive_responses(
+    socket: &UdpSocket,
+    deadline: Instant,
+    mut on_response: impl FnMut(SsdpResponse),
+) {
     let mut seen = std::collections::HashSet::new();
     let mut buffer = [0u8; 8192];
     while Instant::now() < deadline {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let Ok(Ok((length, source))) = time::timeout(remaining, socket.recv_from(&mut buffer)).await else {
+        let Ok(Ok((length, source))) = time::timeout_at(deadline, socket.recv_from(&mut buffer)).await else {
             break;
         };
         let packet = String::from_utf8_lossy(&buffer[..length]);
@@ -52,10 +76,9 @@ pub(crate) async fn discover(
             response.location.clone().unwrap_or_default(),
         );
         if seen.insert(dedup_key) {
-            responses.push(response);
+            on_response(response);
         }
     }
-    Ok(responses)
 }
 
 fn build_m_search_request(search_target: &str) -> String {
