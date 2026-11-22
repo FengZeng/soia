@@ -521,6 +521,16 @@ fn emit_end_file_and_progress(
         false,
         0.0,
     );
+    publish_playback_snapshot(
+        app_handle,
+        ended_time_pos,
+        last_duration,
+        ended_time_pos,
+        false,
+        false,
+        false,
+        None,
+    );
 
     // Trigger Core auto-play-next on natural EOF
     if reason == 0 {
@@ -1049,6 +1059,9 @@ pub(super) fn mpv_event_loop(
                     freeze_buffered_pos_until_cache_refresh = false;
                     pending_seek_cache_range_check = false;
                     last_seekable_ranges.clear();
+                    last_time_pos = 0.0;
+                    last_duration = 0.0;
+                    last_buffered_pos = 0.0;
                     last_is_buffering = false;
                     last_download_speed_bps = 0.0;
                     seek_speed_refresh_active = false;
@@ -1056,6 +1069,7 @@ pub(super) fn mpv_event_loop(
                     carried_sid = last_selected_sid;
                     carried_aid = last_selected_aid;
                     is_current_file_loaded = false;
+                    is_playing.store(false, Ordering::Relaxed);
                     let audio_settings = app_handle.state::<AppState>().audio_output.settings();
                     let audio_options = crate::audio_output::build_mpv_options(&audio_settings);
                     let signature = audio_route_signature(
@@ -1083,7 +1097,7 @@ pub(super) fn mpv_event_loop(
                         last_time_pos,
                         last_duration,
                         last_buffered_pos,
-                        !last_is_paused,
+                        false,
                         last_is_buffering,
                         true,
                         None,
@@ -1120,7 +1134,6 @@ pub(super) fn mpv_event_loop(
                     last_is_buffering = false;
                     last_download_speed_bps = 0.0;
                     eof_reached.store(false, Ordering::SeqCst);
-                    is_playing.store(true, Ordering::Relaxed);
                     is_current_file_loaded = true;
                     loaded_playback = starting_playback.take();
                     if let Some((generation, key)) = loaded_playback.as_ref().or(redirected_playback.as_ref()) {
@@ -1160,7 +1173,11 @@ pub(super) fn mpv_event_loop(
 
                     seek_speed_refresh_active = false;
                     next_seek_speed_refresh_at = None;
-                    is_playing.store(!last_is_paused, Ordering::Relaxed);
+                    // mpv can restart without a new pause notification when the value is unchanged.
+                    let file_is_playing = is_current_file_loaded
+                        && !last_is_paused
+                        && !eof_reached.load(Ordering::Relaxed);
+                    is_playing.store(file_is_playing, Ordering::Relaxed);
                     let notify_file_loaded = notify_start;
                     notify_start = false;
                     let state: tauri::State<'_, AppState> = app_handle.state();
@@ -1179,12 +1196,22 @@ pub(super) fn mpv_event_loop(
                         last_time_pos,
                         last_duration,
                         last_buffered_pos,
-                        !last_is_paused,
+                        file_is_playing,
                         last_video_bitrate,
                         last_is_buffering,
                         last_download_speed_bps,
                     );
-                    wake_lock_manager.update(!last_is_paused);
+                    publish_playback_snapshot(
+                        &app_handle,
+                        last_time_pos,
+                        last_duration,
+                        last_buffered_pos,
+                        file_is_playing,
+                        last_is_buffering,
+                        true,
+                        None,
+                    );
+                    wake_lock_manager.update(file_is_playing);
                 }
                 mpv_event_id::MPV_EVENT_SEEK => {
                     #[cfg(debug_assertions)]
@@ -1225,6 +1252,7 @@ pub(super) fn mpv_event_loop(
                     if !prop_event.is_null() {
                         let value_ptr = (*prop_event).data;
                         let mut should_emit_progress = true;
+                        let mut snapshot_title = None;
 
                         match (*event).reply_usrdata {
                             TIME_POS_ID => {
@@ -1316,22 +1344,20 @@ pub(super) fn mpv_event_loop(
                                             &mut last_pip_paused,
                                         );
                                     }
-                                    if last_is_paused {
-                                        is_playing.store(false, Ordering::Relaxed);
-                                        wake_lock_manager.update(false);
-                                        if !was_paused {
-                                            if let Err(error) =
-                                                crate::flush_pending_play_history_entry(&app_handle)
-                                            {
-                                                warn!(
-                                                    "MPV Event Loop: failed to flush pending play history on pause: {error}"
-                                                );
-                                            }
+                                    if last_is_paused && !was_paused {
+                                        if let Err(error) =
+                                            crate::flush_pending_play_history_entry(&app_handle)
+                                        {
+                                            warn!(
+                                                "MPV Event Loop: failed to flush pending play history on pause: {error}"
+                                            );
                                         }
-                                    } else {
-                                        is_playing.store(true, Ordering::Relaxed);
-                                        wake_lock_manager.update(true);
                                     }
+                                    wake_lock_manager.update(
+                                        is_current_file_loaded
+                                            && !last_is_paused
+                                            && !eof_reached.load(Ordering::Relaxed),
+                                    );
                                 }
                             }
                             VIDEO_BITRATE_ID => {
@@ -1351,7 +1377,7 @@ pub(super) fn mpv_event_loop(
                                     if last_media_title.is_some() {
                                         last_media_title = None;
                                         emit_event(&app_handle, "mpv-media-title", "");
-                                        update_snapshot(&app_handle, |snapshot| snapshot.title = None);
+                                        snapshot_title = Some(None);
                                     }
                                 } else {
                                     let title_ptr = mpv_get_property_string(
@@ -1384,16 +1410,7 @@ pub(super) fn mpv_event_loop(
                                                 "mpv-media-title",
                                                 title.clone(),
                                             );
-                                            publish_playback_snapshot(
-                                                &app_handle,
-                                                last_time_pos,
-                                                last_duration,
-                                                last_buffered_pos,
-                                                !last_is_paused,
-                                                last_is_buffering,
-                                                true,
-                                                Some(Some(title)),
-                                            );
+                                            snapshot_title = Some(Some(title));
                                         }
                                         // println!("mpv media title: {}", title);
                                         mpv_free(title_ptr as *mut c_void);
@@ -1437,7 +1454,8 @@ pub(super) fn mpv_event_loop(
                                     if eof_reached_value {
                                         eof_reached.store(true, Ordering::SeqCst);
                                         is_playing.store(false, Ordering::Relaxed);
-                                        last_is_paused = true;
+                                        last_is_buffering = false;
+                                        last_download_speed_bps = 0.0;
                                         if !end_file_emitted_for_current_item {
                                             #[cfg(debug_assertions)]
                                             debug!(
@@ -1876,12 +1894,16 @@ pub(super) fn mpv_event_loop(
                         }
 
                         if should_emit_progress {
+                            let file_is_playing = is_current_file_loaded
+                                && !last_is_paused
+                                && !eof_reached.load(Ordering::Relaxed);
+                            is_playing.store(file_is_playing, Ordering::Relaxed);
                             emit_progress(
                                 &app_handle,
                                 last_time_pos,
                                 last_duration,
                                 last_buffered_pos,
-                                !last_is_paused,
+                                file_is_playing,
                                 last_video_bitrate,
                                 last_is_buffering,
                                 last_download_speed_bps,
@@ -1891,16 +1913,17 @@ pub(super) fn mpv_event_loop(
                                 last_time_pos,
                                 last_duration,
                                 last_buffered_pos,
-                                !last_is_paused,
+                                file_is_playing,
                                 last_is_buffering,
                                 true,
-                                None,
+                                snapshot_title,
                             );
                         }
                     }
                 }
                 mpv_event_id::MPV_EVENT_END_FILE => {
                     external_tracks.cancel_all(event_client);
+                    is_current_file_loaded = false;
                     is_playing.store(false, Ordering::Relaxed);
                     set_render_target_visible(&app_handle, false);
                     last_is_buffering = false;
@@ -1969,16 +1992,6 @@ pub(super) fn mpv_event_loop(
                     end_file_emitted_for_current_item = reason == 0;
                     is_rendering.store(false, Ordering::Relaxed);
                     wake_lock_manager.update(false);
-                    publish_playback_snapshot(
-                        &app_handle,
-                        last_time_pos,
-                        last_duration,
-                        last_buffered_pos,
-                        false,
-                        false,
-                        false,
-                        None,
-                    );
                 }
                 mpv_event_id::MPV_EVENT_IDLE => {
                     external_tracks.cancel_all(event_client);
@@ -1987,6 +2000,7 @@ pub(super) fn mpv_event_loop(
                     starting_playback = None;
                     loaded_playback = None;
                     redirected_playback = None;
+                    is_current_file_loaded = false;
                     if let Err(error) = crate::flush_pending_play_history_entry(&app_handle) {
                         warn!(
                             "MPV Event Loop: failed to flush pending play history on idle: {error}"

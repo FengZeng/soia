@@ -1,9 +1,9 @@
 use crate::casting::{CastMediaSource, CastProtocolCommand};
-use crate::protocol::{CastDeviceDto, CastErrorCodeDto, CastErrorDto, CastPhaseDto, CastSnapshotDto};
+use crate::protocol::{CastDeviceDto, CastErrorCodeDto, CastErrorDto, CastPhaseDto, CastProtocolDto, CastSnapshotDto};
 use crate::AppState;
 use std::net::Ipv4Addr;
 use tauri::{Emitter, Manager};
-use tokio::time::{sleep, Duration};
+use tokio::time::{sleep, Duration, Instant};
 
 const CAST_SNAPSHOT_EVENT: &str = "cast-snapshot";
 const CAST_DEVICES_EVENT: &str = "cast-devices";
@@ -265,6 +265,23 @@ fn emit_devices(app: &tauri::AppHandle, devices: &[CastDeviceDto]) {
     }
 }
 
+fn dlna_finished_between_polls(
+    previous: &CastSnapshotDto,
+    stopped: &CastSnapshotDto,
+    elapsed: Duration,
+) -> bool {
+    // DLNA can reset both position and duration at STOPPED. Allow for whole-second
+    // position reports and one short polling gap after the last playing sample.
+    let tolerance = 1.0 + elapsed.as_secs_f64().min(2.0);
+    matches!(stopped.phase, CastPhaseDto::Stopped)
+        && stopped.device.as_ref().is_some_and(|device| device.protocol == CastProtocolDto::Dlna)
+        && matches!(previous.phase, CastPhaseDto::Playing)
+        && previous.position > 0.0
+        && previous.duration > 0.0
+        && previous.duration - previous.position <= tolerance
+        && (stopped.position == 0.0 || previous.duration - stopped.position <= 1.0)
+}
+
 fn start_cast_status_poll(app: tauri::AppHandle, session_id: String, generation: u64) {
     tauri::async_runtime::spawn(async move {
         let initial_snapshot = app.state::<AppState>().casting_service.current_snapshot();
@@ -273,16 +290,17 @@ fn start_cast_status_poll(app: tauri::AppHandle, session_id: String, generation:
             CastPhaseDto::Playing | CastPhaseDto::Buffering | CastPhaseDto::Paused
         );
         let mut last_confirmed_position = initial_snapshot.position.max(0.0);
+        let mut previous_poll_started = Instant::now();
         let mut consecutive_failures = 0;
         let mut poll_delay = CAST_STATUS_POLL_INTERVAL;
         let mut eof_auto_advance_attempted = false;
         loop {
             sleep(poll_delay).await;
             let state: tauri::State<'_, AppState> = app.state();
-            let snapshot = state.casting_service.current_snapshot();
-            if snapshot.session_id.as_deref() != Some(session_id.as_str())
+            let previous_snapshot = state.casting_service.current_snapshot();
+            if previous_snapshot.session_id.as_deref() != Some(session_id.as_str())
                 || !matches!(
-                    snapshot.phase,
+                    previous_snapshot.phase,
                     CastPhaseDto::Playing
                         | CastPhaseDto::Paused
                         | CastPhaseDto::Buffering
@@ -291,6 +309,7 @@ fn start_cast_status_poll(app: tauri::AppHandle, session_id: String, generation:
             {
                 break;
             }
+            let poll_started = Instant::now();
             let snapshot = match state.casting_service.refresh_status().await {
                 Ok(snapshot) => {
                     consecutive_failures = 0;
@@ -375,21 +394,28 @@ fn start_cast_status_poll(app: tauri::AppHandle, session_id: String, generation:
             // confirmed position. Explicit user stop paths already run this flow themselves;
             // running it again here is idempotent.
             let receiver_stopped = matches!(snapshot.phase, CastPhaseDto::Stopped);
-            // Chromecast provides idleReason=FINISHED; DLNA derives this only from a stopped
-            // position at the known duration. For receivers which keep reporting PLAYING at the
-            // exact endpoint, use the position fallback but never apply it to a stopped session:
-            // a receiver-side Stop must not start the next item.
+            // Some receivers keep reporting PLAYING at the endpoint.
             let reached_end_while_playing = matches!(snapshot.phase, CastPhaseDto::Playing)
                 && has_been_active
                 && snapshot.duration > 0.0
                 && snapshot.position >= (snapshot.duration - 0.75).max(0.0);
-            let ended_naturally = state.casting_service.active_media_ended_naturally(&session_id)
+            let dlna_finished = dlna_finished_between_polls(
+                &previous_snapshot, &snapshot, poll_started.duration_since(previous_poll_started),
+            );
+            previous_poll_started = poll_started;
+            let ended_naturally = dlna_finished
+                || state.casting_service.active_media_ended_naturally(&session_id)
                 || reached_end_while_playing;
             if receiver_stopped || ended_naturally {
                 let mut _playback_command_lock = Some(state.playback_command_lock.lock().await);
                 let current = state.casting_service.current_snapshot();
                 if current.session_id.as_deref() != Some(session_id.as_str()) {
                     break;
+                }
+                if current.phase != snapshot.phase || current.position != snapshot.position
+                    || current.duration != snapshot.duration
+                {
+                    continue;
                 }
                 if state.playback_load_coordinator.current() != generation
                     && state.playback_state.current().source_loading
@@ -440,7 +466,11 @@ fn start_cast_status_poll(app: tauri::AppHandle, session_id: String, generation:
                 if !receiver_stopped {
                     continue;
                 }
-                let position = current.position.max(0.0);
+                let position = if dlna_finished {
+                    previous_snapshot.duration
+                } else {
+                    current.position.max(0.0)
+                };
                 if let Err(error) = state.casting_service.disconnect().await {
                     log::debug!(
                         "casting: teardown after receiver stopped failed: {}",
@@ -461,4 +491,44 @@ fn start_cast_status_poll(app: tauri::AppHandle, session_id: String, generation:
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dlna_end_can_reset_reported_position_and_duration_between_polls() {
+        let playing = CastSnapshotDto {
+            phase: CastPhaseDto::Playing,
+            position: 58.0,
+            duration: 60.0,
+            ..Default::default()
+        };
+        let mut stopped = CastSnapshotDto {
+            phase: CastPhaseDto::Stopped,
+            device: Some(CastDeviceDto {
+                id: "receiver".into(),
+                protocol: CastProtocolDto::Dlna,
+                name: "Receiver".into(),
+                model_name: None,
+                address: "192.0.2.20".into(),
+                capabilities: Default::default(),
+                last_seen_at: 0,
+            }),
+            ..Default::default()
+        };
+        let elapsed = Duration::from_millis(1100);
+        assert!(dlna_finished_between_polls(&playing, &stopped, elapsed));
+
+        let earlier = CastSnapshotDto { position: 30.0, ..playing.clone() };
+        assert!(!dlna_finished_between_polls(&earlier, &stopped, elapsed));
+        let paused = CastSnapshotDto { phase: CastPhaseDto::Paused, ..playing.clone() };
+        assert!(!dlna_finished_between_polls(&paused, &stopped, elapsed));
+        stopped.position = 30.0;
+        assert!(!dlna_finished_between_polls(&playing, &stopped, elapsed));
+        stopped.position = 0.0;
+        stopped.device.as_mut().unwrap().protocol = CastProtocolDto::Chromecast;
+        assert!(!dlna_finished_between_polls(&playing, &stopped, elapsed));
+    }
 }

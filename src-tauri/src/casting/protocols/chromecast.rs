@@ -242,7 +242,14 @@ impl CastConnection {
         if let Some(duration) = media.duration.filter(|duration| duration.is_finite() && *duration > 0.0) {
             request["media"]["duration"] = json!(duration);
         }
-        self.media_request(request).await
+        let fallback = CastReceiverStatus {
+            position: media.position.max(0.0),
+            duration: media.duration,
+            volume: self.last_status.volume,
+            muted: self.last_status.muted,
+            ..empty_status(CastPhaseDto::Loading)
+        };
+        self.media_request(request, Some(fallback)).await
     }
 
     async fn command(&mut self, command: CastProtocolCommand) -> Result<CastReceiverStatus, String> {
@@ -260,23 +267,23 @@ impl CastConnection {
                 self.apply_receiver_volume(&receiver);
                 Ok(self.last_status.clone())
             }
-            CastProtocolCommand::Play => self.media_request(media_command("PLAY", self.media_session_id, None)).await,
-            CastProtocolCommand::Pause => self.media_request(media_command("PAUSE", self.media_session_id, None)).await,
-            CastProtocolCommand::Stop => self.media_request(media_command("STOP", self.media_session_id, None)).await,
+            CastProtocolCommand::Play => self.media_request(media_command("PLAY", self.media_session_id, None), None).await,
+            CastProtocolCommand::Pause => self.media_request(media_command("PAUSE", self.media_session_id, None), None).await,
+            CastProtocolCommand::Stop => self.media_request(media_command("STOP", self.media_session_id, None), None).await,
             CastProtocolCommand::SeekAbsolute { position } => {
                 if !position.is_finite() || position < 0.0 { return Err("seek position must be non-negative".to_string()); }
-                self.media_request(media_command("SEEK", self.media_session_id, Some(position))).await
+                self.media_request(media_command("SEEK", self.media_session_id, Some(position)), None).await
             }
             CastProtocolCommand::SeekRelative { seconds } => {
                 if !seconds.is_finite() || !(-600.0..=600.0).contains(&seconds) { return Err("relative seek must be within 600 seconds".to_string()); }
-                self.media_request(media_command("SEEK", self.media_session_id, Some((self.last_status.position + seconds).max(0.0)))).await
+                self.media_request(media_command("SEEK", self.media_session_id, Some((self.last_status.position + seconds).max(0.0))), None).await
             }
         }
     }
 
     async fn status(&mut self) -> Result<CastReceiverStatus, String> {
         if self.transport_id.is_none() { return Err("Chromecast receiver session ended".to_string()); }
-        self.media_request(json!({"type": "GET_STATUS"})).await
+        self.media_request(json!({"type": "GET_STATUS"}), None).await
     }
 
     async fn close(&mut self) -> Result<(), String> {
@@ -298,13 +305,17 @@ impl CastConnection {
         self.wait_for_response(request_id, RECEIVER_NAMESPACE).await
     }
 
-    async fn media_request(&mut self, mut payload: Value) -> Result<CastReceiverStatus, String> {
+    async fn media_request(
+        &mut self,
+        mut payload: Value,
+        load_fallback: Option<CastReceiverStatus>,
+    ) -> Result<CastReceiverStatus, String> {
         let transport_id = self.transport_id.clone().ok_or_else(|| "Chromecast media channel is unavailable".to_string())?;
         let request_id = self.next_request_id();
         payload["requestId"] = json!(request_id);
         self.send_json(&transport_id, MEDIA_NAMESPACE, payload).await?;
         let response = self.wait_for_response(request_id, MEDIA_NAMESPACE).await?;
-        let status = receiver_status_from_media(&response, &self.last_status)?;
+        let status = receiver_status_from_media(&response, load_fallback.as_ref().unwrap_or(&self.last_status))?;
         if response
             .get("status")
             .and_then(Value::as_array)
@@ -350,9 +361,19 @@ impl CastConnection {
             if message.namespace == CONNECTION_NAMESPACE && message.payload_type().as_deref() == Some("CLOSE") {
                 return Err("Chromecast receiver closed the connection".to_string());
             }
-            if message.namespace != namespace { continue; }
+            let is_current_media_channel = message.namespace == MEDIA_NAMESPACE
+                && self.transport_id.as_deref() == Some(message.source_id.as_str());
+            if message.namespace != namespace && !is_current_media_channel { continue; }
             let payload = match message.payload.as_deref() { Some(payload) => parse_cast_json(payload)?, None => continue };
-            if !response_matches_request(&payload, request_id, namespace) {
+            if is_current_media_channel {
+                if let Some(finished) = finished_media_notification(&payload, self.media_session_id, &self.last_status) {
+                    // A later GET_STATUS can return an empty list once the receiver drops the
+                    // finished media session. Retain EOF without completing the current request.
+                    self.last_status = finished;
+                    continue;
+                }
+            }
+            if message.namespace != namespace || !response_matches_request(&payload, request_id, namespace) {
                 // Cast V2 status notifications may be emitted independently of a command. Do not
                 // let a delayed notification complete a newer in-flight request.
                 continue;
@@ -503,6 +524,20 @@ fn default_receiver_transport_id(payload: &Value) -> Option<String> {
         .map(str::to_string)
 }
 fn empty_status(phase: CastPhaseDto) -> CastReceiverStatus { CastReceiverStatus { phase, position: 0.0, duration: None, volume: None, muted: None, seekable: false, ended_naturally: false } }
+fn finished_media_notification(
+    payload: &Value,
+    media_session_id: Option<u64>,
+    fallback: &CastReceiverStatus,
+) -> Option<CastReceiverStatus> {
+    let media_session_id = media_session_id?;
+    if payload.get("requestId").and_then(Value::as_u64) != Some(0)
+        || payload.get("type").and_then(Value::as_str) != Some("MEDIA_STATUS")
+        || payload.pointer("/status/0/mediaSessionId").and_then(Value::as_u64) != Some(media_session_id)
+    {
+        return None;
+    }
+    receiver_status_from_media(payload, fallback).ok().filter(|status| status.ended_naturally)
+}
 fn receiver_status_from_media(payload: &Value, fallback: &CastReceiverStatus) -> Result<CastReceiverStatus, String> {
     let statuses = payload.get("status").and_then(Value::as_array).ok_or_else(|| "Chromecast did not return media status".to_string())?;
     let Some(status) = statuses.first() else {
@@ -676,6 +711,24 @@ mod tests {
 
         assert!(finished.ended_naturally);
         assert!(!cancelled.ended_naturally);
+    }
+
+    #[test]
+    fn retains_finished_notification_for_the_current_media_when_poll_is_empty() {
+        let playing = empty_status(CastPhaseDto::Playing);
+        let finished = json!({
+            "type": "MEDIA_STATUS",
+            "requestId": 0,
+            "status": [{"mediaSessionId": 3, "playerState": "IDLE", "idleReason": "FINISHED"}],
+        });
+        assert!(finished_media_notification(&finished, Some(4), &playing).is_none());
+        assert!(!response_matches_request(&finished, 7, MEDIA_NAMESPACE));
+
+        let observed = finished_media_notification(&finished, Some(3), &playing).unwrap();
+        let empty_poll = json!({"type": "MEDIA_STATUS", "requestId": 7, "status": []});
+        let stopped = receiver_status_from_media(&empty_poll, &observed).unwrap();
+        assert_eq!(stopped.phase, CastPhaseDto::Stopped);
+        assert!(stopped.ended_naturally);
     }
 
     #[test]
