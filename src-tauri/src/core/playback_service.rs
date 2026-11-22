@@ -1,3 +1,4 @@
+use super::state::PlaybackSnapshot;
 use crate::protocol::{
     CastPhaseDto, CastSnapshotDto, CommandEnvelopeDto, CommandResultDto, CoreErrorDto,
     PlaybackCommandDto,
@@ -137,28 +138,44 @@ impl PlaybackService {
         &self,
         state: &AppState,
     ) -> Option<crate::protocol::PlaybackSnapshotDto> {
-        let cast = state.casting_service.current_snapshot();
+        let (cast, position) = state.casting_service.current_snapshot_with_position();
         if !matches!(PlaybackOutputTarget::from_cast_snapshot(&cast), PlaybackOutputTarget::Cast { .. }) {
             return None;
         }
         Some(state.playback_state.update(|snapshot| {
-            snapshot.is_playing = matches!(cast.phase, CastPhaseDto::Playing);
-            snapshot.is_buffering = matches!(cast.phase, CastPhaseDto::Buffering);
-            snapshot.download_speed_bps = 0.0;
-            // The cast snapshot carries `duration` as an f64 already unwrapped from `Option<f64>`
-            // by the service layer, so `0.0` means "receiver has not reported yet". Keep the
-            // previously known duration and position in that window to avoid collapsing the UI
-            // seek bar on the first frame after connect.
-            if cast.duration > 0.0 {
-                snapshot.duration = cast.duration;
-                snapshot.position = cast.position.max(0.0);
-                snapshot.buffered_position = snapshot.position;
-            }
-            if cast.volume.is_finite() {
-                snapshot.volume = cast.volume.clamp(0.0, 100.0);
-            }
-            snapshot.muted = cast.muted;
+            Self::apply_cast_presentation(snapshot, &cast, position, false);
         }))
+    }
+
+    pub(crate) fn apply_cast_presentation(
+        snapshot: &mut PlaybackSnapshot,
+        cast: &CastSnapshotDto,
+        position: Option<f64>,
+        new_media: bool,
+    ) {
+        snapshot.is_playing = matches!(cast.phase, CastPhaseDto::Playing);
+        snapshot.is_buffering = matches!(cast.phase, CastPhaseDto::Buffering);
+        snapshot.download_speed_bps = 0.0;
+        // Without a receiver duration, the last known duration belongs only to the current media.
+        if cast.duration > 0.0 {
+            snapshot.duration = cast.duration;
+        } else if new_media {
+            snapshot.duration = 0.0;
+        }
+        let position = Self::cast_timeline_position(cast, position).or(new_media.then_some(0.0));
+        if let Some(position) = position {
+            snapshot.position = position.max(0.0);
+            snapshot.buffered_position = snapshot.position;
+        }
+        if cast.volume.is_finite() {
+            snapshot.volume = cast.volume.clamp(0.0, 100.0);
+        }
+        snapshot.muted = cast.muted;
+    }
+
+    pub(crate) fn cast_timeline_position(cast: &CastSnapshotDto, position: Option<f64>) -> Option<f64> {
+        // Some receivers clear the position at STOPPED while retaining the duration.
+        position.filter(|position| cast.phase != CastPhaseDto::Stopped || *position > 0.0)
     }
 
     pub(crate) fn finish_cast_output(
@@ -419,13 +436,10 @@ impl PlaybackService {
     ) -> Result<CommandResultDto, CoreErrorDto> {
         use crate::casting::CastProtocolCommand;
 
-        let snapshot_before_stop = state.casting_service.current_snapshot();
-        let position = state
-            .casting_service
-            .refresh_status()
-            .await
-            .map(|snapshot| snapshot.position)
-            .unwrap_or(snapshot_before_stop.position);
+        let last_position = state.playback_state.current().position;
+        let _ = state.casting_service.refresh_status().await;
+        let (cast, position) = state.casting_service.current_snapshot_with_position();
+        let position = Self::cast_timeline_position(&cast, position).unwrap_or(last_position);
         if let Err(error) = state.casting_service.command(CastProtocolCommand::Stop).await {
             log::debug!("casting: remote stop from playback command failed: {}", error.message);
         }
@@ -629,12 +643,82 @@ fn execute_command(
 #[cfg(test)]
 mod playback_session_tests {
     use super::{
-        validate_playback_session, validate_track_selection, PlaybackOutputTarget,
+        validate_playback_session, validate_track_selection, PlaybackOutputTarget, PlaybackService,
+        PlaybackSnapshot,
     };
     use crate::protocol::{
         CastPhaseDto, CastSnapshotDto, CoreErrorDto, MediaTrackDto, PlaybackCommandDto,
         PlaybackSnapshotDto,
     };
+
+    #[test]
+    fn cast_navigation_clears_the_previous_media_duration() {
+        let mut snapshot = PlaybackSnapshot {
+            position: 90.0,
+            buffered_position: 90.0,
+            duration: 90.0,
+            ..Default::default()
+        };
+        let cast = CastSnapshotDto {
+            phase: CastPhaseDto::Playing,
+            ..Default::default()
+        };
+
+        PlaybackService::apply_cast_presentation(&mut snapshot, &cast, None, true);
+        assert!(snapshot.is_playing);
+        assert_eq!(snapshot.duration, 0.0);
+        assert_eq!(snapshot.position, 0.0);
+        assert_eq!(snapshot.buffered_position, 0.0);
+
+        PlaybackService::apply_cast_presentation(&mut snapshot, &cast, Some(3.0), false);
+        assert_eq!(snapshot.duration, 0.0);
+        assert_eq!(snapshot.position, 3.0);
+        assert_eq!(snapshot.buffered_position, 3.0);
+    }
+
+    #[test]
+    fn cast_stop_without_a_timeline_keeps_the_last_known_position() {
+        let mut snapshot = PlaybackSnapshot {
+            position: 42.0,
+            buffered_position: 42.0,
+            duration: 60.0,
+            is_playing: true,
+            ..Default::default()
+        };
+        let cast = CastSnapshotDto {
+            phase: CastPhaseDto::Stopped,
+            ..Default::default()
+        };
+
+        PlaybackService::apply_cast_presentation(&mut snapshot, &cast, Some(0.0), false);
+        assert!(!snapshot.is_playing);
+        assert_eq!(snapshot.duration, 60.0);
+        assert_eq!(snapshot.position, 42.0);
+        assert_eq!(snapshot.buffered_position, 42.0);
+    }
+
+    #[test]
+    fn cast_progress_distinguishes_unknown_position_from_zero() {
+        let mut snapshot = PlaybackSnapshot {
+            position: 42.0,
+            buffered_position: 42.0,
+            duration: 60.0,
+            ..Default::default()
+        };
+        let cast = CastSnapshotDto {
+            phase: CastPhaseDto::Playing,
+            ..Default::default()
+        };
+
+        PlaybackService::apply_cast_presentation(&mut snapshot, &cast, None, false);
+        assert!(snapshot.is_playing);
+        assert_eq!(snapshot.position, 42.0);
+        assert_eq!(snapshot.buffered_position, 42.0);
+
+        PlaybackService::apply_cast_presentation(&mut snapshot, &cast, Some(0.0), false);
+        assert_eq!(snapshot.position, 0.0);
+        assert_eq!(snapshot.buffered_position, 0.0);
+    }
 
     #[test]
     fn accepts_seek_for_current_playback_session() {

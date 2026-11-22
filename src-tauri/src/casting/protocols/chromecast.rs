@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::time;
@@ -166,8 +166,9 @@ impl CastProtocolAdapter for ChromecastAdapter {
     }
 }
 
-struct CastConnection {
-    stream: TlsStream<TcpStream>,
+struct CastConnection<Stream = TlsStream<TcpStream>> {
+    stream: Stream,
+    read_buffer: Vec<u8>,
     request_id: u64,
     transport_id: Option<String>,
     media_session_id: Option<u64>,
@@ -191,13 +192,20 @@ impl CastConnection {
             .await
             .map_err(|_| "TLS handshake timed out".to_string())?
             .map_err(|_| "TLS handshake failed".to_string())?;
-        Ok(Self {
+        Ok(Self::with_stream(stream))
+    }
+}
+
+impl<Stream: AsyncRead + AsyncWrite + Unpin> CastConnection<Stream> {
+    fn with_stream(stream: Stream) -> Self {
+        Self {
             stream,
+            read_buffer: Vec::new(),
             request_id: 0,
             transport_id: None,
             media_session_id: None,
             last_status: empty_status(CastPhaseDto::Connecting),
-        })
+        }
     }
 
     async fn load(&mut self, media: &CastMediaDescriptor) -> Result<CastReceiverStatus, String> {
@@ -221,6 +229,10 @@ impl CastConnection {
                 }
             }
         };
+        if self.transport_id.as_deref() != Some(transport_id.as_str()) {
+            self.media_session_id = None;
+            self.last_status.ended_naturally = false;
+        }
         self.transport_id = Some(transport_id.clone());
         self.connect_channel(&transport_id).await?;
         log::info!("Chromecast: sending media LOAD request");
@@ -243,7 +255,7 @@ impl CastConnection {
             request["media"]["duration"] = json!(duration);
         }
         let fallback = CastReceiverStatus {
-            position: media.position.max(0.0),
+            position: Some(media.position.max(0.0)),
             duration: media.duration,
             volume: self.last_status.volume,
             muted: self.last_status.muted,
@@ -276,14 +288,22 @@ impl CastConnection {
             }
             CastProtocolCommand::SeekRelative { seconds } => {
                 if !seconds.is_finite() || !(-600.0..=600.0).contains(&seconds) { return Err("relative seek must be within 600 seconds".to_string()); }
-                self.media_request(media_command("SEEK", self.media_session_id, Some((self.last_status.position + seconds).max(0.0))), None).await
+                self.media_request(media_command("SEEK", self.media_session_id, Some((self.last_status.position.unwrap_or_default() + seconds).max(0.0))), None).await
             }
         }
     }
 
     async fn status(&mut self) -> Result<CastReceiverStatus, String> {
-        if self.transport_id.is_none() { return Err("Chromecast receiver session ended".to_string()); }
+        if self.transport_id.is_none() {
+            return self.confirmed_finish().ok_or_else(|| "Chromecast receiver session ended".to_string());
+        }
         self.media_request(json!({"type": "GET_STATUS"}), None).await
+    }
+
+    fn confirmed_finish(&self) -> Option<CastReceiverStatus> {
+        let mut finished = self.last_status.ended_naturally.then(|| self.last_status.clone())?;
+        finished.seekable = false;
+        Some(finished)
     }
 
     async fn close(&mut self) -> Result<(), String> {
@@ -302,7 +322,7 @@ impl CastConnection {
         let request_id = self.next_request_id();
         payload["requestId"] = json!(request_id);
         self.send_json(RECEIVER_ID, RECEIVER_NAMESPACE, payload).await?;
-        self.wait_for_response(request_id, RECEIVER_NAMESPACE).await
+        self.wait_for_response(request_id, RECEIVER_NAMESPACE, None).await.map_err(CastResponseError::into_message)
     }
 
     async fn media_request(
@@ -311,22 +331,44 @@ impl CastConnection {
         load_fallback: Option<CastReceiverStatus>,
     ) -> Result<CastReceiverStatus, String> {
         let transport_id = self.transport_id.clone().ok_or_else(|| "Chromecast media channel is unavailable".to_string())?;
+        let request_type = payload.get("type").and_then(Value::as_str);
+        let is_status_poll = request_type == Some("GET_STATUS");
+        let is_stop = request_type == Some("STOP");
+        let is_load = load_fallback.is_some();
+        let load_content_id = payload.pointer("/media/contentId").and_then(Value::as_str).map(str::to_owned);
+        let previously_finished = self.last_status.ended_naturally;
         let request_id = self.next_request_id();
         payload["requestId"] = json!(request_id);
         self.send_json(&transport_id, MEDIA_NAMESPACE, payload).await?;
-        let response = self.wait_for_response(request_id, MEDIA_NAMESPACE).await?;
-        let status = receiver_status_from_media(&response, load_fallback.as_ref().unwrap_or(&self.last_status))?;
-        if response
-            .get("status")
-            .and_then(Value::as_array)
-            .is_some_and(Vec::is_empty)
-        {
+        let response = match self.wait_for_response(request_id, MEDIA_NAMESPACE, load_content_id.as_deref()).await {
+            Ok(response) => response,
+            Err(error) => {
+                if is_status_poll && matches!(&error, CastResponseError::Timeout | CastResponseError::MediaChannelClosed) {
+                    if let Some(finished) = self.confirmed_finish() {
+                        return Ok(finished);
+                    }
+                }
+                return Err(error.into_message());
+            }
+        };
+        let mut status = match load_fallback {
+            Some(fallback) => receiver_status_from_media(&response, &fallback)?,
+            None => {
+                let finished_during_poll = is_status_poll && !previously_finished && self.last_status.ended_naturally;
+                receiver_status_after_reply(&response, &self.last_status, self.media_session_id, finished_during_poll)?
+            }
+        };
+        if is_stop {
+            status.ended_naturally = false;
             self.media_session_id = None;
-        } else if let Some(media_session_id) = response
-            .pointer("/status/0/mediaSessionId")
-            .and_then(Value::as_u64)
-        {
-            self.media_session_id = Some(media_session_id);
+        } else {
+            let reported_media_session_id = response
+                .pointer("/status/0/mediaSessionId")
+                .and_then(Value::as_u64);
+            let has_no_media = response.pointer("/status/0").is_none();
+            if is_load || reported_media_session_id.is_some() || (has_no_media && !status.ended_naturally) {
+                self.media_session_id = reported_media_session_id;
+            }
         }
         self.last_status = status.clone();
         Ok(status)
@@ -347,29 +389,47 @@ impl CastConnection {
         write_cast_message(&mut self.stream, &message).await
     }
 
-    async fn wait_for_response(&mut self, request_id: u64, namespace: &str) -> Result<Value, String> {
+    async fn wait_for_response(
+        &mut self,
+        request_id: u64,
+        namespace: &str,
+        load_content_id: Option<&str>,
+    ) -> Result<Value, CastResponseError> {
         let deadline = Instant::now() + REQUEST_TIMEOUT;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
-            let message = time::timeout(remaining, read_cast_message(&mut self.stream))
+            let message = time::timeout(remaining, read_cast_message(&mut self.stream, &mut self.read_buffer))
                 .await
-                .map_err(|_| "Chromecast request timed out".to_string())??;
+                .map_err(|_| CastResponseError::Timeout)??;
             if message.namespace == HEARTBEAT_NAMESPACE && message.payload_type().as_deref() == Some("PING") {
                 self.send_json(&message.source_id, HEARTBEAT_NAMESPACE, json!({"type": "PONG"})).await?;
                 continue;
             }
             if message.namespace == CONNECTION_NAMESPACE && message.payload_type().as_deref() == Some("CLOSE") {
-                return Err("Chromecast receiver closed the connection".to_string());
+                if message.source_id == RECEIVER_ID {
+                    self.transport_id = None;
+                    self.media_session_id = None;
+                    self.last_status.ended_naturally = false;
+                    return Err("Chromecast receiver closed the connection".to_string().into());
+                }
+                if self.transport_id.as_deref() == Some(message.source_id.as_str()) {
+                    self.transport_id = None;
+                    self.media_session_id = None;
+                    if namespace == MEDIA_NAMESPACE {
+                        return Err(CastResponseError::MediaChannelClosed);
+                    }
+                }
+                continue;
             }
             let is_current_media_channel = message.namespace == MEDIA_NAMESPACE
                 && self.transport_id.as_deref() == Some(message.source_id.as_str());
             if message.namespace != namespace && !is_current_media_channel { continue; }
             let payload = match message.payload.as_deref() { Some(payload) => parse_cast_json(payload)?, None => continue };
             if is_current_media_channel {
-                if let Some(finished) = finished_media_notification(&payload, self.media_session_id, &self.last_status) {
-                    // A later GET_STATUS can return an empty list once the receiver drops the
-                    // finished media session. Retain EOF without completing the current request.
-                    self.last_status = finished;
+                if let Some(terminal) = terminal_media_notification(&payload, self.media_session_id, &self.last_status) {
+                    // GET_STATUS may return an empty list after the receiver drops the media.
+                    // Remember the latest explicit idle reason without completing the request.
+                    self.last_status = terminal;
                     continue;
                 }
             }
@@ -380,7 +440,7 @@ impl CastConnection {
             }
             if let Some(error_type) = payload.get("type").and_then(Value::as_str).filter(|kind| kind.contains("ERROR") || *kind == "LOAD_FAILED") {
                 log::debug!("Chromecast receiver returned {error_type}");
-                return Err("Chromecast rejected the request".to_string());
+                return Err("Chromecast rejected the request".to_string().into());
             }
             if payload.get("requestId").and_then(Value::as_u64) == Some(request_id) {
                 return Ok(payload);
@@ -392,11 +452,35 @@ impl CastConnection {
                 log::debug!("Chromecast receiver status did not include requestId; accepting sequential response");
                 return Ok(payload);
             }
-            if namespace == MEDIA_NAMESPACE && payload.get("type").and_then(Value::as_str) == Some("MEDIA_STATUS") {
+            if namespace == MEDIA_NAMESPACE && payload.get("type").and_then(Value::as_str) == Some("MEDIA_STATUS")
+                && legacy_media_reply_matches(&payload, self.media_session_id, load_content_id)
+            {
                 log::debug!("Chromecast media status did not include requestId; accepting sequential response");
                 return Ok(payload);
             }
         }
+    }
+}
+
+enum CastResponseError {
+    Timeout,
+    MediaChannelClosed,
+    Failed(String),
+}
+
+impl CastResponseError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Timeout => "Chromecast request timed out".to_string(),
+            Self::MediaChannelClosed => "Chromecast receiver closed the media channel".to_string(),
+            Self::Failed(message) => message,
+        }
+    }
+}
+
+impl From<String> for CastResponseError {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
     }
 }
 
@@ -435,19 +519,38 @@ impl CastMessage {
     fn payload_type(&self) -> Option<String> { self.payload.as_deref().and_then(|payload| serde_json::from_str::<Value>(payload).ok()).and_then(|payload| payload.get("type").and_then(Value::as_str).map(str::to_string)) }
 }
 
-async fn write_cast_message(stream: &mut TlsStream<TcpStream>, message: &CastMessage) -> Result<(), String> {
+async fn write_cast_message(stream: &mut (impl AsyncWrite + Unpin), message: &CastMessage) -> Result<(), String> {
     let frame = encode_cast_message(message)?;
     stream.write_all(&(frame.len() as u32).to_be_bytes()).await.map_err(|_| "Chromecast connection closed".to_string())?;
     stream.write_all(&frame).await.map_err(|_| "Chromecast connection closed".to_string())?;
     stream.flush().await.map_err(|_| "Chromecast connection closed".to_string())
 }
 
-async fn read_cast_message(stream: &mut TlsStream<TcpStream>) -> Result<CastMessage, String> {
-    let size = stream.read_u32().await.map_err(|_| "Chromecast connection closed".to_string())? as usize;
-    if size == 0 || size > MAX_CAST_FRAME { return Err("invalid Chromecast frame size".to_string()); }
-    let mut frame = vec![0u8; size];
-    stream.read_exact(&mut frame).await.map_err(|_| "truncated Chromecast frame".to_string())?;
-    decode_cast_message(&frame)
+async fn read_cast_message(
+    stream: &mut (impl AsyncRead + Unpin),
+    buffer: &mut Vec<u8>,
+) -> Result<CastMessage, String> {
+    let mut chunk = [0; 8192];
+    loop {
+        if let Some(header) = buffer.first_chunk::<4>() {
+            let size = u32::from_be_bytes(*header) as usize;
+            if size == 0 || size > MAX_CAST_FRAME {
+                return Err("invalid Chromecast frame size".to_string());
+            }
+            if let Some(frame) = buffer.get(4..4 + size) {
+                let message = decode_cast_message(frame);
+                buffer.drain(..4 + size);
+                return message;
+            }
+        }
+        // read() is cancellation-safe and received bytes are retained between requests so a
+        // GET_STATUS timeout cannot consume half a frame and corrupt the next receiver reply.
+        let read = stream.read(&mut chunk).await.map_err(|_| "Chromecast connection closed".to_string())?;
+        if read == 0 {
+            return Err("Chromecast connection closed".to_string());
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+    }
 }
 
 fn encode_cast_message(message: &CastMessage) -> Result<Vec<u8>, String> {
@@ -514,6 +617,28 @@ fn response_matches_request(payload: &Value, request_id: u64, namespace: &str) -
         None => false,
     }
 }
+
+fn legacy_media_reply_matches(
+    payload: &Value,
+    media_session_id: Option<u64>,
+    load_content_id: Option<&str>,
+) -> bool {
+    let Some(media) = payload.pointer("/status/0") else { return true; };
+    let is_finished = media.get("idleReason").and_then(Value::as_str) == Some("FINISHED");
+    // A reply without a request ID may be a delayed notification. Prefer the requested
+    // content on LOAD and the known media session on other requests.
+    if let Some(content_id) = load_content_id {
+        return match media.pointer("/media/contentId").and_then(Value::as_str) {
+            Some(reported_content_id) => reported_content_id == content_id,
+            None => !is_finished,
+        };
+    }
+    match (media_session_id, media.get("mediaSessionId").and_then(Value::as_u64)) {
+        (Some(active), Some(reported)) => active == reported,
+        (None, Some(_)) => !is_finished,
+        (_, None) => true,
+    }
+}
 fn media_command(kind: &str, media_session_id: Option<u64>, current_time: Option<f64>) -> Value { let mut request = json!({"type": kind}); if let Some(id) = media_session_id { request["mediaSessionId"] = json!(id); } if let Some(time) = current_time { request["currentTime"] = json!(time); } request }
 fn default_receiver_transport_id(payload: &Value) -> Option<String> {
     payload
@@ -523,8 +648,8 @@ fn default_receiver_transport_id(payload: &Value) -> Option<String> {
         .and_then(|application| application.get("transportId").and_then(Value::as_str))
         .map(str::to_string)
 }
-fn empty_status(phase: CastPhaseDto) -> CastReceiverStatus { CastReceiverStatus { phase, position: 0.0, duration: None, volume: None, muted: None, seekable: false, ended_naturally: false } }
-fn finished_media_notification(
+fn empty_status(phase: CastPhaseDto) -> CastReceiverStatus { CastReceiverStatus { phase, position: None, duration: None, volume: None, muted: None, seekable: false, ended_naturally: false } }
+fn terminal_media_notification(
     payload: &Value,
     media_session_id: Option<u64>,
     fallback: &CastReceiverStatus,
@@ -533,11 +658,53 @@ fn finished_media_notification(
     if payload.get("requestId").and_then(Value::as_u64) != Some(0)
         || payload.get("type").and_then(Value::as_str) != Some("MEDIA_STATUS")
         || payload.pointer("/status/0/mediaSessionId").and_then(Value::as_u64) != Some(media_session_id)
+        || payload.pointer("/status/0/playerState").and_then(Value::as_str) != Some("IDLE")
+        || !matches!(
+            payload.pointer("/status/0/idleReason").and_then(Value::as_str),
+            Some("FINISHED" | "CANCELLED" | "INTERRUPTED" | "ERROR"),
+        )
     {
         return None;
     }
-    receiver_status_from_media(payload, fallback).ok().filter(|status| status.ended_naturally)
+    receiver_status_from_media(payload, fallback).ok()
 }
+
+fn receiver_status_after_reply(
+    payload: &Value,
+    previous_status: &CastReceiverStatus,
+    media_session_id: Option<u64>,
+    finished_during_poll: bool,
+) -> Result<CastReceiverStatus, String> {
+    let media = payload.pointer("/status/0");
+    let reported_session_id = media.and_then(|media| media.get("mediaSessionId")).and_then(Value::as_u64);
+    if media_session_id.zip(reported_session_id).is_some_and(|(active, reported)| active != reported) {
+        let fallback = CastReceiverStatus {
+            volume: previous_status.volume,
+            muted: previous_status.muted,
+            ..empty_status(CastPhaseDto::Loading)
+        };
+        let mut parsed = receiver_status_from_media(payload, &fallback)?;
+        parsed.ended_naturally = false;
+        return Ok(parsed);
+    }
+    let parsed = receiver_status_from_media(payload, previous_status)?;
+    if !previous_status.ended_naturally {
+        return Ok(parsed);
+    }
+    let retains_finished_media = media.is_none_or(|media| {
+        let has_explicit_idle_reason = media.get("idleReason").and_then(Value::as_str).is_some();
+        let is_idle = matches!(media.get("playerState").and_then(Value::as_str), None | Some("IDLE"));
+        // An active reply can come from a sample taken just before the FINISHED notification.
+        !has_explicit_idle_reason && (is_idle || finished_during_poll)
+    });
+    if !retains_finished_media {
+        return Ok(parsed);
+    }
+    let mut finished = previous_status.clone();
+    finished.seekable = false;
+    Ok(finished)
+}
+
 fn receiver_status_from_media(payload: &Value, fallback: &CastReceiverStatus) -> Result<CastReceiverStatus, String> {
     let statuses = payload.get("status").and_then(Value::as_array).ok_or_else(|| "Chromecast did not return media status".to_string())?;
     let Some(status) = statuses.first() else {
@@ -546,13 +713,12 @@ fn receiver_status_from_media(payload: &Value, fallback: &CastReceiverStatus) ->
         let mut stopped = fallback.clone();
         stopped.phase = CastPhaseDto::Stopped;
         stopped.seekable = false;
-        // An empty status is also returned after an explicit STOP. Preserve only an already
-        // confirmed FINISHED reason; do not infer EOF from the fallback position here.
-        stopped.ended_naturally = fallback.ended_naturally;
+        // An empty status is also returned after an explicit STOP.
+        stopped.ended_naturally = false;
         return Ok(stopped);
     };
     let phase = match status.get("playerState").and_then(Value::as_str).unwrap_or("IDLE") { "PLAYING" => CastPhaseDto::Playing, "PAUSED" => CastPhaseDto::Paused, "BUFFERING" => CastPhaseDto::Buffering, _ => CastPhaseDto::Stopped };
-    let position = status.get("currentTime").and_then(Value::as_f64).filter(|value| value.is_finite() && *value >= 0.0).unwrap_or(fallback.position);
+    let position = status.get("currentTime").and_then(Value::as_f64).filter(|value| value.is_finite() && *value >= 0.0).or(fallback.position);
     let duration = status.pointer("/media/duration").and_then(Value::as_f64).filter(|value| value.is_finite() && *value > 0.0).or(fallback.duration);
     let volume = status.pointer("/volume/level").and_then(Value::as_f64).map(|level| (level * 100.0).clamp(0.0, 100.0)).or(fallback.volume);
     let muted = status.pointer("/volume/muted").and_then(Value::as_bool).or(fallback.muted);
@@ -642,6 +808,193 @@ fn service_label(instance: &str) -> String { instance.split('.').next().filter(|
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::DuplexStream;
+
+    fn mock_playing_cast() -> (CastConnection<DuplexStream>, DuplexStream) {
+        let (sender, receiver) = tokio::io::duplex(4096);
+        let mut sender = CastConnection::with_stream(sender);
+        sender.transport_id = Some("media-old".to_string());
+        sender.media_session_id = Some(3);
+        sender.last_status = CastReceiverStatus {
+            position: Some(55.0),
+            duration: Some(60.0),
+            ..empty_status(CastPhaseDto::Playing)
+        };
+        (sender, receiver)
+    }
+
+    fn from_receiver(source_id: &str, namespace: &str, payload: Value) -> CastMessage {
+        CastMessage {
+            source_id: source_id.to_string(),
+            destination_id: SENDER_ID.to_string(),
+            namespace: namespace.to_string(),
+            payload: Some(payload.to_string()),
+        }
+    }
+
+    fn finished_notification(media_session_id: u64) -> CastMessage {
+        from_receiver("media-old", MEDIA_NAMESPACE, json!({
+            "type": "MEDIA_STATUS",
+            "requestId": 0,
+            "status": [{"mediaSessionId": media_session_id, "playerState": "IDLE", "idleReason": "FINISHED", "currentTime": 60}],
+        }))
+    }
+
+    async fn expect_request(
+        receiver: &mut DuplexStream,
+        buffer: &mut Vec<u8>,
+        destination: &str,
+        kind: &str,
+    ) -> Value {
+        let message = read_cast_message(receiver, buffer).await.unwrap();
+        assert_eq!(message.destination_id, destination);
+        let payload = parse_cast_json(message.payload.as_deref().unwrap()).unwrap();
+        assert_eq!(payload["type"], kind);
+        payload
+    }
+
+    #[test]
+    fn finished_media_channel_can_close_before_status_and_reopen_for_next_load() {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let (mut sender, mut receiver) = mock_playing_cast();
+            let emulate_receiver = async {
+                let mut buffer = Vec::new();
+                expect_request(&mut receiver, &mut buffer, "media-old", "GET_STATUS").await;
+                write_cast_message(&mut receiver, &finished_notification(3)).await.unwrap();
+                let close = from_receiver("media-old", CONNECTION_NAMESPACE, json!({"type": "CLOSE"}));
+                write_cast_message(&mut receiver, &close).await.unwrap();
+
+                expect_request(&mut receiver, &mut buffer, RECEIVER_ID, "CONNECT").await;
+                let status = expect_request(&mut receiver, &mut buffer, RECEIVER_ID, "GET_STATUS").await;
+                let receiver_status = from_receiver(RECEIVER_ID, RECEIVER_NAMESPACE, json!({
+                    "type": "RECEIVER_STATUS",
+                    "requestId": status["requestId"],
+                    "status": {"applications": [{"appId": DEFAULT_MEDIA_RECEIVER_APP_ID, "transportId": "media-new"}]},
+                }));
+                write_cast_message(&mut receiver, &receiver_status).await.unwrap();
+                expect_request(&mut receiver, &mut buffer, "media-new", "CONNECT").await;
+                let load = expect_request(&mut receiver, &mut buffer, "media-new", "LOAD").await;
+                assert_eq!(load["media"]["contentId"], "http://example.invalid/next.mp4");
+                write_cast_message(&mut receiver, &close).await.unwrap();
+                write_cast_message(&mut receiver, &finished_notification(3)).await.unwrap();
+                let playing = from_receiver("media-new", MEDIA_NAMESPACE, json!({
+                    "type": "MEDIA_STATUS",
+                    "requestId": load["requestId"],
+                    "status": [{"mediaSessionId": 4, "playerState": "PLAYING"}],
+                }));
+                write_cast_message(&mut receiver, &playing).await.unwrap();
+            };
+            let sender_requests = async {
+                let finished = sender.status().await.unwrap();
+                assert!(finished.ended_naturally);
+                assert_eq!(finished.position, Some(60.0));
+                assert!(sender.transport_id.is_none());
+                assert!(sender.status().await.unwrap().ended_naturally);
+
+                let playing = sender.load(&CastMediaDescriptor {
+                    url: "http://example.invalid/next.mp4".to_string(),
+                    title: None,
+                    mime_type: None,
+                    duration: None,
+                    position: 0.0,
+                }).await.unwrap();
+                assert_eq!(playing.phase, CastPhaseDto::Playing);
+                assert_eq!(playing.position, Some(0.0));
+                assert!(!playing.ended_naturally);
+                assert_eq!(sender.media_session_id, Some(4));
+            };
+            time::timeout(Duration::from_secs(2), async { tokio::join!(emulate_receiver, sender_requests); }).await.unwrap();
+        });
+    }
+
+    #[test]
+    fn status_timeout_keeps_confirmed_finish_and_a_partial_frame_for_the_next_poll() {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let (mut sender, mut receiver) = mock_playing_cast();
+            let emulate_receiver = async {
+                let mut buffer = Vec::new();
+                let original = expect_request(&mut receiver, &mut buffer, "media-old", "GET_STATUS").await;
+                write_cast_message(&mut receiver, &finished_notification(3)).await.unwrap();
+                let delayed = from_receiver("media-old", MEDIA_NAMESPACE, json!({
+                    "type": "MEDIA_STATUS", "requestId": original["requestId"], "status": [],
+                }));
+                let delayed = encode_cast_message(&delayed).unwrap();
+                receiver.write_all(&(delayed.len() as u32).to_be_bytes()).await.unwrap();
+                receiver.write_all(&delayed[..2]).await.unwrap();
+
+                let fresh = expect_request(&mut receiver, &mut buffer, "media-old", "GET_STATUS").await;
+                receiver.write_all(&delayed[2..]).await.unwrap();
+                let replay = from_receiver("media-old", MEDIA_NAMESPACE, json!({
+                    "type": "MEDIA_STATUS",
+                    "requestId": fresh["requestId"],
+                    "status": [{"mediaSessionId": 3, "playerState": "PLAYING", "currentTime": 1}],
+                }));
+                write_cast_message(&mut receiver, &replay).await.unwrap();
+            };
+            let sender_requests = async {
+                assert!(sender.status().await.unwrap().ended_naturally);
+                let replay = sender.status().await.unwrap();
+                assert_eq!(replay.phase, CastPhaseDto::Playing);
+                assert_eq!(replay.position, Some(1.0));
+                assert!(!replay.ended_naturally);
+            };
+            time::timeout(REQUEST_TIMEOUT + Duration::from_secs(2), async {
+                tokio::join!(emulate_receiver, sender_requests);
+            }).await.unwrap();
+        });
+    }
+
+    #[test]
+    fn later_terminal_notification_supersedes_eof_only_for_the_same_media() {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            for (media_session_id, reason) in [(3, "CANCELLED"), (3, "INTERRUPTED"), (3, "ERROR"), (4, "CANCELLED")] {
+                let (mut sender, mut receiver) = mock_playing_cast();
+                let emulate_receiver = async {
+                    let poll = expect_request(&mut receiver, &mut Vec::new(), "media-old", "GET_STATUS").await;
+                    write_cast_message(&mut receiver, &finished_notification(3)).await.unwrap();
+                    let stopped = from_receiver("media-old", MEDIA_NAMESPACE, json!({
+                        "type": "MEDIA_STATUS",
+                        "requestId": 0,
+                        "status": [{"mediaSessionId": media_session_id, "playerState": "IDLE", "idleReason": reason}],
+                    }));
+                    write_cast_message(&mut receiver, &stopped).await.unwrap();
+                    let empty = from_receiver("media-old", MEDIA_NAMESPACE, json!({
+                        "type": "MEDIA_STATUS", "requestId": poll["requestId"], "status": [],
+                    }));
+                    write_cast_message(&mut receiver, &empty).await.unwrap();
+                };
+                let ((), status) = time::timeout(Duration::from_secs(2), async {
+                    tokio::join!(emulate_receiver, sender.status())
+                }).await.unwrap();
+                let status = status.unwrap();
+                assert_eq!(status.phase, CastPhaseDto::Stopped);
+                assert_eq!(status.ended_naturally, media_session_id != 3);
+            }
+        });
+    }
+
+    #[test]
+    fn a_closed_receiver_or_unconfirmed_media_end_remains_an_error() {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            for (finished_media, closed_channel) in [(3, None), (3, Some(RECEIVER_ID)), (2, Some("media-old"))] {
+                let (mut sender, mut receiver) = mock_playing_cast();
+                let emulate_receiver = async {
+                    expect_request(&mut receiver, &mut Vec::new(), "media-old", "GET_STATUS").await;
+                    write_cast_message(&mut receiver, &finished_notification(finished_media)).await.unwrap();
+                    if let Some(source) = closed_channel {
+                        let close = from_receiver(source, CONNECTION_NAMESPACE, json!({"type": "CLOSE"}));
+                        write_cast_message(&mut receiver, &close).await.unwrap();
+                    } else {
+                        receiver.shutdown().await.unwrap();
+                    }
+                };
+                let ((), status) = time::timeout(Duration::from_secs(2), async {
+                    tokio::join!(emulate_receiver, sender.status())
+                }).await.unwrap();
+                assert!(status.is_err());
+            }
+        });
+    }
 
     #[test]
     fn cast_v2_envelope_round_trips_without_protocol_leaks() {
@@ -664,14 +1017,14 @@ mod tests {
     #[test]
     fn media_status_maps_to_shared_receiver_status() {
         let status = receiver_status_from_media(&serde_json::from_str(r#"{"type":"MEDIA_STATUS","status":[{"mediaSessionId":3,"playerState":"PAUSED","currentTime":12.5,"media":{"duration":60},"volume":{"level":0.35,"muted":false}}]}"#).unwrap(), &empty_status(CastPhaseDto::Loading)).unwrap();
-        assert_eq!(status.phase, CastPhaseDto::Paused); assert_eq!(status.position, 12.5); assert_eq!(status.duration, Some(60.0)); assert_eq!(status.volume, Some(35.0)); assert!(status.seekable);
+        assert_eq!(status.phase, CastPhaseDto::Paused); assert_eq!(status.position, Some(12.5)); assert_eq!(status.duration, Some(60.0)); assert_eq!(status.volume, Some(35.0)); assert!(status.seekable);
     }
 
     #[test]
     fn empty_media_status_maps_to_stopped_and_preserves_position() {
         let fallback = CastReceiverStatus {
             phase: CastPhaseDto::Playing,
-            position: 42.5,
+            position: Some(42.5),
             duration: Some(120.0),
             volume: Some(35.0),
             muted: Some(false),
@@ -685,7 +1038,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(status.phase, CastPhaseDto::Stopped);
-        assert_eq!(status.position, 42.5);
+        assert_eq!(status.position, Some(42.5));
         assert_eq!(status.duration, Some(120.0));
         assert!(!status.seekable);
     }
@@ -721,14 +1074,45 @@ mod tests {
             "requestId": 0,
             "status": [{"mediaSessionId": 3, "playerState": "IDLE", "idleReason": "FINISHED"}],
         });
-        assert!(finished_media_notification(&finished, Some(4), &playing).is_none());
+        assert!(terminal_media_notification(&finished, Some(4), &playing).is_none());
         assert!(!response_matches_request(&finished, 7, MEDIA_NAMESPACE));
 
-        let observed = finished_media_notification(&finished, Some(3), &playing).unwrap();
+        let observed = terminal_media_notification(&finished, Some(3), &playing).unwrap();
         let empty_poll = json!({"type": "MEDIA_STATUS", "requestId": 7, "status": []});
-        let stopped = receiver_status_from_media(&empty_poll, &observed).unwrap();
+        let stopped = receiver_status_after_reply(&empty_poll, &observed, Some(3), true).unwrap();
         assert_eq!(stopped.phase, CastPhaseDto::Stopped);
         assert!(stopped.ended_naturally);
+        assert!(!receiver_status_from_media(&empty_poll, &observed).unwrap().ended_naturally);
+    }
+
+    #[test]
+    fn confirmed_eof_survives_an_ambiguous_poll_for_the_same_media() {
+        let mut finished = empty_status(CastPhaseDto::Stopped);
+        finished.position = Some(60.0);
+        finished.ended_naturally = true;
+        let mut poll = json!({
+            "type": "MEDIA_STATUS",
+            "requestId": 7,
+            "status": [{"mediaSessionId": 3, "playerState": "IDLE", "currentTime": 0}],
+        });
+        let status = receiver_status_after_reply(&poll, &finished, Some(3), false).unwrap();
+        assert!(status.ended_naturally);
+        assert_eq!(status.position, Some(60.0));
+
+        poll["status"][0]["playerState"] = json!("PLAYING");
+        assert!(receiver_status_after_reply(&poll, &finished, Some(3), true).unwrap().ended_naturally);
+        let replayed = receiver_status_after_reply(&poll, &finished, Some(3), false).unwrap();
+        assert_eq!(replayed.phase, CastPhaseDto::Playing);
+        assert!(!replayed.ended_naturally);
+
+        poll["status"][0]["playerState"] = json!("IDLE");
+        poll["status"][0]["idleReason"] = json!("CANCELLED");
+        assert!(!receiver_status_after_reply(&poll, &finished, Some(3), true).unwrap().ended_naturally);
+
+        poll["status"][0] = json!({"mediaSessionId": 4, "playerState": "IDLE", "idleReason": "FINISHED"});
+        let different_media = receiver_status_after_reply(&poll, &finished, Some(3), true).unwrap();
+        assert!(!different_media.ended_naturally);
+        assert_eq!(different_media.position, None);
     }
 
     #[test]
@@ -739,6 +1123,22 @@ mod tests {
         assert!(!response_matches_request(&delayed, 7, MEDIA_NAMESPACE));
         assert!(response_matches_request(&compatible, 7, MEDIA_NAMESPACE));
         assert!(!response_matches_request(&compatible, 7, RECEIVER_NAMESPACE));
+    }
+
+    #[test]
+    fn legacy_reply_does_not_replace_another_media_session() {
+        let mut reply = json!({
+            "type": "MEDIA_STATUS",
+            "status": [{"mediaSessionId": 3, "playerState": "IDLE", "idleReason": "FINISHED", "media": {"contentId": "first"}}],
+        });
+        assert!(legacy_media_reply_matches(&reply, Some(3), None));
+        assert!(!legacy_media_reply_matches(&reply, Some(4), None));
+        assert!(!legacy_media_reply_matches(&reply, Some(3), Some("next")));
+        assert!(legacy_media_reply_matches(&reply, None, Some("first")));
+
+        reply["status"][0] = json!({"mediaSessionId": 3, "playerState": "PLAYING"});
+        assert!(!legacy_media_reply_matches(&reply, Some(4), None));
+        assert!(legacy_media_reply_matches(&reply, None, Some("next")));
     }
 
     #[test]

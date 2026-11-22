@@ -49,7 +49,7 @@ impl CastProtocolAdapter for FixtureAdapter {
         Box::pin(async move {
             Ok(CastReceiverStatus {
                 phase: CastPhaseDto::Playing,
-                position: media.position,
+                position: Some(media.position),
                 duration: media.duration,
                 volume: Some(25.0),
                 muted: Some(false),
@@ -68,7 +68,7 @@ impl CastProtocolAdapter for FixtureAdapter {
             };
             Ok(CastReceiverStatus {
                 phase,
-                position: 0.0,
+                position: None,
                 duration: None,
                 volume: Some(25.0),
                 muted: Some(false),
@@ -82,7 +82,7 @@ impl CastProtocolAdapter for FixtureAdapter {
         Box::pin(async {
             Ok(CastReceiverStatus {
                 phase: CastPhaseDto::Playing,
-                position: 0.0,
+                position: None,
                 duration: None,
                 volume: Some(25.0),
                 muted: Some(false),

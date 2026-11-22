@@ -3,8 +3,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tauri::Emitter;
 
+use crate::core::playback_service::PlaybackService;
 use crate::protocol::{
-    ContinuePlaylistSourceOperationDto, PlaylistSourceClientActionDto,
+    CastSnapshotDto, ContinuePlaylistSourceOperationDto, PlaylistSourceClientActionDto,
     PlaylistSourceContinuationResultDto, PreparePlaylistSourceOperationDto,
     PreparePlaylistSourceOperationResultDto,
 };
@@ -180,6 +181,12 @@ pub(crate) struct LoadPlaybackSourceResult {
     superseded: bool,
 }
 
+impl LoadPlaybackSourceResult {
+    pub(crate) fn is_superseded(&self) -> bool {
+        self.superseded
+    }
+}
+
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PlaybackLoadPreparedPayload {
@@ -269,17 +276,20 @@ fn source_load_error_or_superseded(
     generation: u64,
     source_key: &str,
     error: String,
+    publish_preparation: bool,
 ) -> Result<Option<PreparedSourceLoad>, String> {
     state
         .playback_load_coordinator
         .execute_if_current(generation, || {
-            publish_source_load_state(
-                app,
-                state,
-                false,
-                Some(source_key.to_string()),
-                Some(error.clone()),
-            );
+            if publish_preparation {
+                publish_source_load_state(
+                    app,
+                    state,
+                    false,
+                    Some(source_key.to_string()),
+                    Some(error.clone()),
+                );
+            }
             Err(error)
         })
         .unwrap_or(Ok(None))
@@ -921,11 +931,11 @@ pub(crate) async fn load_source_for_generation(
     payload: LoadPlaybackSourcePayload,
     generation: u64,
 ) -> Result<LoadPlaybackSourceResult, String> {
-    let Some(prepared) = prepare_source_load(app, state, payload, generation).await? else {
+    let Some(prepared) = prepare_source_load(app, state, payload, generation, true).await? else {
         return Ok(superseded_load_result());
     };
     let _admission_lock = state.playback_command_lock.lock().await;
-    commit_source_load_locked(app, state, prepared)
+    commit_source_load_locked(app, state, prepared, None)
 }
 
 pub(crate) async fn prepare_source_load(
@@ -933,9 +943,10 @@ pub(crate) async fn prepare_source_load(
     state: &AppState,
     payload: LoadPlaybackSourcePayload,
     generation: u64,
+    publish_preparation: bool,
 ) -> Result<Option<PreparedSourceLoad>, String> {
     state.playback_load_coordinator.run_until_current(generation,
-        prepare_source_load_inner(app, state, payload, generation),
+        prepare_source_load_inner(app, state, payload, generation, publish_preparation),
     ).await.unwrap_or(Ok(None))
 }
 
@@ -944,6 +955,7 @@ async fn prepare_source_load_inner(
     state: &AppState,
     payload: LoadPlaybackSourcePayload,
     generation: u64,
+    publish_preparation: bool,
 ) -> Result<Option<PreparedSourceLoad>, String> {
     let request_key = payload.key_or_url.trim().to_string();
     let request_id = payload.request_id.clone();
@@ -957,11 +969,11 @@ async fn prepare_source_load_inner(
     if state.playback_load_coordinator.current() != generation {
         return Ok(None);
     }
-    let _ = state
-        .playback_load_coordinator
-        .execute_if_current(generation, || {
+    if publish_preparation {
+        state.playback_load_coordinator.execute_if_current(generation, || {
             publish_source_load_started(app, state, generation, &request_key, request_id.as_deref());
         });
+    }
     if let Err(error) = crate::flush_pending_play_history_entry(&app) {
         log::warn!("failed to flush playback history before loading source: {error}");
     }
@@ -974,19 +986,18 @@ async fn prepare_source_load_inner(
                 generation,
                 &request_key,
                 error,
+                publish_preparation,
             );
         }
     };
     let source_key = source.playback_key().to_string();
-    state.playback_load_coordinator.update_target(generation, source_key.clone());
-    if state
-        .playback_load_coordinator
-        .execute_if_current(generation, || {
+    if publish_preparation {
+        state.playback_load_coordinator.update_target(generation, source_key.clone());
+        if state.playback_load_coordinator.execute_if_current(generation, || {
             publish_source_load_started(app, state, generation, &source_key, request_id.as_deref());
-        })
-        .is_none()
-    {
-        return Ok(None);
+        }).is_none() {
+            return Ok(None);
+        }
     }
     let skip_intro_seconds = load_skip_intro_seconds(&app);
     let resume_position = match payload.resume_position {
@@ -998,6 +1009,7 @@ async fn prepare_source_load_inner(
                 generation,
                 &source_key,
                 "resume position must be a non-negative finite number".to_string(),
+                publish_preparation,
             );
         }
         None => match crate::store::play_history::resolve_resume_position(
@@ -1025,6 +1037,7 @@ async fn prepare_source_load_inner(
                 generation,
                 &source_key,
                 error,
+                publish_preparation,
             );
         }
     };
@@ -1049,6 +1062,7 @@ pub(crate) fn commit_source_load_locked(
     app: &tauri::AppHandle,
     state: &AppState,
     source: PreparedSourceLoad,
+    cast: Option<&CastSnapshotDto>,
 ) -> Result<LoadPlaybackSourceResult, String> {
     let PreparedSourceLoad {
         generation, source_key, request_id, resume_position, auto_play, prepared, effective_title, playlist_id,
@@ -1125,6 +1139,9 @@ pub(crate) fn commit_source_load_locked(
                         snapshot.source_loading = false;
                         snapshot.source_loading_key = None;
                         snapshot.source_load_error = None;
+                        if let Some(cast) = cast {
+                            PlaybackService::apply_cast_presentation(snapshot, cast, Some(cast.position), true);
+                        }
                         if let Some(ref title) = effective_title {
                             snapshot.title = Some(title.clone());
                         }

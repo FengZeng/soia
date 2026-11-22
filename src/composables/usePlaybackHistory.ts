@@ -304,7 +304,7 @@ export const usePlaybackHistory = () => {
         );
         if (!entry) return;
         discardPendingProgress(normalizedPath);
-        await stageHistoryEntry(entry);
+        await invoke("save_play_history_progress_entry", { entry });
     };
 
     const updateTitle = (path: string, title: string) => {

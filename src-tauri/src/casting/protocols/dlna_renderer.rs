@@ -196,7 +196,7 @@ impl CastProtocolAdapter for DlnaRendererAdapter {
                 })?;
             Ok(CastReceiverStatus {
                 phase,
-                position: media.position,
+                position: Some(media.position),
                 duration: media.duration,
                 volume: None,
                 muted: None,
@@ -663,11 +663,11 @@ async fn read_receiver_status(
     let seekable = is_seekable_position(position, duration);
     let ended_naturally = matches!(phase, soia_protocol::CastPhaseDto::Stopped)
         && position.zip(duration).is_some_and(|(position, duration)| {
-            duration.is_finite() && duration > 0.0 && position >= (duration - 0.75).max(0.0)
+            duration > 0.0 && position >= duration
         });
     Ok(CastReceiverStatus {
         phase,
-        position: position.unwrap_or_default(),
+        position,
         duration,
         volume,
         muted: None,

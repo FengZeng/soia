@@ -47,7 +47,7 @@ impl CastingState {
             session_id: Some(active.session_id.clone()),
             device: Some(active.device.clone()),
             media_title: active.media_title.clone(),
-            position: active.status.position,
+            position: active.status.position.unwrap_or_default(),
             duration: active.status.duration.unwrap_or(0.0),
             volume: active.status.volume.unwrap_or(100.0),
             muted: active.status.muted.unwrap_or(false),

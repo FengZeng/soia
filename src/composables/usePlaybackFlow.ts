@@ -802,8 +802,10 @@ export const usePlaybackFlow = ({
     };
 
     const onStopPlayback = async () => {
-        rememberCancelledSources(player.state.media.url, currentLoadGeneration);
-        loadRequestId += 1;
+        const { url, title, isLivePlayback } = player.state.media;
+        const { currentTime, duration } = player.state.playback;
+        rememberCancelledSources(url, currentLoadGeneration);
+        const stopRequestId = ++loadRequestId;
         pendingLoadRequest = null;
         currentLoadContextId = null;
         currentLoadGeneration = null;
@@ -816,14 +818,12 @@ export const usePlaybackFlow = ({
         clearLoadError();
         finishLoading();
         nowPlaying.clearNowPlaying();
-        await history.recordStop(
-            player.state.media.url,
-            player.state.playback.currentTime,
-            player.state.playback.duration,
-            player.state.media.title,
-            player.state.media.isLivePlayback,
-        );
         await player.stopPlayback();
+        const saveHistory = history.recordStop(url, currentTime, duration, title, isLivePlayback);
+        if (stopRequestId !== loadRequestId) {
+            await saveHistory;
+            return;
+        }
         hideHistory.value = false;
         player.state.media.isFileLoaded = false;
         player.state.media.isLivePlayback = false;
@@ -839,6 +839,7 @@ export const usePlaybackFlow = ({
         tracks.resetTracks();
         hideAllMenus();
         isInfoOpen.value = false;
+        await saveHistory;
     };
 
     const onRetryFailedLoad = async () => {

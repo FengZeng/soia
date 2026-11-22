@@ -42,7 +42,7 @@ pub(crate) struct CastAdapterSession {
 #[derive(Clone, Debug)]
 pub(crate) struct CastReceiverStatus {
     pub phase: CastPhaseDto,
-    pub position: f64,
+    pub position: Option<f64>,
     pub duration: Option<f64>,
     pub volume: Option<f64>,
     pub muted: Option<bool>,
@@ -112,7 +112,7 @@ mod tests {
         fn status() -> CastReceiverStatus {
             CastReceiverStatus {
                 phase: CastPhaseDto::Playing,
-                position: 12.0,
+                position: Some(12.0),
                 duration: Some(60.0),
                 volume: Some(35.0),
                 muted: Some(false),
@@ -196,7 +196,7 @@ mod tests {
 
         assert_eq!(session.device_id, "uuid:dlna-1");
         assert_eq!(loaded.phase, CastPhaseDto::Playing);
-        assert_eq!(paused.position, 12.0);
+        assert_eq!(paused.position, Some(12.0));
         assert_eq!(current.duration, Some(60.0));
         assert_eq!(current.volume, Some(35.0));
         assert_eq!(current.muted, Some(false));

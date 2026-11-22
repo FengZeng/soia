@@ -644,6 +644,7 @@ pub fn run() {
             commands::persistence::load_play_history,
             commands::persistence::save_play_history,
             commands::persistence::save_play_history_entry,
+            commands::persistence::save_play_history_progress_entry,
             commands::persistence::stage_play_history_entry,
             commands::persistence::clear_staged_play_history_entry,
             commands::persistence::get_installation_state,

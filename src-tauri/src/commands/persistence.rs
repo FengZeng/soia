@@ -39,6 +39,14 @@ pub(crate) fn save_play_history_entry(
 }
 
 #[tauri::command]
+pub(crate) fn save_play_history_progress_entry(
+    app: tauri::AppHandle,
+    entry: PlayHistoryEntry,
+) -> Result<(), String> {
+    crate::store::play_history::save_play_history_progress_entry(&app, entry)
+}
+
+#[tauri::command]
 pub(crate) fn stage_play_history_entry(
     state: tauri::State<'_, AppState>,
     entry: PlayHistoryEntry,

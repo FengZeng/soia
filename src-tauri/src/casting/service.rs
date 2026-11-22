@@ -2,8 +2,16 @@ use super::{CastAdapterSession, CastMediaDescriptor, CastProtocolAdapter, CastPr
 use super::state::{ActiveCastSession, CastingState};
 use futures_util::future::join_all;
 use soia_protocol::{CastDeviceDto, CastErrorCodeDto, CastErrorDto, CastPhaseDto, CastSnapshotDto};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::sync::watch;
+use tokio::sync::{watch, Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard};
+
+#[derive(Default)]
+struct ReceiverOperations {
+    control_revision: u64,
+    next_status_poll: u64,
+    latest_status_poll: u64,
+}
 
 /// Protocol-neutral Core owner for receiver discovery and one active cast session. Every async
 /// completion is checked against the Core session ID so a previous device cannot overwrite a
@@ -12,6 +20,8 @@ pub(crate) struct CastingService {
     adapters: Vec<Arc<dyn CastProtocolAdapter>>,
     state: Mutex<CastingState>,
     snapshot_sender: watch::Sender<CastSnapshotDto>,
+    receiver_operations: AsyncMutex<ReceiverOperations>,
+    playback_control_revision: AtomicU64,
 }
 
 impl CastingService {
@@ -21,11 +31,19 @@ impl CastingService {
             adapters,
             state: Mutex::new(CastingState::default()),
             snapshot_sender,
+            receiver_operations: AsyncMutex::new(ReceiverOperations::default()),
+            playback_control_revision: AtomicU64::new(0),
         }
     }
 
     pub(crate) fn current_snapshot(&self) -> CastSnapshotDto {
         self.snapshot_sender.borrow().clone()
+    }
+
+    pub(crate) fn current_snapshot_with_position(&self) -> (CastSnapshotDto, Option<f64>) {
+        let state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let position = state.active.as_ref().and_then(|active| active.status.position);
+        (state.snapshot(), position)
     }
 
     pub(crate) fn subscribe(&self) -> watch::Receiver<CastSnapshotDto> {
@@ -65,6 +83,12 @@ impl CastingService {
             .is_some_and(|active| {
                 active.session_id == session_id && active.status.ended_naturally
             })
+    }
+
+    pub(crate) fn playback_control_revision(&self, session_id: &str) -> Option<u64> {
+        let state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        (state.active.as_ref()?.session_id == session_id)
+            .then(|| self.playback_control_revision.load(Ordering::Acquire))
     }
 
     pub(crate) async fn discover(&self) -> Result<Vec<CastDeviceDto>, CastErrorDto> {
@@ -135,6 +159,7 @@ impl CastingService {
     where
         F: FnOnce(&str, &CastDeviceDto) -> Result<CastMediaDescriptor, CastErrorDto>,
     {
+        let _control = self.begin_receiver_control().await;
         let (old_session_id, device, adapter, adapter_session) = {
             let state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let active = state.active.as_ref().ok_or_else(|| {
@@ -188,6 +213,7 @@ impl CastingService {
         F: FnOnce(&str, &CastDeviceDto) -> Result<CastMediaDescriptor, CastErrorDto>,
     {
         let (device, adapter) = self.device_and_adapter(device_id)?;
+        let _control = self.begin_receiver_control().await;
         let session_id = uuid::Uuid::new_v4().to_string();
         let replaced_session = self.begin_session(session_id.clone(), device.clone(), adapter.clone());
         if let Some(replaced_session) = replaced_session {
@@ -237,7 +263,18 @@ impl CastingService {
         &self,
         command: CastProtocolCommand,
     ) -> Result<CastSnapshotDto, CastErrorDto> {
+        let _control = self.begin_receiver_control().await;
         let (session_id, device_id, adapter, adapter_session) = self.active_adapter_session()?;
+        if matches!(
+            &command,
+            CastProtocolCommand::Play
+                | CastProtocolCommand::Pause
+                | CastProtocolCommand::Stop
+                | CastProtocolCommand::SeekAbsolute { .. }
+                | CastProtocolCommand::SeekRelative { .. }
+        ) {
+            self.playback_control_revision.fetch_add(1, Ordering::AcqRel);
+        }
         let status = match adapter.command(&adapter_session, command).await {
             Ok(status) => status,
             Err(error) => {
@@ -253,12 +290,56 @@ impl CastingService {
     }
 
     pub(crate) async fn refresh_status(&self) -> Result<CastSnapshotDto, CastErrorDto> {
-        let (session_id, device_id, adapter, adapter_session) = self.active_adapter_session()?;
-        let status = adapter.status(&adapter_session).await?;
-        if !self.apply_status(&session_id, status) {
-            return Err(stale_session_error(&device_id));
+        let initial = self.current_snapshot();
+        let session_id = initial.session_id.ok_or_else(|| {
+            error(CastErrorCodeDto::CommandFailed, "no active cast session", None)
+        })?;
+        if let Some((snapshot, _)) = self.refresh_status_for(&session_id).await? {
+            return Ok(snapshot);
         }
-        Ok(self.current_snapshot())
+        let current = self.current_snapshot();
+        if current.session_id.as_deref() != Some(session_id.as_str()) {
+            let device_id = initial.device.as_ref().map(|device| device.id.as_str()).unwrap_or("");
+            return Err(stale_session_error(device_id));
+        }
+        Ok(current)
+    }
+
+    /// A status request releases the operation lock during I/O. Before publishing, it checks
+    /// that no receiver control or newer poll has superseded the result.
+    pub(crate) async fn refresh_status_for(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<(CastSnapshotDto, u64)>, CastErrorDto> {
+        let (adapter, adapter_session, control_revision, poll) = {
+            let Ok(mut operations) = self.receiver_operations.try_lock() else {
+                return Ok(None);
+            };
+            if self.current_snapshot().session_id.as_deref() != Some(session_id) {
+                return Ok(None);
+            }
+            let (_, _, adapter, adapter_session) = self.active_adapter_session()?;
+            operations.next_status_poll += 1;
+            (
+                adapter,
+                adapter_session,
+                operations.control_revision,
+                operations.next_status_poll,
+            )
+        };
+        let status = adapter.status(&adapter_session).await;
+        let Ok(mut operations) = self.receiver_operations.try_lock() else {
+            return Ok(None);
+        };
+        if operations.control_revision != control_revision || operations.latest_status_poll >= poll {
+            return Ok(None);
+        }
+        operations.latest_status_poll = poll;
+        if !self.apply_status(session_id, status?) {
+            return Ok(None);
+        }
+        let playback_revision = self.playback_control_revision.load(Ordering::Acquire);
+        Ok(Some((self.current_snapshot(), playback_revision)))
     }
 
     pub(crate) async fn disconnect_after_status_failures(
@@ -266,6 +347,7 @@ impl CastingService {
         session_id: &str,
         failure: CastErrorDto,
     ) -> Option<CastSnapshotDto> {
+        let _control = self.begin_receiver_control().await;
         let active = {
             let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             if state.active.as_ref().map(|active| active.session_id.as_str()) != Some(session_id) {
@@ -287,6 +369,7 @@ impl CastingService {
     }
 
     pub(crate) async fn disconnect(&self) -> Result<CastSnapshotDto, CastErrorDto> {
+        let _control = self.begin_receiver_control().await;
         let active = {
             let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let active = state.active.take();
@@ -303,6 +386,12 @@ impl CastingService {
         };
         Self::release_active_session(active).await?;
         Ok(self.current_snapshot())
+    }
+
+    async fn begin_receiver_control(&self) -> AsyncMutexGuard<'_, ReceiverOperations> {
+        let mut operations = self.receiver_operations.lock().await;
+        operations.control_revision += 1;
+        operations
     }
 
     fn device_and_adapter(
@@ -425,7 +514,7 @@ impl CastingService {
 fn empty_status(phase: CastPhaseDto) -> CastReceiverStatus {
     CastReceiverStatus {
         phase,
-        position: 0.0,
+        position: None,
         duration: None,
         volume: None,
         muted: None,
@@ -457,12 +546,29 @@ mod tests {
     use futures_util::future::BoxFuture;
     use soia_protocol::{CastCapabilitiesDto, CastProtocolDto};
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    use tokio::sync::oneshot;
+    use tokio::time::timeout;
+
+    struct DeferredResponse {
+        started: oneshot::Sender<()>,
+        response: oneshot::Receiver<Result<CastReceiverStatus, CastErrorDto>>,
+    }
+
+    impl DeferredResponse {
+        async fn receive(self) -> Result<CastReceiverStatus, CastErrorDto> {
+            self.started.send(()).unwrap();
+            self.response.await.unwrap()
+        }
+    }
 
     #[derive(Default)]
     struct FakeAdapter {
         disconnects: AtomicUsize,
         fail_commands: bool,
         fail_status: bool,
+        deferred_command: Mutex<Option<DeferredResponse>>,
+        deferred_status: Mutex<Option<DeferredResponse>>,
     }
 
     fn device(id: &str) -> CastDeviceDto {
@@ -486,7 +592,7 @@ mod tests {
     fn receiver_status(phase: CastPhaseDto, position: f64) -> CastReceiverStatus {
         CastReceiverStatus {
             phase,
-            position,
+            position: Some(position),
             duration: Some(60.0),
             volume: Some(25.0),
             muted: Some(false),
@@ -528,6 +634,10 @@ mod tests {
             command: CastProtocolCommand,
         ) -> BoxFuture<'a, Result<CastReceiverStatus, CastErrorDto>> {
             Box::pin(async move {
+                let deferred = self.deferred_command.lock().unwrap().take();
+                if let Some(deferred) = deferred {
+                    return deferred.receive().await;
+                }
                 if self.fail_commands {
                     return Err(error(
                         CastErrorCodeDto::CommandFailed,
@@ -548,6 +658,10 @@ mod tests {
             _session: &'a CastAdapterSession,
         ) -> BoxFuture<'a, Result<CastReceiverStatus, CastErrorDto>> {
             Box::pin(async move {
+                let deferred = self.deferred_status.lock().unwrap().take();
+                if let Some(deferred) = deferred {
+                    return deferred.receive().await;
+                }
                 if self.fail_status {
                     return Err(error(
                         CastErrorCodeDto::DeviceDisconnected,
@@ -693,6 +807,120 @@ mod tests {
         assert_eq!(disconnected.phase, CastPhaseDto::Disconnected);
         assert!(disconnected.session_id.is_none());
         assert_eq!(adapter.disconnects.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn status_sample_from_before_a_seek_cannot_overwrite_the_seek_result() {
+        let adapter = Arc::new(FakeAdapter::default());
+        let service = Arc::new(CastingService::new(vec![adapter.clone()]));
+        service.discover().await.unwrap();
+        let session_id = service
+            .connect_and_load("device-a", media())
+            .await
+            .unwrap()
+            .session_id
+            .unwrap();
+        let (started, status_started) = oneshot::channel();
+        let (finish_status, response) = oneshot::channel();
+        *adapter.deferred_status.lock().unwrap() = Some(DeferredResponse { started, response });
+        let poll = tokio::spawn({
+            let service = Arc::clone(&service);
+            let session_id = session_id.clone();
+            async move { service.refresh_status_for(&session_id).await.unwrap() }
+        });
+        status_started.await.unwrap();
+
+        let seek = timeout(
+            Duration::from_secs(1),
+            service.command(CastProtocolCommand::SeekAbsolute { position: 18.0 }),
+        )
+        .await
+        .expect("pending status should not block seek")
+        .unwrap();
+        let mut finished = receiver_status(CastPhaseDto::Stopped, 60.0);
+        finished.ended_naturally = true;
+        finish_status.send(Ok(finished)).unwrap();
+
+        assert!(poll.await.unwrap().is_none());
+        let current = service.current_snapshot();
+        assert_eq!(current.revision, seek.revision);
+        assert_eq!(current.phase, CastPhaseDto::Playing);
+        assert_eq!(current.position, 18.0);
+        assert!(!service.active_media_ended_naturally(&session_id));
+    }
+
+    #[tokio::test]
+    async fn pending_pause_advances_transport_revision_and_blocks_status_polling() {
+        let adapter = Arc::new(FakeAdapter::default());
+        let service = Arc::new(CastingService::new(vec![adapter.clone()]));
+        service.discover().await.unwrap();
+        let session_id = service
+            .connect_and_load("device-a", media())
+            .await
+            .unwrap()
+            .session_id
+            .unwrap();
+        let (_, before_pause) = service.refresh_status_for(&session_id).await.unwrap().unwrap();
+        let (started, command_started) = oneshot::channel();
+        let (finish_command, response) = oneshot::channel();
+        *adapter.deferred_command.lock().unwrap() = Some(DeferredResponse { started, response });
+        let command = tokio::spawn({
+            let service = Arc::clone(&service);
+            async move { service.command(CastProtocolCommand::Pause).await.unwrap() }
+        });
+        command_started.await.unwrap();
+
+        assert_eq!(service.playback_control_revision(&session_id), Some(before_pause + 1));
+        let poll = timeout(Duration::from_secs(1), service.refresh_status_for(&session_id))
+            .await
+            .expect("poll should skip a pending command")
+            .unwrap();
+        assert!(poll.is_none());
+        finish_command.send(Ok(receiver_status(CastPhaseDto::Paused, 20.0))).unwrap();
+        assert_eq!(command.await.unwrap().phase, CastPhaseDto::Paused);
+        service
+            .command(CastProtocolCommand::SetVolume { volume: 30.0 })
+            .await
+            .unwrap();
+        assert_eq!(service.playback_control_revision(&session_id), Some(before_pause + 1));
+    }
+
+    #[tokio::test]
+    async fn status_error_from_an_older_poll_is_discarded_after_a_newer_sample() {
+        let adapter = Arc::new(FakeAdapter::default());
+        let service = Arc::new(CastingService::new(vec![adapter.clone()]));
+        service.discover().await.unwrap();
+        let session_id = service
+            .connect_and_load("device-a", media())
+            .await
+            .unwrap()
+            .session_id
+            .unwrap();
+        let (started, status_started) = oneshot::channel();
+        let (finish_status, response) = oneshot::channel();
+        *adapter.deferred_status.lock().unwrap() = Some(DeferredResponse { started, response });
+        let old_poll = tokio::spawn({
+            let service = Arc::clone(&service);
+            let session_id = session_id.clone();
+            async move { service.refresh_status_for(&session_id).await }
+        });
+        status_started.await.unwrap();
+
+        let (newer, _) = timeout(Duration::from_secs(1), service.refresh_status_for(&session_id))
+            .await
+            .expect("pending status should not block a newer poll")
+            .unwrap()
+            .unwrap();
+        finish_status
+            .send(Err(error(
+                CastErrorCodeDto::DeviceDisconnected,
+                "delayed status failure",
+                Some("device-a"),
+            )))
+            .unwrap();
+
+        assert!(old_poll.await.unwrap().unwrap().is_none());
+        assert_eq!(service.current_snapshot().revision, newer.revision);
     }
 
     #[tokio::test]

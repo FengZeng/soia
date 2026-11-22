@@ -180,16 +180,17 @@ impl PlaybackLoadCoordinator {
         Some((generation, epoch))
     }
 
-    pub(crate) fn begin_navigation_if_current(&self, expected: u64) -> Option<(u64, u64)> {
+    pub(crate) fn begin_navigation_from_eof(&self, expected: u64, ended_key: &str) -> Option<(u64, u64)> {
         let mut attempt = self.attempt.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if attempt.generation != expected { return None; }
         attempt.generation = attempt.generation.saturating_add(1);
         attempt.resolution_error = None;
         attempt.request_id = None;
         let generation = attempt.generation;
-        let epoch = *attempt.navigation_epoch.get_or_insert(generation);
+        attempt.target_key = Some(ended_key.to_string());
+        attempt.navigation_epoch = Some(generation);
         self.changed.send_replace(generation);
-        Some((generation, epoch))
+        Some((generation, generation))
     }
 
     pub(crate) async fn run_until_current<F>(&self, generation: u64, work: F) -> Option<F::Output>
@@ -580,11 +581,24 @@ mod tests {
         let (ended, epoch) = coordinator.begin_navigation();
         let direct = coordinator.begin_target("new direct source".to_string());
         assert!(!coordinator.advance_navigation_target(epoch, "old adjacent source".to_string()));
-        assert!(coordinator.begin_navigation_if_current(ended).is_none());
+        assert!(coordinator.begin_navigation_from_eof(ended, "A").is_none());
         assert_eq!(coordinator.current(), direct);
         let stopped = coordinator.begin();
-        assert!(coordinator.begin_navigation_if_current(direct).is_none());
+        assert!(coordinator.begin_navigation_from_eof(direct, "new direct source").is_none());
         assert_eq!(coordinator.current(), stopped);
+    }
+
+    #[test]
+    fn eof_navigation_starts_at_the_playing_source_after_a_failed_switch() {
+        let coordinator = PlaybackLoadCoordinator::new();
+        coordinator.begin_target("A.mp4".to_string());
+        let (failed, abandoned_epoch) = coordinator.begin_navigation();
+        assert!(coordinator.advance_navigation_target(abandoned_epoch, "unavailable.mp4".to_string()));
+
+        let (next, epoch) = coordinator.begin_navigation_from_eof(failed, "A.mp4").unwrap();
+        assert!(next > failed);
+        assert_eq!(coordinator.navigation_target(epoch).flatten().as_deref(), Some("A.mp4"));
+        assert!(coordinator.navigation_target(abandoned_epoch).is_none());
     }
 
     #[test]
@@ -635,7 +649,7 @@ mod tests {
             let (next, _) = coordinator.begin_navigation();
             assert!(coordinator.run_until_current(current, async { 7 }).await.is_none());
             assert_eq!(coordinator.run_until_current(next, async { 8 }).await, Some(8));
-            let (after_eof, _) = coordinator.begin_navigation_if_current(next).unwrap();
+            let (after_eof, _) = coordinator.begin_navigation_from_eof(next, "new").unwrap();
             assert!(coordinator.run_until_current(next, async { 9 }).await.is_none());
             assert_eq!(coordinator.run_until_current(after_eof, async { 10 }).await, Some(10));
         });
