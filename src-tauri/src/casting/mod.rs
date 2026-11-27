@@ -32,6 +32,28 @@ pub(crate) struct CastMediaDescriptor {
     pub position: f64,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct CastLoadGuard<'a> {
+    automatic: bool,
+    is_current: &'a (dyn Fn() -> bool + Sync),
+}
+
+impl<'a> CastLoadGuard<'a> {
+    pub(crate) const UNGUARDED: Self = Self::new(false, &|| true);
+
+    pub(crate) const fn new(automatic: bool, is_current: &'a (dyn Fn() -> bool + Sync)) -> Self {
+        Self { automatic, is_current }
+    }
+
+    pub(crate) fn is_automatic(self) -> bool {
+        self.automatic
+    }
+
+    pub(crate) fn is_current(self) -> bool {
+        (self.is_current)()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CastAdapterSession {
     /// Adapter-owned remote session identity; Core will wrap it in its own cast session ID.
@@ -75,11 +97,14 @@ pub(crate) trait CastProtocolAdapter: Send + Sync {
         device: &'a CastDeviceDto,
     ) -> BoxFuture<'a, Result<CastAdapterSession, CastErrorDto>>;
 
+    /// An adapter can skip before starting playback if the request was superseded or
+    /// the receiver changed. Report an accepted start so Core can roll it back if needed.
     fn load<'a>(
         &'a self,
         session: &'a CastAdapterSession,
         media: &'a CastMediaDescriptor,
-    ) -> BoxFuture<'a, Result<CastReceiverStatus, CastErrorDto>>;
+        guard: CastLoadGuard<'a>,
+    ) -> BoxFuture<'a, Result<Option<CastReceiverStatus>, CastErrorDto>>;
 
     fn command<'a>(
         &'a self,
@@ -145,8 +170,8 @@ mod tests {
             Box::pin(async move { Ok(CastAdapterSession { id: "remote-session".to_string(), device_id: device.id.clone() }) })
         }
 
-        fn load<'a>(&'a self, _session: &'a CastAdapterSession, _media: &'a CastMediaDescriptor) -> BoxFuture<'a, Result<CastReceiverStatus, CastErrorDto>> {
-            Box::pin(async move { Ok(Self::status()) })
+        fn load<'a>(&'a self, _session: &'a CastAdapterSession, _media: &'a CastMediaDescriptor, guard: CastLoadGuard<'a>) -> BoxFuture<'a, Result<Option<CastReceiverStatus>, CastErrorDto>> {
+            Box::pin(async move { Ok(guard.is_current().then(Self::status)) })
         }
 
         fn command<'a>(&'a self, _session: &'a CastAdapterSession, _command: CastProtocolCommand) -> BoxFuture<'a, Result<CastReceiverStatus, CastErrorDto>> {
@@ -187,7 +212,7 @@ mod tests {
             position: 12.0,
         };
         let session = runtime.block_on(adapters[0].connect(&discovered[0])).unwrap();
-        let loaded = runtime.block_on(adapters[0].load(&session, &media)).unwrap();
+        let loaded = runtime.block_on(adapters[0].load(&session, &media, CastLoadGuard::UNGUARDED)).unwrap().unwrap();
         let paused = runtime
             .block_on(adapters[0].command(&session, CastProtocolCommand::Pause))
             .unwrap();

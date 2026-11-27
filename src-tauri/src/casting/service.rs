@@ -1,4 +1,4 @@
-use super::{CastAdapterSession, CastMediaDescriptor, CastProtocolAdapter, CastProtocolCommand, CastReceiverStatus};
+use super::{CastAdapterSession, CastLoadGuard, CastMediaDescriptor, CastProtocolAdapter, CastProtocolCommand, CastReceiverStatus};
 use super::state::{ActiveCastSession, CastingState};
 use futures_util::future::join_all;
 use soia_protocol::{CastDeviceDto, CastErrorCodeDto, CastErrorDto, CastPhaseDto, CastSnapshotDto};
@@ -91,6 +91,10 @@ impl CastingService {
             .then(|| self.playback_control_revision.load(Ordering::Acquire))
     }
 
+    pub(crate) fn note_disconnect_requested(&self) {
+        self.playback_control_revision.fetch_add(1, Ordering::AcqRel);
+    }
+
     pub(crate) async fn discover(&self) -> Result<Vec<CastDeviceDto>, CastErrorDto> {
         let has_active_session = self
             .state
@@ -154,12 +158,16 @@ impl CastingService {
     /// while a failed descriptor/load leaves the existing cast session available for rollback.
     pub(crate) async fn reload_active_with<F>(
         &self,
+        guard: CastLoadGuard<'_>,
         create_media: F,
-    ) -> Result<CastSnapshotDto, CastErrorDto>
+    ) -> Result<Option<CastSnapshotDto>, CastErrorDto>
     where
         F: FnOnce(&str, &CastDeviceDto) -> Result<CastMediaDescriptor, CastErrorDto>,
     {
         let _control = self.begin_receiver_control().await;
+        if !guard.is_current() {
+            return Ok(None);
+        }
         let (old_session_id, device, adapter, adapter_session) = {
             let state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let active = state.active.as_ref().ok_or_else(|| {
@@ -184,11 +192,11 @@ impl CastingService {
             Ok(media) => media,
             Err(error) => return Err(error),
         };
-        let status = match adapter.load(&adapter_session, &media).await {
-            Ok(status) => status,
-            Err(error) => {
+        let status = match adapter.load(&adapter_session, &media, guard).await {
+            Ok(Some(status)) => status,
+            skipped_or_failed => {
                 crate::media_gateway::revoke_cast_media_session(&new_session_id);
-                return Err(error);
+                return skipped_or_failed.map(|_| None);
             }
         };
         if !self.publish_if_current(&old_session_id, |state, active| {
@@ -201,7 +209,7 @@ impl CastingService {
             return Err(stale_session_error(&device.id));
         }
         crate::media_gateway::revoke_cast_media_session(&old_session_id);
-        Ok(self.current_snapshot())
+        Ok(Some(self.current_snapshot()))
     }
 
     pub(crate) async fn connect_and_load_with<F>(
@@ -244,9 +252,12 @@ impl CastingService {
             active.media_title = media.title.clone();
         });
 
-        let status = match adapter.load(&adapter_session, &media).await {
-            Ok(status) => status,
-            Err(error) => {
+        let status = match adapter.load(&adapter_session, &media, CastLoadGuard::UNGUARDED).await {
+            Ok(Some(status)) => status,
+            skipped_or_failed => {
+                let error = skipped_or_failed.err().unwrap_or_else(|| {
+                    error(CastErrorCodeDto::LoadFailed, "receiver did not start casting", Some(device_id))
+                });
                 let failure = self.fail_session(&session_id, error);
                 let _ = adapter.disconnect(&adapter_session).await;
                 return Err(failure);
@@ -624,8 +635,9 @@ mod tests {
             &'a self,
             _session: &'a CastAdapterSession,
             _media: &'a CastMediaDescriptor,
-        ) -> BoxFuture<'a, Result<CastReceiverStatus, CastErrorDto>> {
-            Box::pin(async { Ok(receiver_status(CastPhaseDto::Playing, 12.0)) })
+            guard: CastLoadGuard<'a>,
+        ) -> BoxFuture<'a, Result<Option<CastReceiverStatus>, CastErrorDto>> {
+            Box::pin(async move { Ok(guard.is_current().then(|| receiver_status(CastPhaseDto::Playing, 12.0))) })
         }
 
         fn command<'a>(
@@ -720,18 +732,40 @@ mod tests {
         let first_session_id = first.session_id.clone().unwrap();
 
         let second = service
-            .reload_active_with(|session_id, _| {
+            .reload_active_with(CastLoadGuard::UNGUARDED, |session_id, _| {
                 let mut descriptor = media();
                 descriptor.title = Some(format!("next-{session_id}"));
                 Ok(descriptor)
             })
             .await
+            .unwrap()
             .unwrap();
 
         assert_ne!(second.session_id.as_deref(), Some(first_session_id.as_str()));
         assert_eq!(second.device.as_ref().map(|device| device.id.as_str()), Some("device-a"));
         assert!(second.media_title.as_deref().is_some_and(|title| title.starts_with("next-")));
         assert_eq!(adapter.disconnects.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn receiver_load_skipped_after_descriptor_preparation_keeps_the_current_session() {
+        use std::sync::atomic::AtomicBool;
+
+        let service = CastingService::new(vec![Arc::new(FakeAdapter::default())]);
+        service.discover().await.unwrap();
+        let first = service.connect_and_load("device-a", media()).await.unwrap();
+        let current = AtomicBool::new(true);
+        let is_current = || current.load(Ordering::Acquire);
+        let next = service
+            .reload_active_with(CastLoadGuard::new(true, &is_current), |_, _| {
+                current.store(false, Ordering::Release);
+                Ok(media())
+            })
+            .await
+            .unwrap();
+
+        assert!(next.is_none());
+        assert_eq!(service.current_snapshot().session_id, first.session_id);
     }
 
     #[tokio::test]

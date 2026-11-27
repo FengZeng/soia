@@ -1,3 +1,4 @@
+use crate::casting::CastLoadGuard;
 use crate::core::playback_service::{PlaybackOutputTarget, PlaybackService};
 use crate::protocol::{CastPhaseDto, CastSnapshotDto, CommandEnvelopeDto, CommandResultDto, CoreErrorDto, PlaybackCommandDto};
 use crate::AppState;
@@ -73,6 +74,7 @@ enum NavigationTrigger {
 
 pub(crate) struct CastEndOfFile<'a> {
     pub session_id: &'a str,
+    pub playback_session_id: Option<&'a str>,
     pub control_revision: u64,
     pub cancellation_revision: u64,
     pub evidence: CastEndEvidence,
@@ -113,6 +115,7 @@ impl CastEndOfFile<'_> {
     pub(crate) fn is_current(&self, state: &AppState) -> bool {
         let cast = state.casting_service.current_snapshot();
         cast.session_id.as_deref() == Some(self.session_id)
+            && state.playback_state.current().playback_session_id.as_deref() == self.playback_session_id
             && state.casting_service.playback_control_revision(self.session_id)
                 == Some(self.control_revision)
             && state.playback_load_coordinator.cancellation_revision() == self.cancellation_revision
@@ -345,38 +348,77 @@ async fn run_navigation_plan(
     {
         return Ok(None);
     }
+    let previous = state.playback_state.current();
     if PlaybackService::current_output_target(state) != plan.output
-        || state.playback_state.current().playback_session_id != plan.previous.playback_session_id
+        || previous.playback_session_id != plan.previous.playback_session_id
     {
         return Err(CoreErrorDto::NavigationFailed { message: "playback session changed during navigation preparation".into() });
     }
-    let cast = if let Some(source) = cast_source {
-        if cast_end.is_some() {
-            let started = state.playback_load_coordinator.execute_if_current(plan.generation, || {
-                crate::commands::playback::publish_source_load_started(
-                    app, state, plan.generation, &plan.key, None,
-                );
-            });
-            if started.is_none() { return Ok(None); }
+    let cast = if let (Some(source), PlaybackOutputTarget::Cast { session_id }) = (cast_source, &plan.output) {
+        let Some(control_revision) = state.casting_service.playback_control_revision(session_id) else {
+            return Ok(None);
+        };
+        let is_current = || {
+            state.playback_load_coordinator.current() == plan.generation
+                && state.casting_service.playback_control_revision(session_id) == Some(control_revision)
+                && cast_end.is_none_or(|end| end.is_current(state))
+        };
+        let guard = CastLoadGuard::new(cast_end.is_some(), &is_current);
+        let load = crate::commands::casting::reload_active_cast_source_prepared(
+            app, state, source, plan.title.clone(), guard,
+        ).await;
+        let cast = match load {
+            Ok(Some(cast)) => cast,
+            // A skipped automatic load leaves the current receiver session for the poll to
+            // inspect. When Soia cancelled, clean up any URI already assigned by the adapter.
+            _ if !is_current() => {
+                rollback_cast_navigation(app, state, &previous).await;
+                return Ok(None);
+            }
+            Ok(None) => return Ok(None),
+            Err(error) => {
+                if cast_end.is_some() {
+                    state.playback_load_coordinator.execute_if_current(plan.generation, || {
+                        crate::commands::playback::publish_source_load_started(
+                            app, state, plan.generation, &plan.key, None,
+                        );
+                    });
+                }
+                return Err(CoreErrorDto::NavigationFailed { message: error.message });
+            }
+        };
+        if cast.session_id.as_deref().and_then(|id| state.casting_service.playback_control_revision(id))
+            != Some(control_revision)
+        {
+            rollback_cast_navigation(app, state, &previous).await;
+            return Ok(None);
         }
-        Some(crate::commands::casting::reload_active_cast_source_prepared(app, state, source, plan.title.clone())
-            .await.map_err(|error| CoreErrorDto::NavigationFailed { message: error.message })?)
+        Some(cast)
     } else { None };
     if state.playback_load_coordinator.current() != plan.generation {
-        if cast.is_some() { rollback_cast_navigation(app, state, &plan.previous).await; }
+        if cast.is_some() { rollback_cast_navigation(app, state, &previous).await; }
         return Ok(None);
+    }
+    if cast.is_some() && cast_end.is_some() {
+        let started = state.playback_load_coordinator.execute_if_current(plan.generation, || {
+            crate::commands::playback::publish_source_load_started(app, state, plan.generation, &plan.key, None);
+        });
+        if started.is_none() {
+            rollback_cast_navigation(app, state, &previous).await;
+            return Ok(None);
+        }
     }
     let committed = match crate::commands::playback::commit_source_load_locked(
         app, state, prepared.with_playlist_id(plan.playlist_id), cast.as_ref(),
     ) {
         Ok(result) => result,
         Err(message) => {
-            if cast.is_some() { rollback_cast_navigation(app, state, &plan.previous).await; }
+            if cast.is_some() { rollback_cast_navigation(app, state, &previous).await; }
             return Err(CoreErrorDto::NavigationFailed { message });
         }
     };
     if committed.is_superseded() {
-        if cast.is_some() { rollback_cast_navigation(app, state, &plan.previous).await; }
+        if cast.is_some() { rollback_cast_navigation(app, state, &previous).await; }
         return Ok(None);
     }
     if let Some(cast) = cast {
@@ -489,7 +531,7 @@ pub(crate) fn is_auto_play_enabled(app: &tauri::AppHandle) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{admit_navigation, CastEndEvidence};
+    use super::{admit_navigation, CastEndEvidence, CastLoadGuard};
     use crate::casting::{CastAdapterSession, CastMediaDescriptor, CastProtocolAdapter, CastProtocolCommand, CastReceiverStatus, CastingService};
     use crate::core::playback_loading::PlaybackLoadCoordinator;
     use futures_util::future::BoxFuture;
@@ -530,7 +572,7 @@ mod tests {
             Box::pin(async move { Ok(CastAdapterSession { id: "transport".to_string(), device_id: device.id.clone() }) })
         }
 
-        fn load<'a>(&'a self, _session: &'a CastAdapterSession, media: &'a CastMediaDescriptor) -> BoxFuture<'a, Result<CastReceiverStatus, CastErrorDto>> {
+        fn load<'a>(&'a self, _session: &'a CastAdapterSession, media: &'a CastMediaDescriptor, guard: CastLoadGuard<'a>) -> BoxFuture<'a, Result<Option<CastReceiverStatus>, CastErrorDto>> {
             Box::pin(async move {
                 if media.title.as_deref() == Some("B") {
                     let started = self.load_started.lock().unwrap().take();
@@ -538,8 +580,9 @@ mod tests {
                     if let Some(started) = started { let _ = started.send(()); }
                     if let Some(finish) = finish { finish.await.unwrap(); }
                 }
+                if !guard.is_current() { return Ok(None); }
                 *self.receiver_title.lock().unwrap() = media.title.clone();
-                Ok(status(CastPhaseDto::Playing))
+                Ok(Some(status(CastPhaseDto::Playing)))
             })
         }
 
@@ -612,7 +655,7 @@ mod tests {
             let mirror = self.mirror.clone();
             let handoff = tokio::spawn(async move {
                 let _lock = admission.lock().await;
-                casting.reload_active_with(|_, _| Ok(media("B"))).await.unwrap();
+                casting.reload_active_with(CastLoadGuard::UNGUARDED, |_, _| Ok(media("B"))).await.unwrap().unwrap();
                 let committed = if coordinator.current() == generation {
                     if let Some((ready, resume)) = commit_gate {
                         ready.send(()).unwrap();
@@ -658,7 +701,7 @@ mod tests {
         assert_eq!(previous_mirror, "B");
         if !fail_preparation {
             let _lock = fixture.admission.lock().await;
-            fixture.casting.reload_active_with(|_, _| Ok(media("C"))).await.unwrap();
+            fixture.casting.reload_active_with(CastLoadGuard::UNGUARDED, |_, _| Ok(media("C"))).await.unwrap().unwrap();
             fixture.coordinator.execute_if_current(generation_c, || *fixture.mirror.lock().unwrap() = "C".to_string());
         }
         let expected = if fail_preparation { "B" } else { "C" };

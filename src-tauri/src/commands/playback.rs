@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tauri::Emitter;
 
-use crate::core::playback_service::PlaybackService;
+use crate::core::playback_service::{PlaybackOutputTarget, PlaybackService};
 use crate::protocol::{
     CastSnapshotDto, ContinuePlaylistSourceOperationDto, PlaylistSourceClientActionDto,
     PlaylistSourceContinuationResultDto, PreparePlaylistSourceOperationDto,
@@ -935,6 +935,19 @@ pub(crate) async fn load_source_for_generation(
         return Ok(superseded_load_result());
     };
     let _admission_lock = state.playback_command_lock.lock().await;
+    let Some(output) = state.playback_load_coordinator.execute_if_current(generation, || {
+        PlaybackService::current_output_target(state)
+    }) else {
+        return Ok(superseded_load_result());
+    };
+    // A desktop open targets local mpv. Retire the receiver only after preparation has succeeded,
+    // while admission prevents the old cast from advancing against the new local source.
+    if matches!(output, PlaybackOutputTarget::Cast { .. }) {
+        if let Err(error) = crate::commands::casting::disconnect_active_cast_locked(app, state).await {
+            // The cast session has already been retired even if receiver or mirror cleanup fails.
+            log::warn!("casting: error while returning to local playback: {}", error.message);
+        }
+    }
     commit_source_load_locked(app, state, prepared, None)
 }
 

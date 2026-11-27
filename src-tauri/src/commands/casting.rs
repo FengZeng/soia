@@ -1,4 +1,4 @@
-use crate::casting::{CastMediaSource, CastProtocolCommand};
+use crate::casting::{CastLoadGuard, CastMediaSource, CastProtocolCommand};
 use crate::commands::navigation::{CastAdvanceOutcome, CastEndEvidence, CastEndOfFile};
 use crate::core::playback_service::PlaybackService;
 use crate::protocol::{CastDeviceDto, CastErrorCodeDto, CastErrorDto, CastPhaseDto, CastProtocolDto, CastSnapshotDto};
@@ -155,11 +155,12 @@ pub(crate) async fn reload_active_cast_source_prepared(
     state: &AppState,
     source: CastMediaSource,
     title: Option<String>,
-) -> Result<CastSnapshotDto, CastErrorDto> {
+    guard: CastLoadGuard<'_>,
+) -> Result<Option<CastSnapshotDto>, CastErrorDto> {
     let app_for_media = app.clone();
     state
         .casting_service
-        .reload_active_with(move |session_id, device| {
+        .reload_active_with(guard, move |session_id, device| {
             let receiver_ip = device.address.parse::<Ipv4Addr>().map_err(|_| CastErrorDto {
                 code: CastErrorCodeDto::DeviceUnsupported,
                 message: "cast device does not have an IPv4 address".to_string(),
@@ -183,16 +184,24 @@ pub(crate) async fn disconnect_casting(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> Result<CastSnapshotDto, CastErrorDto> {
+    state.casting_service.note_disconnect_requested();
     let _playback_command_lock = state.playback_command_lock.lock().await;
+    disconnect_active_cast_locked(&app, &state).await
+}
+
+/// Caller holds playback admission while restoring local output.
+pub(crate) async fn disconnect_active_cast_locked(
+    app: &tauri::AppHandle,
+    state: &AppState,
+) -> Result<CastSnapshotDto, CastErrorDto> {
     let snapshot_before_stop = state.casting_service.current_snapshot();
-    let should_restore_local = snapshot_before_stop.session_id.is_some()
-        && matches!(
-            snapshot_before_stop.phase,
-            CastPhaseDto::Playing
-                | CastPhaseDto::Paused
-                | CastPhaseDto::Buffering
-                | CastPhaseDto::Stopped
-        );
+    if snapshot_before_stop.session_id.is_none() {
+        return Ok(snapshot_before_stop);
+    }
+    let should_restore_local = matches!(
+        snapshot_before_stop.phase,
+        CastPhaseDto::Playing | CastPhaseDto::Paused | CastPhaseDto::Buffering | CastPhaseDto::Stopped
+    );
     let last_position = if should_restore_local {
         let _ = state.casting_service.refresh_status().await;
         let (cast, position) = state.casting_service.current_snapshot_with_position();
@@ -211,8 +220,8 @@ pub(crate) async fn disconnect_casting(
             .restore_local_after_cast(last_position)
         {
             Ok(()) => {
-                let playback_snapshot = state.playback_service.finish_cast_output(&state, last_position);
-                crate::commands::playback::emit_playback_snapshot(&app, &playback_snapshot);
+                let playback_snapshot = state.playback_service.finish_cast_output(state, last_position);
+                crate::commands::playback::emit_playback_snapshot(app, &playback_snapshot);
                 Ok(snapshot)
             }
             Err(error) => Err(CastErrorDto {
@@ -223,7 +232,7 @@ pub(crate) async fn disconnect_casting(
         },
         other => other,
     };
-    emit_cast_snapshot(&app, &state.casting_service.current_snapshot());
+    emit_cast_snapshot(app, &state.casting_service.current_snapshot());
     result
 }
 
@@ -362,6 +371,7 @@ impl PlayingEndpoint {
 }
 
 pub(crate) fn start_cast_status_poll(app: tauri::AppHandle, session_id: String, cancellation_revision: u64) {
+    let playback_session_id = app.state::<AppState>().playback_state.current().playback_session_id;
     tauri::async_runtime::spawn(async move {
         let state = app.state::<AppState>();
         let (initial_snapshot, initial_position) = state.casting_service.current_snapshot_with_position();
@@ -380,6 +390,7 @@ pub(crate) fn start_cast_status_poll(app: tauri::AppHandle, session_id: String, 
             let state: tauri::State<'_, AppState> = app.state();
             let current = state.casting_service.current_snapshot();
             if current.session_id.as_deref() != Some(session_id.as_str())
+                || state.playback_state.current().playback_session_id != playback_session_id
                 || !matches!(
                     current.phase,
                     CastPhaseDto::Playing
@@ -424,7 +435,9 @@ pub(crate) fn start_cast_status_poll(app: tauri::AppHandle, session_id: String, 
                     }
                     let _playback_command_lock = state.playback_command_lock.lock().await;
                     let current = state.casting_service.current_snapshot();
-                    if current.session_id.as_deref() != Some(session_id.as_str()) {
+                    if current.session_id.as_deref() != Some(session_id.as_str())
+                        || state.playback_state.current().playback_session_id != playback_session_id
+                    {
                         break;
                     }
                     if state.casting_service.playback_control_revision(&session_id) != before_poll_control
@@ -471,6 +484,7 @@ pub(crate) fn start_cast_status_poll(app: tauri::AppHandle, session_id: String, 
             let mut playback_command_lock = state.playback_command_lock.lock().await;
             let (snapshot, position) = state.casting_service.current_snapshot_with_position();
             if snapshot.session_id.as_deref() != Some(session_id.as_str())
+                || state.playback_state.current().playback_session_id != playback_session_id
                 || matches!(snapshot.phase, CastPhaseDto::Error | CastPhaseDto::Disconnected)
             {
                 break;
@@ -516,6 +530,7 @@ pub(crate) fn start_cast_status_poll(app: tauri::AppHandle, session_id: String, 
             };
             let end = CastEndOfFile {
                 session_id: &session_id,
+                playback_session_id: playback_session_id.as_deref(),
                 control_revision,
                 cancellation_revision,
                 evidence,
@@ -530,6 +545,13 @@ pub(crate) fn start_cast_status_poll(app: tauri::AppHandle, session_id: String, 
                 let outcome = crate::commands::navigation::advance_cast_after_eof(&app, &state, &end).await;
                 if matches!(&outcome, CastAdvanceOutcome::Advanced) {
                     break;
+                }
+                if matches!(&outcome, CastAdvanceOutcome::Unable)
+                    && !matches!(state.casting_service.refresh_status_for(&session_id).await, Ok(Some(_)))
+                {
+                    // Preparation can fail before the pre-LOAD check. Do not disconnect a
+                    // receiver that may have resumed while the next source was being resolved.
+                    continue;
                 }
                 playback_command_lock = state.playback_command_lock.lock().await;
                 if !end.is_current(&state) {
