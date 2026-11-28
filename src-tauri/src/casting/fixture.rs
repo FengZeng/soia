@@ -1,4 +1,4 @@
-use super::{CastAdapterSession, CastLoadGuard, CastMediaDescriptor, CastProtocolAdapter, CastProtocolCommand, CastReceiverStatus};
+use super::{CastAdapterSession, CastLoadError, CastLoadGuard, CastMediaDescriptor, CastProtocolAdapter, CastProtocolCommand, CastReceiverStatus};
 use futures_util::future::BoxFuture;
 use soia_protocol::{CastCapabilitiesDto, CastDeviceDto, CastErrorDto, CastPhaseDto, CastProtocolDto};
 use std::sync::Arc;
@@ -45,7 +45,7 @@ impl CastProtocolAdapter for FixtureAdapter {
         })
     }
 
-    fn load<'a>(&'a self, _session: &'a CastAdapterSession, media: &'a CastMediaDescriptor, guard: CastLoadGuard<'a>) -> BoxFuture<'a, Result<Option<CastReceiverStatus>, CastErrorDto>> {
+    fn load<'a>(&'a self, _session: &'a CastAdapterSession, media: &'a CastMediaDescriptor, guard: CastLoadGuard<'a>) -> BoxFuture<'a, Result<Option<CastReceiverStatus>, CastLoadError>> {
         Box::pin(async move {
             Ok(guard.is_current().then(|| CastReceiverStatus {
                 phase: CastPhaseDto::Playing,
@@ -55,6 +55,8 @@ impl CastProtocolAdapter for FixtureAdapter {
                 muted: Some(false),
                 seekable: true,
                 ended_naturally: false,
+                media_replaced: false,
+                observed_at: None,
             }))
         })
     }
@@ -74,6 +76,8 @@ impl CastProtocolAdapter for FixtureAdapter {
                 muted: Some(false),
                 seekable: true,
                 ended_naturally: false,
+                media_replaced: false,
+                observed_at: None,
             })
         })
     }
@@ -88,6 +92,8 @@ impl CastProtocolAdapter for FixtureAdapter {
                 muted: Some(false),
                 seekable: true,
                 ended_naturally: false,
+                media_replaced: false,
+                observed_at: None,
             })
         })
     }

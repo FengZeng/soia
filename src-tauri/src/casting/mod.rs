@@ -21,6 +21,7 @@ use futures_util::future::BoxFuture;
 use soia_protocol::{
     CastDeviceDto, CastErrorDto, CastPhaseDto, CastProtocolDto,
 };
+use std::time::Instant;
 
 #[derive(Clone, Debug)]
 pub(crate) struct CastMediaDescriptor {
@@ -36,13 +37,14 @@ pub(crate) struct CastMediaDescriptor {
 pub(crate) struct CastLoadGuard<'a> {
     automatic: bool,
     is_current: &'a (dyn Fn() -> bool + Sync),
+    receiver_check: Option<&'a (dyn Fn(&CastReceiverStatus) -> bool + Sync)>,
 }
 
 impl<'a> CastLoadGuard<'a> {
     pub(crate) const UNGUARDED: Self = Self::new(false, &|| true);
 
     pub(crate) const fn new(automatic: bool, is_current: &'a (dyn Fn() -> bool + Sync)) -> Self {
-        Self { automatic, is_current }
+        Self { automatic, is_current, receiver_check: None }
     }
 
     pub(crate) fn is_automatic(self) -> bool {
@@ -51,6 +53,15 @@ impl<'a> CastLoadGuard<'a> {
 
     pub(crate) fn is_current(self) -> bool {
         (self.is_current)()
+    }
+
+    pub(crate) fn with_receiver_check(mut self, check: &'a (dyn Fn(&CastReceiverStatus) -> bool + Sync)) -> Self {
+        self.receiver_check = Some(check);
+        self
+    }
+
+    pub(crate) fn accepts_receiver(&self, status: &CastReceiverStatus) -> bool {
+        self.receiver_check.is_none_or(|check| check(status))
     }
 }
 
@@ -72,6 +83,35 @@ pub(crate) struct CastReceiverStatus {
     /// True only when the receiver explicitly reports that media reached its natural end, or a
     /// protocol with no explicit reason can safely infer that from a stopped position at duration.
     pub ended_naturally: bool,
+    pub media_replaced: bool,
+    /// Monotonic time of the playback observation, before optional reads such as volume.
+    pub observed_at: Option<Instant>,
+}
+
+#[derive(Debug)]
+pub(crate) enum CastLoadError {
+    BeforeReceiverChange(CastErrorDto),
+    ReceiverMayHaveChanged(CastErrorDto),
+    ReceiverStateChanged(CastReceiverStatus),
+}
+
+impl CastLoadError {
+    pub(crate) fn into_error(self) -> CastErrorDto {
+        match self {
+            Self::BeforeReceiverChange(error) | Self::ReceiverMayHaveChanged(error) => error,
+            Self::ReceiverStateChanged(_) => CastErrorDto {
+                code: soia_protocol::CastErrorCodeDto::LoadFailed,
+                message: "receiver playback changed before the load".into(),
+                device_id: None,
+            },
+        }
+    }
+}
+
+impl From<CastErrorDto> for CastLoadError {
+    fn from(error: CastErrorDto) -> Self {
+        Self::BeforeReceiverChange(error)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -97,14 +137,14 @@ pub(crate) trait CastProtocolAdapter: Send + Sync {
         device: &'a CastDeviceDto,
     ) -> BoxFuture<'a, Result<CastAdapterSession, CastErrorDto>>;
 
-    /// An adapter can skip before starting playback if the request was superseded or
-    /// the receiver changed. Report an accepted start so Core can roll it back if needed.
+    /// Skip only before making changes. Report a possibly applied load separately so Core can
+    /// clean up the receiver and its local mirror together.
     fn load<'a>(
         &'a self,
         session: &'a CastAdapterSession,
         media: &'a CastMediaDescriptor,
         guard: CastLoadGuard<'a>,
-    ) -> BoxFuture<'a, Result<Option<CastReceiverStatus>, CastErrorDto>>;
+    ) -> BoxFuture<'a, Result<Option<CastReceiverStatus>, CastLoadError>>;
 
     fn command<'a>(
         &'a self,
@@ -143,6 +183,8 @@ mod tests {
                 muted: Some(false),
                 seekable: true,
                 ended_naturally: false,
+                media_replaced: false,
+                observed_at: None,
             }
         }
     }
@@ -170,7 +212,7 @@ mod tests {
             Box::pin(async move { Ok(CastAdapterSession { id: "remote-session".to_string(), device_id: device.id.clone() }) })
         }
 
-        fn load<'a>(&'a self, _session: &'a CastAdapterSession, _media: &'a CastMediaDescriptor, guard: CastLoadGuard<'a>) -> BoxFuture<'a, Result<Option<CastReceiverStatus>, CastErrorDto>> {
+        fn load<'a>(&'a self, _session: &'a CastAdapterSession, _media: &'a CastMediaDescriptor, guard: CastLoadGuard<'a>) -> BoxFuture<'a, Result<Option<CastReceiverStatus>, CastLoadError>> {
             Box::pin(async move { Ok(guard.is_current().then(Self::status)) })
         }
 

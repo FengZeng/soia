@@ -1,6 +1,6 @@
 use super::super::{
-    CastAdapterSession, CastLoadGuard, CastMediaDescriptor, CastProtocolAdapter, CastProtocolCommand,
-    CastReceiverStatus,
+    CastAdapterSession, CastLoadError, CastLoadGuard, CastMediaDescriptor, CastProtocolAdapter,
+    CastProtocolCommand, CastReceiverStatus,
 };
 use crate::casting::discovery::ssdp;
 use futures_util::future::{join_all, BoxFuture};
@@ -24,13 +24,55 @@ const LOAD_CONFIRM_INTERVAL: Duration = Duration::from_millis(250);
 
 pub(crate) struct DlnaRendererAdapter {
     descriptions: Mutex<HashMap<String, RendererDescription>>,
+    media_sessions: Mutex<HashMap<String, DlnaMediaSession>>,
+}
+
+#[derive(Clone)]
+struct DlnaMediaSession {
+    url: Option<Url>,
+    replaced: bool,
 }
 
 impl DlnaRendererAdapter {
     pub(crate) fn new() -> Self {
         Self {
             descriptions: Mutex::new(HashMap::new()),
+            media_sessions: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn media_session(&self, session_id: &str) -> Option<DlnaMediaSession> {
+        self.media_sessions.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(session_id).cloned()
+    }
+
+    fn media_replaced(&self, session_id: &str, expected: Option<&DlnaMediaSession>, reported_url: Option<&Url>) -> bool {
+        let mut sessions = self.media_sessions.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(media) = sessions.get_mut(session_id) else { return false; };
+        if let Some(expected_url) = expected.and_then(|media| media.url.as_ref()) {
+            if media.url.as_ref() == Some(expected_url) {
+                media.replaced |= reported_url.is_some_and(|url| url != expected_url);
+            }
+        }
+        media.replaced
+    }
+
+    async fn receiver_status(
+        &self,
+        session: &CastAdapterSession,
+        client: &reqwest::Client,
+        av_transport: &DlnaService,
+        rendering_control: Option<&DlnaService>,
+    ) -> Result<CastReceiverStatus, String> {
+        let expected = self.media_session(&session.id);
+        if expected.as_ref().is_some_and(|media| media.replaced) {
+            return Ok(replaced_media_status());
+        }
+        let (status, reported_url) = read_receiver_status(client, av_transport, rendering_control).await?;
+        if self.media_replaced(&session.id, expected.as_ref(), reported_url.as_ref()) {
+            return Ok(replaced_media_status());
+        }
+        Ok(status)
     }
 }
 
@@ -147,7 +189,7 @@ impl CastProtocolAdapter for DlnaRendererAdapter {
         session: &'a CastAdapterSession,
         media: &'a CastMediaDescriptor,
         guard: CastLoadGuard<'a>,
-    ) -> BoxFuture<'a, Result<Option<CastReceiverStatus>, CastErrorDto>> {
+    ) -> BoxFuture<'a, Result<Option<CastReceiverStatus>, CastLoadError>> {
         Box::pin(async move {
             let description = self.description_for(&session.device_id)?;
             let av_transport = description.services.av_transport.ok_or_else(|| {
@@ -178,44 +220,79 @@ impl CastProtocolAdapter for DlnaRendererAdapter {
             if !guard.is_current() {
                 return Ok(None);
             }
-            let set_uri = set_av_transport_uri(&client, &av_transport, media).await;
+            let expected_media = self.media_session(&session.id);
+            if expected_media.as_ref().is_some_and(|media| media.replaced) {
+                return Err(CastLoadError::ReceiverStateChanged(replaced_media_status()));
+            }
+            if guard.is_automatic() {
+                let position_info = get_position_info(&client, &av_transport).await;
+                // Check transport last so a replay during the position request vetoes this load.
+                let phase = get_transport_phase(&client, &av_transport).await;
+                let reported_url = position_info.as_ref().ok().and_then(|info| info.media_url.as_ref());
+                if self.media_replaced(&session.id, expected_media.as_ref(), reported_url) {
+                    return Err(CastLoadError::ReceiverStateChanged(replaced_media_status()));
+                }
+                let phase = match phase {
+                    Ok(phase) => phase,
+                    Err(error) => {
+                        log::debug!("DLNA could not confirm receiver before autoplay: {error}");
+                        return Ok(None);
+                    }
+                };
+                let position_info = match position_info {
+                    Ok(position_info) => position_info,
+                    Err(error) if phase == CastPhaseDto::Stopped => {
+                        return Err(device_error(CastErrorCodeDto::LoadFailed, &error, Some(&session.device_id)).into());
+                    }
+                    Err(_) => DlnaPositionInfo::default(),
+                };
+                let status = position_info.receiver_status(phase, None, std::time::Instant::now());
+                if !guard.accepts_receiver(&status) {
+                    return Err(CastLoadError::ReceiverStateChanged(status));
+                }
+            }
+            // Even a failed request can have reached the receiver. Core handles rollback
+            // after this point because the old transport URI may already have been replaced.
+            let receiver_changed = |error: String| CastLoadError::ReceiverMayHaveChanged(
+                device_error(CastErrorCodeDto::LoadFailed, &error, Some(&session.device_id)),
+            );
             if !guard.is_current() {
                 return Ok(None);
             }
-            set_uri.map_err(|error| {
-                device_error(CastErrorCodeDto::LoadFailed, &error, Some(&session.device_id))
-            })?;
-            if let Err(error) = play(&client, &av_transport).await {
-                if guard.is_current() {
-                    return Err(device_error(CastErrorCodeDto::LoadFailed, &error, Some(&session.device_id)));
+            {
+                let mut sessions = self.media_sessions.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                if sessions.get(&session.id).is_some_and(|media| media.replaced) {
+                    return Err(CastLoadError::ReceiverStateChanged(replaced_media_status()));
                 }
-                // Play may have reached the receiver even if the response failed. Core rolls
-                // back the accepted handoff when Stop has arrived in the meantime.
+                // A status request from before this write must not classify the new URI as foreign.
+                sessions.insert(session.id.clone(), DlnaMediaSession { url: None, replaced: false });
             }
+            set_av_transport_uri(&client, &av_transport, media).await.map_err(&receiver_changed)?;
+            if !guard.is_current() {
+                return Err(receiver_changed("playback load cancelled after setting receiver URI".into()));
+            }
+            play(&client, &av_transport).await.map_err(&receiver_changed)?;
             let position = if media.position > 0.0 && guard.is_current() {
-                match seek_absolute(&client, &av_transport, media.position).await {
-                    Ok(()) => media.position,
-                    Err(error) if guard.is_current() => {
-                        return Err(device_error(CastErrorCodeDto::LoadFailed, &error, Some(&session.device_id)));
-                    }
-                    Err(_) => 0.0,
-                }
+                seek_absolute(&client, &av_transport, media.position).await.map_err(&receiver_changed)?;
+                media.position
             } else {
                 0.0
             };
-            let phase = match wait_for_load_confirmation(&client, &av_transport, guard).await {
-                Ok(phase) => phase,
-                Err(error) if guard.is_current() => {
-                    return Err(device_error(CastErrorCodeDto::LoadFailed, &error, Some(&session.device_id)));
-                }
-                Err(_) => CastPhaseDto::Buffering,
-            };
+            let phase = wait_for_load_confirmation(&client, &av_transport, guard)
+                .await
+                .map_err(receiver_changed)?;
+            if let Ok(url) = Url::parse(&media.url) {
+                self.media_sessions.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert(session.id.clone(), DlnaMediaSession { url: Some(url), replaced: false });
+            }
             Ok(Some(CastReceiverStatus {
                 phase,
                 position: Some(position),
                 duration: media.duration,
+                observed_at: None,
                 volume: None,
                 muted: None,
+                media_replaced: false,
                 seekable: media
                     .duration
                     .is_some_and(|duration| duration.is_finite() && duration > 0.0),
@@ -230,6 +307,9 @@ impl CastProtocolAdapter for DlnaRendererAdapter {
         command: CastProtocolCommand,
     ) -> BoxFuture<'a, Result<CastReceiverStatus, CastErrorDto>> {
         Box::pin(async move {
+            if self.media_session(&session.id).is_some_and(|media| media.replaced) {
+                return Ok(replaced_media_status());
+            }
             let description = self.description_for(&session.device_id)?;
             let rendering_control = description.services.rendering_control.clone();
             let av_transport = description.services.av_transport.ok_or_else(|| {
@@ -276,7 +356,7 @@ impl CastProtocolAdapter for DlnaRendererAdapter {
                                 Some(&session.device_id),
                             )
                         })?
-                        .0
+                        .position
                         .ok_or_else(|| {
                             device_error(
                                 CastErrorCodeDto::CommandFailed,
@@ -308,7 +388,7 @@ impl CastProtocolAdapter for DlnaRendererAdapter {
             .map_err(|error| {
                 device_error(CastErrorCodeDto::CommandFailed, &error, Some(&session.device_id))
             })?;
-            read_receiver_status(&client, &av_transport, rendering_control.as_ref())
+            self.receiver_status(session, &client, &av_transport, rendering_control.as_ref())
                 .await
                 .map_err(|error| {
                     device_error(CastErrorCodeDto::CommandFailed, &error, Some(&session.device_id))
@@ -321,6 +401,9 @@ impl CastProtocolAdapter for DlnaRendererAdapter {
         session: &'a CastAdapterSession,
     ) -> BoxFuture<'a, Result<CastReceiverStatus, CastErrorDto>> {
         Box::pin(async move {
+            if self.media_session(&session.id).is_some_and(|media| media.replaced) {
+                return Ok(replaced_media_status());
+            }
             let description = self.description_for(&session.device_id)?;
             let av_transport = description.services.av_transport.ok_or_else(|| {
                 device_error(
@@ -336,7 +419,7 @@ impl CastProtocolAdapter for DlnaRendererAdapter {
                     Some(&session.device_id),
                 )
             })?;
-            read_receiver_status(&client, &av_transport, description.services.rendering_control.as_ref())
+            self.receiver_status(session, &client, &av_transport, description.services.rendering_control.as_ref())
                 .await
                 .map_err(|error| {
                     device_error(CastErrorCodeDto::CommandFailed, &error, Some(&session.device_id))
@@ -349,6 +432,11 @@ impl CastProtocolAdapter for DlnaRendererAdapter {
         session: &'a CastAdapterSession,
     ) -> BoxFuture<'a, Result<(), CastErrorDto>> {
         Box::pin(async move {
+            let media = self.media_sessions.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&session.id);
+            if media.is_none_or(|media| media.replaced) {
+                return Ok(());
+            }
             if let Ok(description) = self.description_for(&session.device_id) {
                 if let Some(av_transport) = description.services.av_transport {
                     if let Ok(client) = control_client() {
@@ -663,29 +751,29 @@ async fn read_receiver_status(
     client: &reqwest::Client,
     av_transport: &DlnaService,
     rendering_control: Option<&DlnaService>,
-) -> Result<CastReceiverStatus, String> {
-    let phase = get_transport_phase(client, av_transport).await?;
-    let (position, duration) = match get_position_info(client, av_transport).await {
-        Ok(status) => status,
-        Err(error) => {
-            log::debug!("DLNA GetPositionInfo unavailable: {error}");
-            (None, None)
-        }
-    };
+) -> Result<(CastReceiverStatus, Option<Url>), String> {
+    let mut phase = get_transport_phase(client, av_transport).await?;
+    let mut phase_observed_at = std::time::Instant::now();
+    let mut position_info = read_position_info(client, av_transport).await;
+    let position_observed_at = std::time::Instant::now();
     // A renderer can reach EOF between the requests and report a reset position
     // alongside the earlier PLAYING phase. Recheck transport before publishing it.
-    let (phase, position) = if phase == CastPhaseDto::Playing && position == Some(0.0)
-        && duration.is_some_and(|duration| duration > 0.0)
-    {
+    if phase == CastPhaseDto::Playing && position_info.position == Some(0.0) {
         match get_transport_phase(client, av_transport).await {
-            Ok(rechecked_phase) => (rechecked_phase, position),
+            Ok(rechecked_phase) => {
+                phase = rechecked_phase;
+                phase_observed_at = std::time::Instant::now();
+            }
             Err(error) => {
                 log::debug!("DLNA transport recheck unavailable: {error}");
-                (phase, None)
+                position_info.position = None;
             }
         }
+    }
+    let observed_at = if phase == CastPhaseDto::Playing {
+        position_observed_at
     } else {
-        (phase, position)
+        phase_observed_at
     };
     let volume = match rendering_control {
         Some(service) => match get_volume(client, service).await {
@@ -697,20 +785,18 @@ async fn read_receiver_status(
         },
         None => None,
     };
-    let seekable = is_seekable_position(position, duration);
-    let ended_naturally = matches!(phase, soia_protocol::CastPhaseDto::Stopped)
-        && position.zip(duration).is_some_and(|(position, duration)| {
-            duration > 0.0 && position >= duration
-        });
-    Ok(CastReceiverStatus {
-        phase,
-        position,
-        duration,
-        volume,
-        muted: None,
-        seekable,
-        ended_naturally,
-    })
+    let status = position_info.receiver_status(phase, volume, observed_at);
+    Ok((status, position_info.media_url))
+}
+
+async fn read_position_info(client: &reqwest::Client, av_transport: &DlnaService) -> DlnaPositionInfo {
+    match get_position_info(client, av_transport).await {
+        Ok(status) => status,
+        Err(error) => {
+            log::debug!("DLNA GetPositionInfo unavailable: {error}");
+            DlnaPositionInfo::default()
+        }
+    }
 }
 
 async fn get_transport_phase(
@@ -730,7 +816,7 @@ async fn get_transport_phase(
 async fn get_position_info(
     client: &reqwest::Client,
     service: &DlnaService,
-) -> Result<(Option<f64>, Option<f64>), String> {
+) -> Result<DlnaPositionInfo, String> {
     let body = post_soap(
         client,
         service,
@@ -1023,15 +1109,65 @@ fn parse_get_transport_info_response(xml: &str) -> Result<soia_protocol::CastPha
     Err(format!("unknown DLNA transport state: {state}"))
 }
 
-fn parse_get_position_info_response(xml: &str) -> Result<(Option<f64>, Option<f64>), String> {
-    Ok((
-        soap_response_text(xml, "RelTime")
-            .ok()
-            .and_then(|value| parse_dlna_rel_time(&value)),
-        soap_response_text(xml, "TrackDuration")
-            .ok()
-            .and_then(|value| parse_dlna_rel_time(&value)),
-    ))
+#[derive(Default)]
+struct DlnaPositionInfo {
+    position: Option<f64>,
+    duration: Option<f64>,
+    media_url: Option<Url>,
+}
+
+fn replaced_media_status() -> CastReceiverStatus {
+    CastReceiverStatus {
+        phase: CastPhaseDto::Stopped,
+        position: None,
+        duration: None,
+        observed_at: Some(std::time::Instant::now()),
+        volume: None,
+        muted: None,
+        seekable: false,
+        ended_naturally: false,
+        media_replaced: true,
+    }
+}
+
+impl DlnaPositionInfo {
+    fn receiver_status(
+        &self,
+        phase: CastPhaseDto,
+        volume: Option<f64>,
+        observed_at: std::time::Instant,
+    ) -> CastReceiverStatus {
+        let ended_naturally = phase == CastPhaseDto::Stopped
+            && self.position.zip(self.duration).is_some_and(|(position, duration)| {
+                duration > 0.0 && position >= duration
+            });
+        CastReceiverStatus {
+            phase,
+            position: self.position,
+            duration: self.duration,
+            observed_at: Some(observed_at),
+            volume,
+            muted: None,
+            seekable: is_seekable_position(self.position, self.duration),
+            ended_naturally,
+            media_replaced: false,
+        }
+    }
+}
+
+fn parse_get_position_info_response(xml: &str) -> Result<DlnaPositionInfo, String> {
+    let document = Document::parse(xml).map_err(|_| "invalid DLNA SOAP response XML".to_string())?;
+    let text = |name: &str| {
+        document.descendants()
+            .find(|node| node.is_element() && node.tag_name().name().eq_ignore_ascii_case(name))
+            .and_then(|node| node.text())
+            .map(str::trim)
+    };
+    Ok(DlnaPositionInfo {
+        position: text("RelTime").and_then(parse_dlna_rel_time),
+        duration: text("TrackDuration").and_then(parse_dlna_rel_time),
+        media_url: text("TrackURI").and_then(|value| Url::parse(value).ok()),
+    })
 }
 
 fn parse_get_volume_response(xml: &str) -> Result<Option<f64>, String> {
@@ -1354,7 +1490,7 @@ mod tests {
         parse_get_volume_response, parse_renderer_description, parse_scpd_actions,
         parse_soap_fault, read_receiver_status, udn_from_usn, DlnaService, RendererServices,
     };
-    use crate::casting::CastMediaDescriptor;
+    use crate::casting::{CastAdapterSession, CastMediaDescriptor};
     use std::net::{IpAddr, Ipv4Addr};
     use url::Url;
 
@@ -1368,6 +1504,26 @@ mod tests {
         };
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         (av_transport, server)
+    }
+
+    fn load_test_renderer(av_transport: DlnaService) -> (super::DlnaRendererAdapter, CastAdapterSession, CastMediaDescriptor) {
+        let adapter = super::DlnaRendererAdapter::new();
+        let session = CastAdapterSession { id: "session".into(), device_id: "renderer".into() };
+        adapter.descriptions.lock().unwrap().insert(session.device_id.clone(), super::RendererDescription {
+            udn: None,
+            name: None,
+            model_name: None,
+            services: RendererServices { av_transport: Some(av_transport), ..Default::default() },
+            sink_protocols: None,
+        });
+        let media = CastMediaDescriptor {
+            url: "http://127.0.0.1/media".into(),
+            title: None,
+            mime_type: Some("video/mp4".into()),
+            duration: None,
+            position: 0.0,
+        };
+        (adapter, session, media)
     }
 
     #[test]
@@ -1723,13 +1879,12 @@ mod tests {
             .unwrap(),
             soia_protocol::CastPhaseDto::Stopped,
         );
-        assert_eq!(
-            parse_get_position_info_response(include_str!(
-                "../fixtures/dlna_renderer/get-position-info.xml"
-            ))
-            .unwrap(),
-            (Some(0.0), Some(0.0)),
-        );
+        let position = parse_get_position_info_response(include_str!(
+            "../fixtures/dlna_renderer/get-position-info.xml"
+        )).unwrap();
+        assert_eq!(position.position, Some(0.0));
+        assert_eq!(position.duration, Some(0.0));
+        assert_eq!(position.media_url.as_ref().map(Url::as_str), Some("https://redacted.invalid/media"));
         assert_eq!(
             parse_get_volume_response(include_str!("../fixtures/dlna_renderer/get-volume.xml"))
                 .unwrap(),
@@ -1743,6 +1898,7 @@ mod tests {
         use soia_protocol::CastPhaseDto;
         use std::collections::VecDeque;
         use std::sync::{Arc, Mutex};
+        use std::time::Instant;
 
         let playing = "<GetTransportInfoResponse><CurrentTransportState>PLAYING</CurrentTransportState></GetTransportInfoResponse>";
         let stopped = include_str!("../fixtures/dlna_renderer/get-transport-info.xml");
@@ -1751,23 +1907,31 @@ mod tests {
             ("GetTransportInfo", playing),
             ("GetPositionInfo", reset_position),
             ("GetTransportInfo", stopped),
+            ("GetVolume", "<GetVolumeResponse><CurrentVolume>30</CurrentVolume></GetVolumeResponse>"),
             ("GetTransportInfo", playing),
             ("GetPositionInfo", reset_position),
             ("GetTransportInfo", playing),
             ("GetTransportInfo", playing),
             ("GetPositionInfo", reset_position),
             ("GetTransportInfo", "<GetTransportInfoResponse/>"),
+            ("GetTransportInfo", playing),
+            ("GetPositionInfo", include_str!("../fixtures/dlna_renderer/get-position-info.xml")),
+            ("GetTransportInfo", stopped),
         ])));
+        let observed_requests = Arc::new(Mutex::new(Vec::new()));
         let router = Router::new().route("/control", post({
             let responses = Arc::clone(&responses);
+            let observed_requests = Arc::clone(&observed_requests);
             move |headers: HeaderMap| {
                 let responses = Arc::clone(&responses);
+                let observed_requests = Arc::clone(&observed_requests);
                 async move {
                     let (action, response) = responses.lock().unwrap().pop_front().unwrap();
                     assert_eq!(
                         headers["soapaction"].to_str().unwrap(),
                         format!("\"urn:schemas-upnp-org:service:AVTransport:1#{action}\""),
                     );
+                    observed_requests.lock().unwrap().push(Instant::now());
                     response
                 }
             }
@@ -1775,28 +1939,39 @@ mod tests {
         let (av_transport, server) = serve_test_renderer(router).await;
         let client = super::control_client().unwrap();
 
-        let status = read_receiver_status(&client, &av_transport, None).await.unwrap();
+        let (status, _) = read_receiver_status(&client, &av_transport, Some(&av_transport)).await.unwrap();
         assert_eq!(status.phase, CastPhaseDto::Stopped);
         assert_eq!(status.position, Some(0.0));
         assert_eq!(status.duration, Some(60.0));
+        assert_eq!(status.volume, Some(30.0));
+        {
+            let requests = observed_requests.lock().unwrap();
+            let observed_at = status.observed_at.unwrap();
+            assert!(observed_at >= requests[2], "observation precedes transport recheck");
+            assert!(observed_at <= requests[3], "observation includes the later volume request");
+        }
 
-        let status = read_receiver_status(&client, &av_transport, None).await.unwrap();
+        let (status, _) = read_receiver_status(&client, &av_transport, None).await.unwrap();
         assert_eq!(status.phase, CastPhaseDto::Playing);
         assert_eq!(status.position, Some(0.0));
 
-        let status = read_receiver_status(&client, &av_transport, None).await.unwrap();
+        let (status, _) = read_receiver_status(&client, &av_transport, None).await.unwrap();
         assert_eq!(status.phase, CastPhaseDto::Playing);
         assert_eq!(status.position, None);
         assert_eq!(status.duration, Some(60.0));
+
+        let (status, _) = read_receiver_status(&client, &av_transport, None).await.unwrap();
+        assert_eq!(status.phase, CastPhaseDto::Stopped);
+        assert_eq!(status.position, Some(0.0));
+        assert_eq!(status.duration, Some(0.0));
         assert!(responses.lock().unwrap().is_empty());
         server.abort();
     }
 
     #[tokio::test]
     async fn cancelled_load_does_not_play_after_delayed_set_av_transport_uri() {
-        use super::{DlnaRendererAdapter, RendererDescription};
         use axum::{http::HeaderMap, routing::post, Router};
-        use crate::casting::{CastAdapterSession, CastLoadGuard, CastProtocolAdapter};
+        use crate::casting::{CastLoadError, CastLoadGuard, CastProtocolAdapter};
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::{Arc, Mutex};
         use std::time::Duration;
@@ -1826,25 +2001,10 @@ mod tests {
             }
         }));
         let (av_transport, server) = serve_test_renderer(router).await;
-        let adapter = DlnaRendererAdapter::new();
-        let session = CastAdapterSession { id: "session".into(), device_id: "renderer".into() };
-        adapter.descriptions.lock().unwrap().insert(session.device_id.clone(), RendererDescription {
-            udn: None,
-            name: None,
-            model_name: None,
-            services: RendererServices { av_transport: Some(av_transport), ..Default::default() },
-            sink_protocols: None,
-        });
-        let media = CastMediaDescriptor {
-            url: "http://127.0.0.1/media".into(),
-            title: None,
-            mime_type: Some("video/mp4".into()),
-            duration: None,
-            position: 0.0,
-        };
+        let (adapter, session, media) = load_test_renderer(av_transport);
         let active = AtomicBool::new(true);
         let is_current = || active.load(Ordering::Acquire);
-        let guard = CastLoadGuard::new(true, &is_current);
+        let guard = CastLoadGuard::new(false, &is_current);
         let stop = async {
             set_uri_started.notified().await;
             active.store(false, Ordering::Release);
@@ -1854,9 +2014,146 @@ mod tests {
         let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
             tokio::join!(adapter.load(&session, &media, guard), stop)
         }).await.unwrap();
-        assert!(result.unwrap().is_none());
+        assert!(matches!(result, Err(CastLoadError::ReceiverMayHaveChanged(_))));
         assert_eq!(*requests.lock().unwrap(), ["\"urn:schemas-upnp-org:service:AVTransport:1#SetAVTransportURI\""]);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn automatic_load_checks_old_transport_before_changing_receiver_uri() {
+        use axum::{http::{HeaderMap, StatusCode}, routing::post, Router};
+        use crate::casting::{CastLoadError, CastLoadGuard, CastProtocolAdapter, CastReceiverStatus};
+        use soia_protocol::CastPhaseDto;
+        use std::collections::VecDeque;
+        use std::sync::{Arc, Mutex};
+
+        let playing = "<Response><CurrentTransportState>PLAYING</CurrentTransportState></Response>";
+        let stopped = include_str!("../fixtures/dlna_renderer/get-transport-info.xml");
+        let early_stop = "<Response><RelTime>00:00:59.5</RelTime><TrackDuration>00:01:00</TrackDuration><TrackURI>http://127.0.0.1/previous</TrackURI></Response>";
+        let finished = "<Response><RelTime>00:00:00</RelTime><TrackDuration>00:01:00</TrackDuration><TrackURI>http://127.0.0.1/previous</TrackURI></Response>";
+        let next_finished = "<Response><RelTime>00:00:00</RelTime><TrackDuration>00:01:00</TrackDuration><TrackURI>http://127.0.0.1/media</TrackURI></Response>";
+        let responses = Arc::new(Mutex::new(VecDeque::from([
+            ("SetAVTransportURI", StatusCode::OK, "<Response/>"),
+            ("Play", StatusCode::OK, "<Response/>"),
+            ("GetTransportInfo", StatusCode::OK, playing),
+            ("GetPositionInfo", StatusCode::OK, finished),
+            ("GetTransportInfo", StatusCode::OK, playing),
+            ("GetPositionInfo", StatusCode::OK, early_stop),
+            ("GetTransportInfo", StatusCode::OK, stopped),
+            ("GetPositionInfo", StatusCode::INTERNAL_SERVER_ERROR, "<Response/>"),
+            ("GetTransportInfo", StatusCode::OK, stopped),
+            ("GetPositionInfo", StatusCode::OK, finished),
+            ("GetTransportInfo", StatusCode::OK, stopped),
+            ("SetAVTransportURI", StatusCode::OK, "<Response/>"),
+            ("Play", StatusCode::OK, "<Response/>"),
+            ("GetTransportInfo", StatusCode::OK, playing),
+            ("GetPositionInfo", StatusCode::OK, next_finished),
+            ("GetTransportInfo", StatusCode::OK, stopped),
+            ("SetAVTransportURI", StatusCode::OK, "<Response/>"),
+            ("Play", StatusCode::INTERNAL_SERVER_ERROR, "<Response/>"),
+        ])));
+        let router = Router::new().route("/control", post({
+            let responses = Arc::clone(&responses);
+            move |headers: HeaderMap| {
+                let responses = Arc::clone(&responses);
+                async move {
+                    let (action, status, body) = responses.lock().unwrap().pop_front().unwrap();
+                    assert_eq!(
+                        headers["soapaction"].to_str().unwrap(),
+                        format!("\"urn:schemas-upnp-org:service:AVTransport:1#{action}\""),
+                    );
+                    (status, body)
+                }
+            }
+        }));
+        let (av_transport, server) = serve_test_renderer(router).await;
+        let (adapter, session, media) = load_test_renderer(av_transport);
+        let previous = CastMediaDescriptor { url: "http://127.0.0.1/previous".into(), ..media.clone() };
+        assert!(adapter.load(&session, &previous, CastLoadGuard::UNGUARDED).await.unwrap().is_some());
+
+        let receiver_matches = |status: &CastReceiverStatus| {
+            status.phase == CastPhaseDto::Stopped && status.position == Some(0.0)
+        };
+        let guard = CastLoadGuard::new(true, &|| true).with_receiver_check(&receiver_matches);
+        assert!(matches!(adapter.load(&session, &media, guard).await,
+            Err(CastLoadError::ReceiverStateChanged(status)) if status.phase == CastPhaseDto::Playing && !status.media_replaced
+        ));
+        assert!(matches!(adapter.load(&session, &media, guard).await,
+            Err(CastLoadError::ReceiverStateChanged(status)) if status.position == Some(59.5) && !status.media_replaced
+        ));
+        assert!(matches!(adapter.load(&session, &media, guard).await,
+            Err(CastLoadError::BeforeReceiverChange(_))
+        ));
+        let next = adapter.load(&session, &media, guard).await.unwrap().unwrap();
+        assert_eq!(next.phase, CastPhaseDto::Playing);
+        let third = CastMediaDescriptor { url: "http://127.0.0.1/third".into(), ..media };
+        assert!(matches!(adapter.load(&session, &third, guard).await, Err(CastLoadError::ReceiverMayHaveChanged(_))));
+        assert!(responses.lock().unwrap().is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn detected_media_takeover_prevents_stop_during_receiver_cleanup() {
+        use axum::{http::HeaderMap, routing::post, Router};
+        use crate::casting::{CastLoadError, CastLoadGuard, CastProtocolAdapter, CastProtocolCommand};
+        use soia_protocol::CastPhaseDto;
+        use std::collections::VecDeque;
+        use std::sync::{Arc, Mutex};
+
+        let playing = "<Response><CurrentTransportState>PLAYING</CurrentTransportState></Response>";
+        let stopped = include_str!("../fixtures/dlna_renderer/get-transport-info.xml");
+        let replacement = "<Response><RelTime>00:00:12</RelTime><TrackDuration>00:01:00</TrackDuration><TrackURI>http://127.0.0.1/replacement</TrackURI></Response>";
+        for preflight in [false, true] {
+            let mut script = VecDeque::from([
+                ("SetAVTransportURI", "<Response/>"),
+                ("Play", "<Response/>"),
+                ("GetTransportInfo", playing),
+            ]);
+            if preflight {
+                script.extend([("GetPositionInfo", replacement), ("GetTransportInfo", stopped)]);
+            } else {
+                script.extend([("GetTransportInfo", playing), ("GetPositionInfo", replacement)]);
+            }
+            let responses = Arc::new(Mutex::new(script));
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let router = Router::new().route("/control", post({
+                let responses = Arc::clone(&responses);
+                let requests = Arc::clone(&requests);
+                move |headers: HeaderMap| {
+                    let responses = Arc::clone(&responses);
+                    let requests = Arc::clone(&requests);
+                    async move {
+                        let action = headers["soapaction"].to_str().unwrap();
+                        requests.lock().unwrap().push(action.to_string());
+                        let (expected, body) = responses.lock().unwrap().pop_front().unwrap();
+                        assert_eq!(action, format!("\"urn:schemas-upnp-org:service:AVTransport:1#{expected}\""));
+                        body
+                    }
+                }
+            }));
+            let (av_transport, server) = serve_test_renderer(router).await;
+            let (adapter, session, media) = load_test_renderer(av_transport);
+            assert!(adapter.load(&session, &media, CastLoadGuard::UNGUARDED).await.unwrap().is_some());
+
+            if preflight {
+                let next = CastMediaDescriptor { url: "http://127.0.0.1/next".into(), ..media };
+                assert!(matches!(adapter.load(&session, &next, CastLoadGuard::new(true, &|| true)).await,
+                    Err(CastLoadError::ReceiverStateChanged(status)) if status.media_replaced
+                ));
+            }
+            let status = adapter.status(&session).await.unwrap();
+            assert!(status.media_replaced);
+            assert_eq!(status.phase, CastPhaseDto::Stopped);
+            assert_eq!(status.position, None);
+            assert_eq!(status.duration, None);
+            assert!(!status.ended_naturally);
+            assert!(adapter.command(&session, CastProtocolCommand::Stop).await.unwrap().media_replaced);
+            adapter.disconnect(&session).await.unwrap();
+            adapter.disconnect(&session).await.unwrap();
+            assert_eq!(requests.lock().unwrap().len(), 5);
+            assert!(responses.lock().unwrap().is_empty());
+            server.abort();
+        }
     }
 
     #[test]

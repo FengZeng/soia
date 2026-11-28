@@ -1,4 +1,4 @@
-use crate::casting::{CastLoadGuard, CastMediaSource, CastProtocolCommand};
+use crate::casting::{CastLoadError, CastLoadGuard, CastMediaSource, CastProtocolCommand};
 use crate::commands::navigation::{CastAdvanceOutcome, CastEndEvidence, CastEndOfFile};
 use crate::core::playback_service::PlaybackService;
 use crate::protocol::{CastDeviceDto, CastErrorCodeDto, CastErrorDto, CastPhaseDto, CastProtocolDto, CastSnapshotDto};
@@ -156,7 +156,7 @@ pub(crate) async fn reload_active_cast_source_prepared(
     source: CastMediaSource,
     title: Option<String>,
     guard: CastLoadGuard<'_>,
-) -> Result<Option<CastSnapshotDto>, CastErrorDto> {
+) -> Result<Option<CastSnapshotDto>, CastLoadError> {
     let app_for_media = app.clone();
     state
         .casting_service
@@ -184,8 +184,10 @@ pub(crate) async fn disconnect_casting(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> Result<CastSnapshotDto, CastErrorDto> {
-    state.casting_service.note_disconnect_requested();
+    let _disconnect_request = state.casting_service.begin_disconnect_request();
     let _playback_command_lock = state.playback_command_lock.lock().await;
+    let current_key = state.current_playback_key.lock().ok().and_then(|key| key.clone());
+    state.playback_load_coordinator.reset_direction_target(current_key);
     disconnect_active_cast_locked(&app, &state).await
 }
 
@@ -310,6 +312,8 @@ impl DlnaEndDetector {
                             position_lost_at: None,
                         });
                     }
+                } else if position == Some(0.0) {
+                    self.last_playing = None;
                 } else if let Some(last) = self.last_playing.as_mut() {
                     // Transport and position come from separate SOAP requests. A playing
                     // response with missing progress may be the first sign of a terminal reset.
@@ -358,7 +362,7 @@ impl PlayingEndpoint {
         match self.observed {
             Some((duration, first_sampled_at)) if duration == snapshot.duration => {
                 (!self.advance_attempted
-                    && sampled_at.duration_since(first_sampled_at) >= CAST_PLAYING_ENDPOINT_CONFIRMATION)
+                    && sampled_at.saturating_duration_since(first_sampled_at) >= CAST_PLAYING_ENDPOINT_CONFIRMATION)
                     .then_some(duration)
             }
             _ => {
@@ -442,6 +446,7 @@ pub(crate) fn start_cast_status_poll(app: tauri::AppHandle, session_id: String, 
                     }
                     if state.casting_service.playback_control_revision(&session_id) != before_poll_control
                         || state.playback_load_coordinator.cancellation_revision() != cancellation_revision
+                        || state.casting_service.disconnect_pending()
                     {
                         consecutive_failures = 0;
                         continue;
@@ -482,16 +487,21 @@ pub(crate) fn start_cast_status_poll(app: tauri::AppHandle, session_id: String, 
                 }
             };
             let mut playback_command_lock = state.playback_command_lock.lock().await;
-            let (snapshot, position) = state.casting_service.current_snapshot_with_position();
+            let (snapshot, sample) = state.casting_service.current_receiver_sample();
             if snapshot.session_id.as_deref() != Some(session_id.as_str())
                 || state.playback_state.current().playback_session_id != playback_session_id
                 || matches!(snapshot.phase, CastPhaseDto::Error | CastPhaseDto::Disconnected)
             {
                 break;
             }
-            if state.casting_service.playback_control_revision(&session_id) != Some(control_revision) {
+            if state.casting_service.playback_control_revision(&session_id) != Some(control_revision)
+                || state.casting_service.disconnect_pending()
+            {
                 continue;
             }
+            let Some(sample) = sample else { break; };
+            let position = sample.position;
+            let sampled_at = sample.observed_at.map(Instant::from_std).unwrap_or(poll_started);
             if last_control_revision != Some(control_revision) {
                 dlna_end = DlnaEndDetector::default();
                 playing_at_end = PlayingEndpoint::default();
@@ -504,8 +514,11 @@ pub(crate) fn start_cast_status_poll(app: tauri::AppHandle, session_id: String, 
             if let Some(position) = PlaybackService::cast_timeline_position(&snapshot, position) {
                 last_confirmed_position = position.max(0.0);
             }
-            let dlna_end_position = if is_dlna {
-                dlna_end.observe(&snapshot, position, poll_started)
+            let dlna_end_position = if sample.media_replaced {
+                dlna_end = DlnaEndDetector::default();
+                None
+            } else if is_dlna {
+                dlna_end.observe(&snapshot, position, sampled_at)
             } else { None };
             if is_dlna
                 && snapshot.phase == CastPhaseDto::Playing
@@ -519,8 +532,8 @@ pub(crate) fn start_cast_status_poll(app: tauri::AppHandle, session_id: String, 
             }
             // Some receivers stay in PLAYING at the exact endpoint. Require it to persist
             // before advancing so a rounded position just before EOF does not cut off playback.
-            let playing_endpoint = playing_at_end.observe(&snapshot, poll_started);
-            let reported = state.casting_service.active_media_ended_naturally(&session_id);
+            let playing_endpoint = playing_at_end.observe(&snapshot, sampled_at);
+            let reported = sample.ended_naturally;
             let evidence = match (dlna_end_position, playing_endpoint, reported) {
                 (Some(duration), _, _) => CastEndEvidence::DlnaFinished(duration),
                 (_, Some(duration), _) => CastEndEvidence::PlayingEndpoint(duration),
@@ -661,6 +674,18 @@ mod tests {
         detector.observe(&stalled, Some(59.4), start);
         detector.observe(&stalled, Some(59.4), start + Duration::from_millis(750));
         assert_eq!(detector.observe(&stopped, Some(0.0), start + Duration::from_millis(800)), None);
+    }
+
+    #[test]
+    fn dlna_confirmed_restart_without_a_duration_clears_old_end_progress() {
+        let start = Instant::now();
+        let playing = status(CastPhaseDto::Playing, 59.0, 60.0);
+        let restarted = status(CastPhaseDto::Playing, 0.0, 0.0);
+        let stopped = status(CastPhaseDto::Stopped, 0.0, 0.0);
+        let mut detector = DlnaEndDetector::default();
+        detector.observe(&playing, Some(59.0), start);
+        detector.observe(&restarted, Some(0.0), start + Duration::from_millis(1100));
+        assert_eq!(detector.observe(&stopped, Some(0.0), start + Duration::from_millis(1200)), None);
     }
 
     #[test]

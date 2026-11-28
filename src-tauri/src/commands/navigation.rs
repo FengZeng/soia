@@ -1,6 +1,6 @@
-use crate::casting::CastLoadGuard;
+use crate::casting::{CastLoadError, CastLoadGuard, CastReceiverStatus};
 use crate::core::playback_service::{PlaybackOutputTarget, PlaybackService};
-use crate::protocol::{CastPhaseDto, CastSnapshotDto, CommandEnvelopeDto, CommandResultDto, CoreErrorDto, PlaybackCommandDto};
+use crate::protocol::{CastPhaseDto, CommandEnvelopeDto, CommandResultDto, CoreErrorDto, PlaybackCommandDto};
 use crate::AppState;
 use std::collections::VecDeque;
 use std::sync::Mutex as StdMutex;
@@ -63,13 +63,23 @@ struct NavigationPlan {
     playlist_id: Option<String>,
     previous: crate::protocol::PlaybackSnapshotDto,
     output: PlaybackOutputTarget,
+    trigger: NavigationTrigger,
 }
 
 #[derive(Clone, Copy)]
 enum NavigationTrigger {
-    User,
+    User(u64),
     LocalEndOfFile,
     CastEndOfFile,
+}
+
+impl NavigationTrigger {
+    fn is_current(self, state: &AppState) -> bool {
+        match self {
+            Self::User(revision) => state.casting_service.disconnect_request_revision() == Some(revision),
+            _ => true,
+        }
+    }
 }
 
 pub(crate) struct CastEndOfFile<'a> {
@@ -89,16 +99,20 @@ pub(crate) enum CastEndEvidence {
 }
 
 impl CastEndEvidence {
-    fn matches(self, cast: &CastSnapshotDto, reported: bool) -> bool {
+    fn matches(self, cast: &CastReceiverStatus) -> bool {
+        if cast.media_replaced {
+            return matches!(self, Self::Stopped);
+        }
         match self {
             Self::Stopped => cast.phase == CastPhaseDto::Stopped,
-            Self::Reported => cast.phase == CastPhaseDto::Stopped && reported,
+            Self::Reported => cast.phase == CastPhaseDto::Stopped && cast.ended_naturally,
             Self::DlnaFinished(duration) => cast.phase == CastPhaseDto::Stopped
-                && (cast.duration == 0.0 || cast.duration == duration)
-                && (reported || cast.position == 0.0),
+                && (cast.duration.unwrap_or_default() == 0.0 || cast.duration == Some(duration))
+                && (cast.ended_naturally || cast.position.unwrap_or_default() == 0.0),
             Self::PlayingEndpoint(duration) => match cast.phase {
-                CastPhaseDto::Playing => cast.duration == duration && cast.position >= duration,
-                CastPhaseDto::Stopped => reported,
+                CastPhaseDto::Playing => cast.duration == Some(duration)
+                    && cast.position.is_some_and(|position| position >= duration),
+                CastPhaseDto::Stopped => cast.ended_naturally,
                 _ => false,
             },
         }
@@ -113,16 +127,14 @@ pub(crate) enum CastAdvanceOutcome {
 
 impl CastEndOfFile<'_> {
     pub(crate) fn is_current(&self, state: &AppState) -> bool {
-        let cast = state.casting_service.current_snapshot();
+        let (cast, sample) = state.casting_service.current_receiver_sample();
         cast.session_id.as_deref() == Some(self.session_id)
             && state.playback_state.current().playback_session_id.as_deref() == self.playback_session_id
             && state.casting_service.playback_control_revision(self.session_id)
                 == Some(self.control_revision)
             && state.playback_load_coordinator.cancellation_revision() == self.cancellation_revision
-            && self.evidence.matches(
-                &cast,
-                state.casting_service.active_media_ended_naturally(self.session_id),
-            )
+            && sample.is_some_and(|sample| self.evidence.matches(&sample))
+            && !state.casting_service.disconnect_pending()
     }
 }
 
@@ -160,46 +172,54 @@ async fn execute_navigation_once(
         return cached;
     }
     let cancellation_revision = state.playback_load_coordinator.cancellation_revision();
-    let (generation, plan) = match &envelope.command {
+    let trigger = state.casting_service.disconnect_request_revision().map(NavigationTrigger::User);
+    let (generation, plan, cast_navigation) = match &envelope.command {
         PlaybackCommandDto::PlaySource { key, title } => {
             if key.trim().is_empty() {
                 return Err(CoreErrorDto::InvalidCommand { message: "playSource key cannot be empty".into() });
             }
             let admitted = admit_navigation(&state.playback_command_lock, || {
-                let generation = crate::commands::playback::begin_source_load_if_not_cancelled(
-                    app, state, key, None, cancellation_revision,
+                let trigger = trigger.filter(|trigger| trigger.is_current(state))?;
+                let output = PlaybackService::current_output_target(state);
+                let casting = matches!(output, PlaybackOutputTarget::Cast { .. });
+                let generation = state.playback_load_coordinator.begin_request_if_not_cancelled(
+                    cancellation_revision, key.trim().to_string(), None,
                 )?;
+                reserve_user_navigation(app, state, generation, key.trim(), casting);
                 let plan = NavigationPlan {
                     generation, key: key.clone(), title: title.clone(), playlist_id: None,
                     previous: state.playback_state.current(),
-                    output: PlaybackService::current_output_target(state),
+                    output,
+                    trigger,
                 };
-                Some((generation, plan))
+                Some((generation, plan, casting))
             }).await;
-            let Some((generation, plan)) = admitted else {
+            let Some((generation, plan, casting)) = admitted else {
                 return cache_superseded_navigation(state, envelope);
             };
-            (generation, Ok(Some(plan)))
+            (generation, Ok(Some(plan)), casting)
         }
         PlaybackCommandDto::Previous | PlaybackCommandDto::Next => {
             let admitted = admit_navigation(&state.playback_command_lock, || {
+                let trigger = trigger.filter(|trigger| trigger.is_current(state))?;
                 let (generation, epoch) = state.playback_load_coordinator
                     .begin_navigation_if_not_cancelled(cancellation_revision)?;
                 let key = state.playback_load_coordinator.navigation_target(epoch).flatten()
                     .or_else(|| state.current_playback_key.lock().ok().and_then(|key| key.clone()))
                     .unwrap_or_default();
-                state.playback_load_coordinator.execute_if_current(generation, || {
-                    crate::commands::playback::publish_source_load_started(app, state, generation, &key, None);
-                });
-                Some((generation, epoch))
+                let output = PlaybackService::current_output_target(state);
+                let casting = matches!(output, PlaybackOutputTarget::Cast { .. });
+                reserve_user_navigation(app, state, generation, &key, casting);
+                Some((generation, epoch, trigger, output))
             }).await;
-            let Some((generation, epoch)) = admitted else {
+            let Some((generation, epoch, trigger, output)) = admitted else {
                 return cache_superseded_navigation(state, envelope);
             };
             let direction = if matches!(&envelope.command, PlaybackCommandDto::Next) { 1 } else { -1 };
+            let casting = matches!(output, PlaybackOutputTarget::Cast { .. });
             (generation, resolve_direction_plan(
-                app, state, direction, generation, epoch, NavigationTrigger::User,
-            ).await)
+                app, state, direction, generation, epoch, trigger, &output,
+            ).await, casting)
         }
         _ => return Err(CoreErrorDto::InvalidCommand {
             message: "only Previous, Next, and PlaySource are navigation commands".into(),
@@ -210,6 +230,9 @@ async fn execute_navigation_once(
         Ok(None) => Ok(None),
         Err(error) => Err(error),
     };
+    if matches!(result, Ok(None)) || (cast_navigation && result.is_err()) {
+        settle_cancelled_navigation(app, state, generation, !cast_navigation);
+    }
     let result = if state.playback_load_coordinator.current() != generation {
         Ok(state.playback_state.current().revision)
     } else { result.map(|revision| revision.unwrap_or_else(|| state.playback_state.current().revision)) };
@@ -242,6 +265,37 @@ fn publish_navigation_failure(app: &tauri::AppHandle, state: &AppState, generati
     });
 }
 
+fn reserve_user_navigation(app: &tauri::AppHandle, state: &AppState, generation: u64, key: &str, casting: bool) {
+    state.playback_load_coordinator.execute_if_current(generation, || {
+        if casting {
+            // Hold the Core loading flag without replacing the still-loaded desktop source.
+            crate::commands::playback::publish_source_load_state(app, state, true, Some(key.to_string()), None);
+        } else {
+            crate::commands::playback::publish_source_load_started(app, state, generation, key, None);
+        }
+    });
+}
+
+fn settle_cancelled_navigation(app: &tauri::AppHandle, state: &AppState, generation: u64, announced: bool) {
+    let snapshot = state.playback_state.current();
+    if let Some(key) = snapshot.playback_key {
+        state.playback_load_coordinator.update_target(generation, key);
+    }
+    state.playback_load_coordinator.execute_if_current(generation, || {
+        let snapshot = state.playback_state.current();
+        if snapshot.source_loading {
+            if announced {
+                crate::commands::playback::publish_source_load_cancelled(app, crate::core::playback_loading::CancelledPlaybackLoad {
+                    generation,
+                    playback_key: snapshot.source_loading_key,
+                    request_id: None,
+                });
+            }
+            crate::commands::playback::publish_source_load_state(app, state, false, None, None);
+        }
+    });
+}
+
 async fn resolve_direction_plan(
     app: &tauri::AppHandle,
     state: &AppState,
@@ -249,17 +303,21 @@ async fn resolve_direction_plan(
     generation: u64,
     epoch: u64,
     trigger: NavigationTrigger,
+    expected_output: &PlaybackOutputTarget,
 ) -> Result<Option<NavigationPlan>, CoreErrorDto> {
     let _target_lock = NAVIGATION_TARGET_LOCK.lock().await;
     let Some(pending_key) = state.playback_load_coordinator.navigation_target(epoch) else { return Ok(None); };
-    let is_end_of_file = !matches!(trigger, NavigationTrigger::User);
+    let is_end_of_file = !matches!(trigger, NavigationTrigger::User(_));
     let (key, previous, output, playlist_result) = {
         let _lock = state.playback_command_lock.lock().await;
-        if state.playback_load_coordinator.navigation_target(epoch).is_none() { return Ok(None); }
+        if !trigger.is_current(state) || state.playback_load_coordinator.navigation_target(epoch).is_none() {
+            return Ok(None);
+        }
         let key = pending_key.or_else(|| state.current_playback_key.lock().ok().and_then(|key| key.clone()))
             .filter(|key| !key.trim().is_empty())
             .ok_or_else(|| CoreErrorDto::NavigationFailed { message: "no current playback source".into() })?;
         let output = PlaybackService::current_output_target(state);
+        if &output != expected_output { return Ok(None); }
         let previous = state.playback_state.current();
         let playlist_result = state.playlist_service.resolve_navigation(
             app, &key, direction, &state.navigation_service.playlist_navigation_context(), is_end_of_file,
@@ -295,13 +353,13 @@ async fn resolve_direction_plan(
     if !matches!(trigger, NavigationTrigger::CastEndOfFile)
         && !state.playback_load_coordinator.advance_navigation_target(epoch, target.clone())
     { return Ok(None); }
-    if state.playback_load_coordinator.current() != generation { return Ok(None); }
+    if state.playback_load_coordinator.current() != generation || !trigger.is_current(state) { return Ok(None); }
     if matches!(trigger, NavigationTrigger::LocalEndOfFile) {
         state.playback_load_coordinator.execute_if_current(generation, || {
             crate::commands::playback::publish_source_load_started(app, state, generation, &target, None);
         });
     }
-    Ok(Some(NavigationPlan { generation, key: target, title, playlist_id, previous, output }))
+    Ok(Some(NavigationPlan { generation, key: target, title, playlist_id, previous, output, trigger }))
 }
 
 async fn run_navigation_plan(
@@ -310,17 +368,21 @@ async fn run_navigation_plan(
     plan: NavigationPlan,
     cast_end: Option<&CastEndOfFile<'_>>,
 ) -> Result<Option<u64>, CoreErrorDto> {
-    let payload = if matches!(&plan.output, PlaybackOutputTarget::Cast { .. }) {
+    if !plan.trigger.is_current(state) || cast_end.is_some_and(|end| !end.is_current(state)) {
+        return Ok(None);
+    }
+    let casting = matches!(&plan.output, PlaybackOutputTarget::Cast { .. });
+    let payload = if casting {
         crate::commands::playback::LoadPlaybackSourcePayload::new_cast_navigation(plan.key.clone(), plan.title.clone())
     } else {
         crate::commands::playback::LoadPlaybackSourcePayload::new(plan.key.clone(), plan.title.clone())
     };
     let prepared = crate::commands::playback::prepare_source_load(
-        app, state, payload, plan.generation, cast_end.is_none(),
+        app, state, payload, plan.generation, !casting,
     )
         .await.map_err(|message| CoreErrorDto::NavigationFailed { message })?;
     let Some(prepared) = prepared else { return Ok(None); };
-    let cast_source = if matches!(&plan.output, PlaybackOutputTarget::Cast { .. }) {
+    let cast_source = if casting {
         let Some(source) = state.playback_load_coordinator.run_until_current(plan.generation,
             crate::casting::source::resolve(app, &plan.key),
         ).await else { return Ok(None); };
@@ -344,7 +406,9 @@ async fn run_navigation_plan(
     let _lock = state.playback_command_lock.lock().await;
     let cancellation_revision = state.playback_load_coordinator.cancellation_revision();
     if state.playback_load_coordinator.current() != plan.generation
+        || !plan.trigger.is_current(state)
         || cast_end.is_some_and(|end| !end.is_current(state))
+        || (cast_source.is_some() && state.casting_service.disconnect_pending())
     {
         return Ok(None);
     }
@@ -362,51 +426,45 @@ async fn run_navigation_plan(
             state.playback_load_coordinator.current() == plan.generation
                 && state.casting_service.playback_control_revision(session_id) == Some(control_revision)
                 && cast_end.is_none_or(|end| end.is_current(state))
+                && plan.trigger.is_current(state)
+                && !state.casting_service.disconnect_pending()
         };
-        let guard = CastLoadGuard::new(cast_end.is_some(), &is_current);
+        let receiver_check = |sample: &CastReceiverStatus| {
+            cast_end.is_none_or(|end| end.evidence.matches(sample))
+        };
+        let guard = CastLoadGuard::new(cast_end.is_some(), &is_current).with_receiver_check(&receiver_check);
         let load = crate::commands::casting::reload_active_cast_source_prepared(
             app, state, source, plan.title.clone(), guard,
         ).await;
         let cast = match load {
             Ok(Some(cast)) => cast,
-            // A skipped automatic load leaves the current receiver session for the poll to
-            // inspect. When Soia cancelled, clean up any URI already assigned by the adapter.
-            _ if !is_current() => {
-                rollback_cast_navigation(app, state, &previous).await;
-                return Ok(None);
-            }
             Ok(None) => return Ok(None),
             Err(error) => {
-                if cast_end.is_some() {
-                    state.playback_load_coordinator.execute_if_current(plan.generation, || {
-                        crate::commands::playback::publish_source_load_started(
-                            app, state, plan.generation, &plan.key, None,
-                        );
-                    });
+                let superseded = !is_current();
+                if matches!(error, CastLoadError::ReceiverMayHaveChanged(_)) {
+                    rollback_cast_navigation(app, state, &previous).await;
                 }
-                return Err(CoreErrorDto::NavigationFailed { message: error.message });
+                if superseded || state.casting_service.disconnect_pending() {
+                    return Ok(None);
+                }
+                return Err(CoreErrorDto::NavigationFailed { message: error.into_error().message });
             }
         };
         if cast.session_id.as_deref().and_then(|id| state.casting_service.playback_control_revision(id))
             != Some(control_revision)
+            || state.casting_service.disconnect_pending()
         {
             rollback_cast_navigation(app, state, &previous).await;
             return Ok(None);
         }
         Some(cast)
     } else { None };
-    if state.playback_load_coordinator.current() != plan.generation {
+    if state.playback_load_coordinator.current() != plan.generation
+        || !plan.trigger.is_current(state)
+        || (cast.is_some() && state.casting_service.disconnect_pending())
+    {
         if cast.is_some() { rollback_cast_navigation(app, state, &previous).await; }
         return Ok(None);
-    }
-    if cast.is_some() && cast_end.is_some() {
-        let started = state.playback_load_coordinator.execute_if_current(plan.generation, || {
-            crate::commands::playback::publish_source_load_started(app, state, plan.generation, &plan.key, None);
-        });
-        if started.is_none() {
-            rollback_cast_navigation(app, state, &previous).await;
-            return Ok(None);
-        }
     }
     let committed = match crate::commands::playback::commit_source_load_locked(
         app, state, prepared.with_playlist_id(plan.playlist_id), cast.as_ref(),
@@ -422,10 +480,8 @@ async fn run_navigation_plan(
         return Ok(None);
     }
     if let Some(cast) = cast {
-        if cast_end.is_some() {
-            if let Some(key) = state.playback_state.current().playback_key {
-                state.playback_load_coordinator.update_target(plan.generation, key);
-            }
+        if let Some(key) = state.playback_state.current().playback_key {
+            state.playback_load_coordinator.update_target(plan.generation, key);
         }
         if let Some(snapshot) = state.playback_service.sync_cast_output(state) {
             crate::commands::playback::emit_playback_snapshot(app, &snapshot);
@@ -504,12 +560,12 @@ async fn advance_after_eof(
     epoch: u64,
     cast_end: Option<&CastEndOfFile<'_>>,
 ) -> Result<Option<u64>, CoreErrorDto> {
-    let trigger = if cast_end.is_some() {
-        NavigationTrigger::CastEndOfFile
+    let (trigger, expected_output) = if let Some(end) = cast_end {
+        (NavigationTrigger::CastEndOfFile, PlaybackOutputTarget::Cast { session_id: end.session_id.to_string() })
     } else {
-        NavigationTrigger::LocalEndOfFile
+        (NavigationTrigger::LocalEndOfFile, PlaybackOutputTarget::LocalMpv)
     };
-    let result = match resolve_direction_plan(app, state, 1, generation, epoch, trigger).await {
+    let result = match resolve_direction_plan(app, state, 1, generation, epoch, trigger, &expected_output).await {
         Ok(Some(plan)) => run_navigation_plan(app, state, plan, cast_end).await,
         Ok(None) => Ok(None),
         Err(error) => Err(error),
@@ -531,11 +587,11 @@ pub(crate) fn is_auto_play_enabled(app: &tauri::AppHandle) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{admit_navigation, CastEndEvidence, CastLoadGuard};
+    use super::{admit_navigation, CastEndEvidence, CastLoadError, CastLoadGuard};
     use crate::casting::{CastAdapterSession, CastMediaDescriptor, CastProtocolAdapter, CastProtocolCommand, CastReceiverStatus, CastingService};
     use crate::core::playback_loading::PlaybackLoadCoordinator;
     use futures_util::future::BoxFuture;
-    use soia_protocol::{CastCapabilitiesDto, CastDeviceDto, CastErrorDto, CastPhaseDto, CastProtocolDto, CastSnapshotDto};
+    use soia_protocol::{CastCapabilitiesDto, CastDeviceDto, CastErrorDto, CastPhaseDto, CastProtocolDto};
     use std::future::Future;
     use std::sync::{Arc, Mutex};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -552,7 +608,7 @@ mod tests {
     fn status(phase: CastPhaseDto) -> CastReceiverStatus {
         CastReceiverStatus {
             phase, position: Some(0.0), duration: Some(60.0), volume: Some(25.0),
-            muted: Some(false), seekable: true, ended_naturally: false,
+            muted: Some(false), seekable: true, ended_naturally: false, media_replaced: false, observed_at: None,
         }
     }
 
@@ -572,7 +628,7 @@ mod tests {
             Box::pin(async move { Ok(CastAdapterSession { id: "transport".to_string(), device_id: device.id.clone() }) })
         }
 
-        fn load<'a>(&'a self, _session: &'a CastAdapterSession, media: &'a CastMediaDescriptor, guard: CastLoadGuard<'a>) -> BoxFuture<'a, Result<Option<CastReceiverStatus>, CastErrorDto>> {
+        fn load<'a>(&'a self, _session: &'a CastAdapterSession, media: &'a CastMediaDescriptor, guard: CastLoadGuard<'a>) -> BoxFuture<'a, Result<Option<CastReceiverStatus>, CastLoadError>> {
             Box::pin(async move {
                 if media.title.as_deref() == Some("B") {
                     let started = self.load_started.lock().unwrap().take();
@@ -769,35 +825,36 @@ mod tests {
 
     #[test]
     fn receiver_stop_supersedes_a_playing_endpoint_fallback() {
-        let mut latest = CastSnapshotDto {
-            phase: CastPhaseDto::Playing,
-            position: 60.0,
-            duration: 60.0,
-            ..Default::default()
-        };
+        let mut latest = status(CastPhaseDto::Playing);
+        latest.position = Some(60.0);
         let evidence = CastEndEvidence::PlayingEndpoint(60.0);
-        assert!(evidence.matches(&latest, false));
+        assert!(evidence.matches(&latest));
+        latest.position = None;
+        assert!(!evidence.matches(&latest));
         latest.phase = CastPhaseDto::Stopped;
-        latest.position = 0.0;
-        assert!(!evidence.matches(&latest, false));
+        latest.position = Some(0.0);
+        assert!(!evidence.matches(&latest));
 
-        latest.position = 60.0;
-        assert!(evidence.matches(&latest, true));
+        latest.position = Some(60.0);
+        latest.ended_naturally = true;
+        assert!(evidence.matches(&latest));
     }
 
     #[test]
     fn fresh_cast_status_must_confirm_the_same_end() {
-        let mut latest = CastSnapshotDto {
-            phase: CastPhaseDto::Stopped,
-            duration: 60.0,
-            ..Default::default()
-        };
-        assert!(CastEndEvidence::DlnaFinished(60.0).matches(&latest, false));
-        assert!(CastEndEvidence::Reported.matches(&latest, true));
-        assert!(!CastEndEvidence::Reported.matches(&latest, false));
-        latest.duration = 42.0;
-        assert!(!CastEndEvidence::DlnaFinished(60.0).matches(&latest, false));
+        let mut latest = status(CastPhaseDto::Stopped);
+        assert!(CastEndEvidence::DlnaFinished(60.0).matches(&latest));
+        assert!(!CastEndEvidence::Reported.matches(&latest));
+        latest.ended_naturally = true;
+        assert!(CastEndEvidence::Reported.matches(&latest));
+        latest.ended_naturally = false;
+        latest.position = Some(35.0);
+        assert!(!CastEndEvidence::DlnaFinished(60.0).matches(&latest));
+        latest.position = None;
+        latest.duration = Some(42.0);
+        assert!(!CastEndEvidence::DlnaFinished(60.0).matches(&latest));
         latest.phase = CastPhaseDto::Playing;
-        assert!(!CastEndEvidence::DlnaFinished(60.0).matches(&latest, true));
+        latest.ended_naturally = true;
+        assert!(!CastEndEvidence::DlnaFinished(60.0).matches(&latest));
     }
 }

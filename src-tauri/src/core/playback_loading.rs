@@ -228,6 +228,13 @@ impl PlaybackLoadCoordinator {
         true
     }
 
+    pub(crate) fn reset_direction_target(&self, current_key: Option<String>) {
+        let mut attempt = self.attempt.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if attempt.navigation_epoch.take().is_some() {
+            attempt.target_key = current_key;
+        }
+    }
+
     pub(crate) fn update_target(&self, generation: u64, key: String) -> bool {
         let mut attempt = self.attempt.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if attempt.generation != generation { return false; }
@@ -586,6 +593,20 @@ mod tests {
         let stopped = coordinator.begin();
         assert!(coordinator.begin_navigation_from_eof(direct, "new direct source").is_none());
         assert_eq!(coordinator.current(), stopped);
+    }
+
+    #[test]
+    fn resetting_direction_reanchors_at_loaded_media_without_retiring_its_generation() {
+        let coordinator = PlaybackLoadCoordinator::new();
+        coordinator.begin_target("A.mp4".into());
+        let (queued, old_epoch) = coordinator.begin_navigation();
+        assert!(coordinator.advance_navigation_target(old_epoch, "B.mp4".into()));
+
+        coordinator.reset_direction_target(Some("A.mp4".into()));
+        assert_eq!(coordinator.current(), queued);
+        assert!(!coordinator.advance_navigation_target(old_epoch, "C.mp4".into()));
+        let (_, next_epoch) = coordinator.begin_navigation();
+        assert_eq!(coordinator.navigation_target(next_epoch).flatten().as_deref(), Some("A.mp4"));
     }
 
     #[test]

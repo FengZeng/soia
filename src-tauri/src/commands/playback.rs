@@ -1091,6 +1091,14 @@ pub(crate) fn commit_source_load_locked(
     let load_result = state
         .playback_load_coordinator
         .execute_if_current(generation, || {
+            // Disconnect records its intent before acquiring playback admission and can
+            // arrive while the local settings and track preferences are being read.
+            if cast.is_some() {
+                if state.casting_service.disconnect_pending() {
+                    return Ok(superseded_load_result());
+                }
+                publish_source_load_started(app, state, generation, &source_key, request_id.as_deref());
+            }
             if let Some(playlist_id) = playlist_id {
                 state.navigation_service.set_playback_playlist_id(Some(playlist_id));
             }
