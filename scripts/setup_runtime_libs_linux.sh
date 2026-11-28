@@ -370,14 +370,14 @@ download_mpv() {
   local default_release_repo
   local default_release_tag
   default_release_repo="$(get_runtime_release_config_value "MPV_RELEASE_REPO" "")"
-  default_release_tag="$(get_runtime_release_config_value "MPV_RELEASE_TAG" "")"
-  if [[ -z "$default_release_repo" || -z "$default_release_tag" ]]; then
-    echo "[ERROR] Missing MPV release defaults in $RUNTIME_RELEASE_CONFIG_FILE"
-    echo "[ERROR] Expected keys: MPV_RELEASE_REPO and MPV_RELEASE_TAG"
+  default_release_tag="$(get_runtime_release_config_value "MPV_RELEASE_TAG_LINUX" \
+    "$(get_runtime_release_config_value "MPV_RELEASE_TAG" "")")"
+  local release_repo="${MPV_RELEASE_REPO:-$default_release_repo}"
+  local release_tag="${MPV_RELEASE_TAG_LINUX:-${MPV_RELEASE_TAG:-$default_release_tag}}"
+  if [[ -z "$release_repo" || -z "$release_tag" ]]; then
+    echo "[ERROR] Set MPV_RELEASE_REPO and MPV_RELEASE_TAG_LINUX in the environment or $RUNTIME_RELEASE_CONFIG_FILE."
     exit 1
   fi
-  local release_repo="${MPV_RELEASE_REPO:-$default_release_repo}"
-  local release_tag="${MPV_RELEASE_TAG:-$default_release_tag}"
   local release_api_url="https://api.github.com/repos/${release_repo}/releases/tags/${release_tag}"
   local release_json
   local asset_url

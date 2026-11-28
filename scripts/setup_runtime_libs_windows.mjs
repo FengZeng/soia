@@ -398,10 +398,13 @@ async function installFromRelease(outputDir) {
   const releaseRepo =
     process.env.MPV_RELEASE_REPO || runtimeReleaseDefaults.MPV_RELEASE_REPO || "";
   const releaseTag =
-    process.env.MPV_RELEASE_TAG || runtimeReleaseDefaults.MPV_RELEASE_TAG || "";
+    process.env.MPV_RELEASE_TAG_WINDOWS ||
+    process.env.MPV_RELEASE_TAG ||
+    runtimeReleaseDefaults.MPV_RELEASE_TAG_WINDOWS ||
+    runtimeReleaseDefaults.MPV_RELEASE_TAG || "";
   if (!releaseRepo || !releaseTag) {
     throw new Error(
-      `[ERROR] Missing MPV release defaults in ${runtimeReleaseConfigPath}. Expected MPV_RELEASE_REPO and MPV_RELEASE_TAG.`
+      `[ERROR] Set MPV_RELEASE_REPO and MPV_RELEASE_TAG_WINDOWS in the environment or ${runtimeReleaseConfigPath}.`
     );
   }
   const releaseApiUrl = `https://api.github.com/repos/${releaseRepo}/releases/tags/${releaseTag}`;

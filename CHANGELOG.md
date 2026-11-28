@@ -1,5 +1,33 @@
 # Changelog
 
+## [0.2.14] - 2026-11-28
+
+### Features
+
+- Added automatic detection of local Blu-ray and DVD ISO images. Soia opens the longest title when you open a supported image.
+- Added an Audio Effects panel with Movies, Music, and Gaming presets and controls for surround, ambience, clarity, bass boost, and dynamic boost. Effects can be set for individual media during the session or saved globally. They require decoded PCM audio.
+- Added a Preferred Video Codec setting for yt-dlp with Auto, H.264, H.265, AV1, and VP9 options.
+- Added a configurable range for the audio and subtitle delay sliders in Settings > General.
+- The browser-based Remote Controller now remembers whether it was enabled across app restarts.
+
+### Improvements
+
+- Playlist entries load on demand. Cached pages and fewer duplicate refreshes keep large playlists responsive.
+- DLNA and SMB discovery now run in parallel and retain results from either scan. DLNA browsing refreshes stale endpoints.
+- WebDAV browsing reuses connections, combines duplicate directory requests, and preserves escaped filenames. Soia rechecks certificate trust before playing from unpinned HTTPS WebDAV servers.
+- Improved player header contrast, including the cast button, over video and in light mode.
+
+### Fixes
+
+- Restore each video's selected audio and subtitle tracks when reopened, including previously selected external tracks.
+- Show more specific playback and yt-dlp errors on the desktop and in the Remote Controller, with a retry option in the desktop player when applicable. Older requests no longer replace the current media selection or clear its loading indicator when switching media quickly.
+- Fixed Chromecast and DLNA autoplay across receiver transitions. Soia checks the current receiver state before advancing and respects manual stops.
+- Resume interrupted HTTP stream reads when possible and validate parallel byte ranges against the same media version.
+- Keep playlist entries, counts, and revisions consistent during concurrent updates. Reduce database contention by keeping writes out of read operations and removing redundant playlist indexes.
+- Make database upgrades and JSON writes atomic, preserve damaged settings files, and allow interrupted legacy playlist imports to be retried.
+- Factory reset now clears user playlists and playback preferences and recreates an empty Favorites playlist while preserving installation identity.
+- Keep the playback speed lock in sync with audio passthrough in macOS Picture-in-Picture.
+
 ## [0.2.13] - 2026-10-18
 
 ### Features

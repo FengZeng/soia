@@ -19,18 +19,24 @@ You can also go to System Settings > Privacy & Security and click "Open Anyway" 
 
 The app is open-source and its code is publicly available for anyone to inspect.
 
-## [0.2.13] - 2026-10-18
+## [0.2.14] - 2026-11-28
 
 ### Highlights
 
-* **Add network sources from the Remote Controller**
-  Create WebDAV, SMB, and HTTP DLNA connections directly from the browser-based Remote Controller, without returning to the desktop app.
+* **Play local Blu-ray and DVD ISO images**
+  Open or drop an ISO image into Soia to detect the disc type and play its longest title.
 
-* **Safer local HTTPS WebDAV connections**
-  Soia can now trust and pin private or self-signed certificates from local HTTPS WebDAV servers. A saved connection continues to require the same certificate, protecting it from unexpected certificate changes.
+* **Tune your audio with presets and custom effects**
+  Choose a Movies, Music, or Gaming preset, or adjust Surround, Ambience, Clarity, Bass Boost, and Dynamic Boost in the Audio Effects panel. Use the Global switch to save your settings for all media. Audio effects require decoded PCM output.
 
-* **Easier network address entry**
-  WebDAV and HTTP DLNA addresses no longer require an explicit URL scheme. Addresses such as `nas.local:5244/dav` are automatically treated as HTTP URLs.
+* **Keep your playback preferences**
+  Soia restores the audio and subtitle tracks you selected for each video. You can also set the audio and subtitle delay slider range and choose a preferred video codec for yt-dlp.
 
-* **Playback and settings cleanup** ([#33](https://github.com/FengZeng/soia/issues/33))
-  Fixed automatic audio track selection after playback stops, and removed the community link from Settings > About.
+* **Get clearer playback errors**
+  The desktop player and browser-based Remote Controller offer more specific messages when media fails to open. When Retry is available, you can try opening the media again from the desktop error message.
+
+* **Cast with more reliable autoplay**
+  Chromecast and DLNA sessions advance more reliably when a video ends and respect manual stops on the receiver.
+
+* **Browse playlists and network sources faster**
+  Playlists load entries as needed, DLNA and SMB devices are discovered in parallel, and WebDAV directory browsing reuses connections. Interrupted HTTP streams can resume when the server supports it.
