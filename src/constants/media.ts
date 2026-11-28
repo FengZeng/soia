@@ -1,6 +1,6 @@
 import mediaExtensions from "./mediaExtensions.json";
 
-type MediaExtensionKind = "video" | "audio" | "image";
+type MediaExtensionKind = "video" | "audio" | "image" | "disc";
 type MediaExtensionEntry = {
     ext: string;
     kind: MediaExtensionKind;

@@ -5,15 +5,13 @@ const MEDIA_EXTENSION_SET = new Set(
 );
 
 function extractPathExtension(path: string): string | null {
-    const cleanPath = path.trim().split(/[?#]/, 1)[0];
-    if (!cleanPath) return null;
-    const lastDotIndex = cleanPath.lastIndexOf(".");
+    const lastDotIndex = path.lastIndexOf(".");
     const lastSeparatorIndex = Math.max(
-        cleanPath.lastIndexOf("/"),
-        cleanPath.lastIndexOf("\\"),
+        path.lastIndexOf("/"),
+        path.lastIndexOf("\\"),
     );
     if (lastDotIndex <= lastSeparatorIndex) return null;
-    return cleanPath.slice(lastDotIndex + 1).toLowerCase();
+    return path.slice(lastDotIndex + 1).toLowerCase();
 }
 
 export function filterDroppedMediaPaths(paths: string[]): string[] {

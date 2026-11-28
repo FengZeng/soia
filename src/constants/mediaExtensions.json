@@ -15,6 +15,7 @@
   { "ext": "ts", "kind": "video" },
   { "ext": "mts", "kind": "video" },
   { "ext": "m2ts", "kind": "video" },
+  { "ext": "iso", "kind": "disc" },
   { "ext": "ogv", "kind": "video" },
   { "ext": "rm", "kind": "video" },
   { "ext": "rmvb", "kind": "video" },

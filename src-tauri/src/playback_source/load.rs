@@ -39,6 +39,27 @@ fn local_file_path(source: &str) -> Option<PathBuf> {
     Some(PathBuf::from(source))
 }
 
+fn local_iso_path(source: &str) -> Option<PathBuf> {
+    let path = if let Some(relative) = source.trim().strip_prefix("~/") {
+        // Match mpv's home-directory lookup for paths typed in the address bar.
+        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+        PathBuf::from(home).join(relative)
+    } else {
+        local_file_path(source)?
+    };
+    path.extension()?.eq_ignore_ascii_case("iso").then_some(path)
+}
+
+fn disc_image_playback_url(path: &Path) -> Option<String> {
+    if !path.is_file() {
+        return None;
+    }
+    let path = path.to_str()?;
+    let protocol = crate::mpv::disc_image_protocol(path)?;
+    // mpv reads the device path verbatim after the title separator.
+    Some(format!("{protocol}://longest/{path}"))
+}
+
 fn check_local_file_presence(source: &str) -> Result<(), String> {
     let Some(path) = local_file_path(source) else {
         return Ok(());
@@ -193,7 +214,16 @@ pub(crate) async fn prepare(
 ) -> Result<PreparedPlaybackSource, String> {
     match source {
         ResolvedPlaybackSourceResult::Local { file_path, .. } => {
-            Ok(prepare_direct_source(app, file_path, resolution_error).await)
+            let disc_url = match local_iso_path(&file_path) {
+                Some(path) => {
+                    tauri::async_runtime::spawn_blocking(move || disc_image_playback_url(&path))
+                        .await
+                        .ok()
+                        .flatten()
+                }
+                None => None,
+            };
+            Ok(prepare_direct_source(app, disc_url.unwrap_or(file_path), resolution_error).await)
         }
         ResolvedPlaybackSourceResult::Webdav {
             connection_id,
@@ -214,7 +244,10 @@ pub(crate) async fn prepare(
 
 #[cfg(test)]
 mod tests {
-    use super::{check_local_file_presence, local_file_path, network_title, prepare_direct_source_result, source_failure_hint};
+    use super::{
+        check_local_file_presence, disc_image_playback_url, local_file_path, local_iso_path,
+        network_title, prepare_direct_source_result, source_failure_hint,
+    };
     use std::path::PathBuf;
 
     struct TempMediaDirectory {
@@ -294,6 +327,35 @@ mod tests {
             check_local_file_presence(&uppercase_scheme),
             Err("File not found. The file may have been moved or deleted.".to_string()),
         );
+    }
+
+    #[test]
+    fn probes_only_local_iso_paths() {
+        let directory = TempMediaDirectory::new();
+        let path = directory.path.join("影片 100% #1.ISO");
+        let file_url = url::Url::from_file_path(&path).unwrap();
+        assert_eq!(local_iso_path(path.to_str().unwrap()), Some(path.clone()));
+        assert_eq!(local_iso_path(file_url.as_str()), Some(path));
+        assert_eq!(local_iso_path("./movie.iso"), Some(PathBuf::from("./movie.iso")));
+        for source in [
+            "movie.mkv",
+            "https://example.invalid/movie.iso",
+            "smb://example.invalid/share/movie.iso",
+            "bluray://longest/movie.iso",
+            "dvd://longest/movie.iso",
+            "~~/movie.iso",
+        ] {
+            assert_eq!(local_iso_path(source), None, "{source}");
+        }
+    }
+
+    #[test]
+    fn leaves_unrecognized_iso_on_the_normal_playback_path() {
+        let directory = TempMediaDirectory::new();
+        let path = directory.path.join("data.iso");
+        assert!(disc_image_playback_url(&path).is_none());
+        std::fs::write(&path, b"not a video disc image").unwrap();
+        assert!(disc_image_playback_url(&path).is_none());
     }
 
     #[test]

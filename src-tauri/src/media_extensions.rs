@@ -41,7 +41,10 @@ pub(crate) fn media_association_extensions() -> &'static [String] {
             match serde_json::from_str::<Vec<MediaExtensionEntry>>(MEDIA_EXTENSIONS_JSON) {
                 Ok(values) => values
                     .into_iter()
-                    .filter(|value| !value.kind.eq_ignore_ascii_case("image"))
+                    .filter(|value| {
+                        !value.kind.eq_ignore_ascii_case("image")
+                            && !value.kind.eq_ignore_ascii_case("disc")
+                    })
                     .map(|value| value.ext.trim().to_ascii_lowercase())
                     .filter(|value| !value.is_empty())
                     .collect(),

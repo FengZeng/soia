@@ -1,3 +1,4 @@
+mod disc_image;
 mod event_loop;
 mod external_tracks;
 mod ffi;
@@ -7,6 +8,7 @@ mod series_match;
 mod stream_https;
 mod ytdlp;
 
+pub(crate) use disc_image::disc_image_protocol;
 #[cfg(target_os = "macos")]
 pub(crate) use ffi::SoiaUtils;
 pub(crate) use handle::MpvHandle;

@@ -27,7 +27,7 @@ function writeUtf8(filePath, content) {
 }
 
 function normalizeExtensions(value, options = {}) {
-  const { allowEmpty = false, excludeImageKind = false } = options;
+  const { allowEmpty = false, forFileAssociations = false } = options;
   if (!Array.isArray(value)) {
     throw new Error("mediaExtensions.json must be a JSON array");
   }
@@ -49,7 +49,7 @@ function normalizeExtensions(value, options = {}) {
       );
     }
 
-    if (excludeImageKind && kind === "image") {
+    if (forFileAssociations && (kind === "image" || kind === "disc")) {
       continue;
     }
 
@@ -91,7 +91,7 @@ function ensureRuntimeBase(config) {
 
 function main() {
   const sourceExtensions = normalizeExtensions(JSON.parse(readUtf8(sourcePath)), {
-    excludeImageKind: true,
+    forFileAssociations: true,
   });
   const targetPath = selectTargetConfigPath();
   const targetLabel = path.relative(root, targetPath).replaceAll("\\", "/");
