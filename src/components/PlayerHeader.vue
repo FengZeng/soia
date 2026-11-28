@@ -1231,6 +1231,26 @@ watch(
     pointer-events: auto;
 }
 
+.video-mode .top-bar {
+    color: #fff;
+}
+
+.video-mode .top-bar::before {
+    content: "";
+    position: absolute;
+    inset: 0 0 -24px;
+    z-index: -1;
+    pointer-events: none;
+    background: linear-gradient(
+        rgba(0, 0, 0, 0.7),
+        rgba(0, 0, 0, 0.4) 25%,
+        rgba(0, 0, 0, 0.18) 50%,
+        rgba(0, 0, 0, 0.05) 75%,
+        rgba(0, 0, 0, 0.01) 90%,
+        transparent
+    );
+}
+
 .top-bar--compact {
     --top-bar-row-min-height: 28px;
     --top-bar-row-gap: 6px;
@@ -1707,20 +1727,23 @@ watch(
     margin-right: 6px;
 }
 
-:root[data-theme="light"] .top-bar__action,
-:root[data-theme="light"] .top-bar__info,
-:root[data-theme="light"] .top-bar__playlist {
+:root[data-theme="light"] .soia-container:not(.video-mode) .top-bar__action,
+:root[data-theme="light"] .soia-container:not(.video-mode) .top-bar__info,
+:root[data-theme="light"] .soia-container:not(.video-mode) .top-bar__playlist,
+:root[data-theme="light"] .soia-container:not(.video-mode) .top-bar :deep(.cast-popover__trigger) {
     color: rgba(28, 38, 52, 0.9);
 }
 
-:root[data-theme="light"] .top-bar__action:hover,
-:root[data-theme="light"] .top-bar__info:hover,
-:root[data-theme="light"] .top-bar__playlist:hover {
+:root[data-theme="light"] .soia-container:not(.video-mode) .top-bar__action:hover,
+:root[data-theme="light"] .soia-container:not(.video-mode) .top-bar__info:hover,
+:root[data-theme="light"] .soia-container:not(.video-mode) .top-bar__playlist:hover,
+:root[data-theme="light"] .soia-container:not(.video-mode) .top-bar :deep(.cast-popover__trigger:hover) {
     color: rgba(18, 28, 40, 1);
 }
 
-:root[data-theme="light"] .top-bar__info--active,
-:root[data-theme="light"] .top-bar__playlist--active {
+:root[data-theme="light"] .soia-container:not(.video-mode) .top-bar__info--active,
+:root[data-theme="light"] .soia-container:not(.video-mode) .top-bar__playlist--active,
+:root[data-theme="light"] .soia-container:not(.video-mode) .top-bar :deep(.cast-popover__trigger--active) {
     color: #2f65c9;
 }
 

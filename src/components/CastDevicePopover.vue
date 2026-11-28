@@ -228,9 +228,6 @@ onUnmounted(() => {
 .cast-popover__hint { padding: 0 14px 11px; }
 .cast-popover__capability-hint { flex: 0 0 100%; margin: 0; padding: 0; color: rgba(255,220,150,.78); font-size: 10px; line-height: 1.4; }
 
-:global(:root[data-theme="light"]) .cast-popover__trigger { color: rgba(28,38,52,.9); }
-:global(:root[data-theme="light"]) .cast-popover__trigger:hover { color: rgba(18,28,40,1); }
-:global(:root[data-theme="light"]) .cast-popover__trigger--active { color: #2f65c9; }
 :global(:root[data-theme="light"]) .cast-popover__panel { border-color: rgba(30,46,63,.14); color: #263545; background: rgba(250,252,255,.9); box-shadow: 0 4px 12px rgba(26,42,58,.18); }
 :global(:root[data-theme="light"]) .cast-popover__header { border-color: rgba(30,46,63,.1); background: rgba(250,252,255,.96); }
 :global(:root[data-theme="light"]) .cast-popover__active { border-color: rgba(30,46,63,.1); }
