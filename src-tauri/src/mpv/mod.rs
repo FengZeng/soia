@@ -14,7 +14,6 @@ pub(crate) use ffi::SoiaUtils;
 pub(crate) use handle::MpvHandle;
 pub(crate) use ytdlp::{try_resolve as try_resolve_with_ytdlp, ResolvedMpvMedia};
 
-pub(crate) const USE_SMB_STREAM_PROXY: bool = true;
 pub(crate) const USE_WEBDAV_STREAM_PROXY: bool = true;
 
 pub(crate) fn register_stream_basic_auth(playback_url: &str, username: &str, password: &str) {
@@ -22,30 +21,14 @@ pub(crate) fn register_stream_basic_auth(playback_url: &str, username: &str, pas
     stream_https::register_basic_auth(playback_url, username, password);
 }
 
-pub(crate) fn prepare_network_stream_url(
-    protocol: &str,
+pub(crate) fn register_webdav_stream_credentials(
     url: &str,
     username: &str,
     password: &str,
     tls_certificate_der: Option<&str>,
-) -> Result<String, String> {
+) {
     crate::media_gateway::register_tls_certificate(url, tls_certificate_der);
-    let username = username.trim();
-    if username.is_empty() {
-        return Ok(url.to_string());
-    }
-
     register_stream_basic_auth(url, username, password);
-    let protocol = protocol.trim().to_ascii_lowercase();
-    if matches!(protocol.as_str(), "smb" | "samba") && !USE_SMB_STREAM_PROXY {
-        return crate::network::protocols::smb::playback_url_with_credentials(
-            url,
-            username,
-            password,
-        );
-    }
-
-    Ok(url.to_string())
 }
 
 pub(crate) fn rewrite_network_stream_url(protocol: &str, url: &str) -> Option<String> {
@@ -60,13 +43,7 @@ pub(crate) fn rewrite_network_stream_url(protocol: &str, url: &str) -> Option<St
                     .or_else(|| crate::media_gateway::create_loopback_http_media_url(url))
             }
         }
-        "smb" | "samba" => {
-            if USE_SMB_STREAM_PROXY {
-                crate::media_gateway::create_loopback_smb_media_url(url)
-            } else {
-                None
-            }
-        }
+        "smb" | "samba" => crate::media_gateway::create_loopback_smb_media_url(url),
         _ => crate::media_gateway::create_loopback_http_media_url(url)
             .or_else(|| crate::media_gateway::create_loopback_https_media_url(url))
             .or_else(|| crate::media_gateway::create_loopback_smb_media_url(url))

@@ -28,6 +28,14 @@ pub(crate) struct DiscoveredNetworkConnection {
     pub friendly_name: Option<String>,
     pub server: Option<String>,
     pub st: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub smb_aliases: Vec<DiscoveredSmbAlias>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub(crate) struct DiscoveredSmbAlias {
+    pub hostname: String,
+    pub usn: String,
 }
 
 #[derive(Deserialize)]

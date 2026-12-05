@@ -126,6 +126,7 @@ mod tests {
             base_url: "https://example.test/dav".into(),
             username: "user".into(),
             password: "password".into(),
+            smb_use_explicit_credentials: None,
             default_path: "/".into(),
             tls_certificate_der: None,
         }

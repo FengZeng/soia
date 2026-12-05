@@ -1,9 +1,10 @@
-import { computed, ref } from "vue";
+import { computed, ref, toRaw } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type { NetworkConnection } from "../types/network";
 
 const shouldUseMockConnections = import.meta.env.DEV;
+const mdnsSmbService = "_smb._tcp.local";
 
 const protocolIdPrefix = (protocol: string) => {
     const normalized = protocol.trim().toLowerCase();
@@ -17,8 +18,6 @@ const createConnectionId = (protocol = "webdav") =>
     `${protocolIdPrefix(protocol)}-${Date.now()}`;
 const createDlnaConnectionId = (usn: string, index: number) =>
     `dlna-${usn.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || index}`;
-const createSmbConnectionId = (usn: string, index: number) =>
-    `smb-${usn.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || index}`;
 
 const normalizeGeneratedConnectionIdForProtocol = (
     id: string,
@@ -39,12 +38,30 @@ type DiscoveredNetworkConnection = {
     friendlyName: string | null;
     server: string | null;
     st: string | null;
+    smbAliases?: Array<{ hostname: string; usn: string }>;
 };
 
 type NetworkDiscoveryFoundPayload = {
     scanId: string | null;
     connection: DiscoveredNetworkConnection;
 };
+
+type DiscoveryScan = {
+    id: string;
+    updatedIds: Set<string>;
+    deletedKeys: Set<string>;
+    deletedSmbAliases: Map<string, Set<string>>;
+};
+
+type SmbAlias = { hostnameKey: string; usn: string };
+
+type SmbDiscoverySnapshot = {
+    endpoints: Set<string>;
+    aliasesByAddress: Map<string, SmbAlias[]>;
+    addressByHostname: Map<string, string | null>;
+};
+
+const smbAliasIdentity = ({ hostnameKey, usn }: SmbAlias) => `${hostnameKey}/${usn}`;
 
 const hostFromLocation = (location: string) => {
     try {
@@ -53,6 +70,88 @@ const hostFromLocation = (location: string) => {
     } catch {
         return null;
     }
+};
+
+const parseSmbRootEndpoint = (location: string) => {
+    try {
+        const url = new URL(location.trim());
+        const host = url.hostname.toLowerCase().replace(/\.$/, "");
+        if (
+            url.protocol !== "smb:" || !host || url.search || url.hash ||
+            (url.pathname && url.pathname !== "/")
+        ) {
+            return null;
+        }
+        return { host, port: url.port || "445" };
+    } catch {
+        return null;
+    }
+};
+
+const smbRootEndpoint = (location: string) => {
+    const endpoint = parseSmbRootEndpoint(location);
+    return endpoint ? `${endpoint.host}:${endpoint.port}` : null;
+};
+
+const isIpAddress = (host: string) =>
+    host.startsWith("[") ||
+    (/^\d{1,3}(\.\d{1,3}){3}$/.test(host) && host.split(".").every((part) => Number(part) <= 255));
+
+const normalizeSmbHostname = (hostname: string) => {
+    const host = hostname.trim().toLowerCase().replace(/\.$/, "");
+    if (!host || isIpAddress(host)) return null;
+    if (!host.split(".").every((label) => /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(label))) return null;
+    return host;
+};
+
+const verifiedSmbAliases = (connection: DiscoveredNetworkConnection): SmbAlias[] => {
+    const endpoint = parseSmbRootEndpoint(connection.location);
+    if (!endpoint || !isIpAddress(endpoint.host) || !connection.smbAliases) return [];
+    const aliases: SmbAlias[] = [];
+    for (const { hostname, usn } of connection.smbAliases) {
+        const host = normalizeSmbHostname(hostname);
+        const instance = usn.trim().toLowerCase();
+        if (host && instance) aliases.push({ hostnameKey: `smb:${host}:${endpoint.port}`, usn: instance });
+    }
+    return aliases;
+};
+
+const smbHostnameFallback = (connection: DiscoveredNetworkConnection): SmbAlias | undefined => {
+    if (connection.st !== mdnsSmbService || !connection.server || !connection.usn) return;
+    const endpoint = parseSmbRootEndpoint(connection.location);
+    const host = normalizeSmbHostname(connection.server);
+    if (!endpoint || !host || endpoint.host !== host) return;
+    return { hostnameKey: `smb:${host}:${endpoint.port}`, usn: connection.usn.trim().toLowerCase() };
+};
+
+const collectSmbDiscoverySnapshot = (devices: DiscoveredNetworkConnection[]): SmbDiscoverySnapshot => {
+    const endpoints = new Set<string>();
+    const aliasesByAddress = new Map<string, SmbAlias[]>();
+    const addressByHostname = new Map<string, string | null>();
+    for (const device of devices) {
+        if (protocolIdPrefix(device.protocol) !== "smb") continue;
+        const endpoint = smbRootEndpoint(device.location);
+        if (!endpoint) continue;
+        const key = `smb:${endpoint}`;
+        endpoints.add(key);
+        const aliases = verifiedSmbAliases(device);
+        if (!aliases.length) continue;
+        aliasesByAddress.set(key, aliases);
+        for (const { hostnameKey } of aliases) {
+            const existing = addressByHostname.get(hostnameKey);
+            // A hostname can identify multiple numeric endpoints. Keep those endpoints distinct.
+            addressByHostname.set(hostnameKey, existing === undefined || existing === key ? key : null);
+        }
+    }
+    return { endpoints, aliasesByAddress, addressByHostname };
+};
+
+const discoveryConnectionKey = (connection: NetworkConnection) => {
+    const protocol = protocolIdPrefix(connection.protocol);
+    const endpoint = protocol === "smb"
+        ? smbRootEndpoint(connection.baseUrl)
+        : connection.baseUrl.trim();
+    return endpoint ? `${protocol}:${endpoint}` : null;
 };
 
 const toConnectionFromDiscovery = (
@@ -77,9 +176,11 @@ const toConnectionFromDiscovery = (
         };
     }
     if (protocol === "smb" || protocol === "samba") {
+        const endpoint = smbRootEndpoint(connection.location);
+        if (!endpoint) return null;
         const host = hostFromLocation(connection.location);
         return {
-            id: createSmbConnectionId(connection.usn || connection.location, index),
+            id: `smb-endpoint-${endpoint}`,
             label:
                 connection.friendlyName?.trim() ||
                 host ||
@@ -98,6 +199,17 @@ const toConnectionFromDiscovery = (
 const cloneConnection = (connection: NetworkConnection): NetworkConnection => ({
     ...connection,
 });
+
+const matchesDiscoverySnapshot = (connection: NetworkConnection, snapshot: NetworkConnection) =>
+    connection.id === snapshot.id &&
+    connection.label === snapshot.label &&
+    connection.protocol === snapshot.protocol &&
+    connection.baseUrl === snapshot.baseUrl &&
+    connection.username === snapshot.username &&
+    connection.password === snapshot.password &&
+    connection.defaultPath === snapshot.defaultPath &&
+    connection.tlsCertificateDer === snapshot.tlsCertificateDer &&
+    connection.smbUseExplicitCredentials === snapshot.smbUseExplicitCredentials;
 
 const mockSeedConnections: NetworkConnection[] = [
     {
@@ -190,7 +302,17 @@ const createDraftConnection = (protocol = "webdav"): NetworkConnection => ({
 export const useNetworkConnections = () => {
     const connections = ref<NetworkConnection[]>([]);
     const selectedConnectionId = ref("");
-    const activeDiscoveryScanId = ref<string | null>(null);
+    const discoveryOrigins = new WeakMap<NetworkConnection, {
+        snapshot: NetworkConnection;
+        usn: string | null;
+        smbAliases: SmbAlias[];
+    }>();
+    const savingConnections = new WeakMap<NetworkConnection, number>();
+    // Keep unresolved previews until a final snapshot can confirm or retire them, even if a scan fails.
+    const provisionalSmbRows = new Map<string, { key: string; aliases: SmbAlias[] }>();
+    let savedConnectionIds = new Set<string>();
+    let activeDiscoveryScan: DiscoveryScan | null = null;
+    let editingConnectionId: string | null = null;
     let discoveryEventUnlisten: UnlistenFn | null = null;
     let discoveryEventListenPromise: Promise<void> | null = null;
 
@@ -215,39 +337,174 @@ export const useNetworkConnections = () => {
         selectedConnectionId.value = connections.value[0]?.id ?? "";
     };
 
+    const unmodifiedDiscovery = (connection: NetworkConnection) => {
+        const raw = toRaw(connection);
+        if (connection.id === editingConnectionId || savingConnections.has(raw)) return null;
+        const origin = discoveryOrigins.get(raw);
+        return origin && matchesDiscoverySnapshot(connection, origin.snapshot) ? origin : null;
+    };
+
+    const setEditingConnectionId = (id: string | null) => {
+        editingConnectionId = id;
+    };
+
+    const removeDiscoveryRows = (
+        rows: NetworkConnection[],
+        scan: DiscoveryScan,
+        replacement?: NetworkConnection,
+    ) => {
+        if (!rows.length) return;
+        const removedIds = new Set(rows.map((row) => row.id));
+        for (const id of removedIds) {
+            scan.updatedIds.delete(id);
+            provisionalSmbRows.delete(id);
+        }
+        connections.value = connections.value.filter((row) => !removedIds.has(row.id));
+        if (replacement && removedIds.has(selectedConnectionId.value)) {
+            selectedConnectionId.value = replacement.id;
+        }
+        ensureSelection();
+    };
+
+    const rememberDeletedSmbAliases = (scan: DiscoveryScan, key: string, aliases: SmbAlias[]) => {
+        for (const alias of aliases) {
+            const identity = smbAliasIdentity(alias);
+            const previous = scan.deletedSmbAliases.get(identity);
+            if (previous) previous.add(key);
+            else scan.deletedSmbAliases.set(identity, new Set([key]));
+        }
+    };
+
     const mergeDiscoveredConnection = (
         discoveredConnection: DiscoveredNetworkConnection,
-        index: number,
+        scan: DiscoveryScan,
+        finalSmb?: SmbDiscoverySnapshot,
     ) => {
-        const mapped = toConnectionFromDiscovery(discoveredConnection, index);
-        if (!mapped) return false;
-        const mappedBaseUrl = mapped.baseUrl.trim();
-        if (!mappedBaseUrl) return false;
+        const mapped = toConnectionFromDiscovery(discoveredConnection, connections.value.length);
+        if (!mapped) return;
+        const key = discoveryConnectionKey(mapped);
+        if (!key) return;
 
-        const existing = connections.value.find((connection) => {
-            const existingBaseUrl = connection.baseUrl.trim();
-            return connection.id === mapped.id || existingBaseUrl === mappedBaseUrl;
+        const isSmb = mapped.protocol === "smb";
+        const fallback = isSmb ? smbHostnameFallback(discoveredConnection) : undefined;
+        // A proven hostname alias is handled with its numeric result so it cannot overwrite it.
+        if (isSmb && finalSmb?.addressByHostname.get(key)) return;
+        const verifiedAliases = isSmb ? finalSmb?.aliasesByAddress.get(key) ?? [] : [];
+        const uniqueAliases = verifiedAliases.filter((alias) => finalSmb?.addressByHostname.get(alias.hostnameKey) === key);
+        const matchingKeys = new Set([key, ...uniqueAliases.map((alias) => alias.hostnameKey)]);
+        const matches = connections.value.filter((row) => matchingKeys.has(discoveryConnectionKey(row) ?? ""));
+        const deletedEndpoint = [...matchingKeys].some((match) => scan.deletedKeys.has(match));
+        const deletedFallback = fallback && scan.deletedSmbAliases.has(smbAliasIdentity(fallback));
+        const deletedReplacement = uniqueAliases.some((alias) => {
+            const deletedKeys = scan.deletedSmbAliases.get(smbAliasIdentity(alias));
+            return deletedKeys && [...deletedKeys].some((deletedKey) => !finalSmb?.endpoints.has(deletedKey));
         });
-        if (existing) {
-            let changed = false;
-            if (existing.baseUrl !== mapped.baseUrl) {
-                existing.baseUrl = mapped.baseUrl;
-                changed = true;
+        if (deletedEndpoint || deletedFallback || deletedReplacement) {
+            if (isSmb && scan.deletedKeys.has(key)) {
+                rememberDeletedSmbAliases(scan, key, verifiedSmbAliases(discoveredConnection));
             }
-            if (existing.label !== mapped.label) {
-                existing.label = mapped.label;
-                changed = true;
-            }
-            if (existing.protocol !== mapped.protocol) {
-                existing.protocol = mapped.protocol;
-                changed = true;
-            }
-            return changed;
+            removeDiscoveryRows(matches.filter(unmodifiedDiscovery), scan);
+            return;
         }
 
+        let continuations: NetworkConnection[] = [];
+        if (finalSmb && (uniqueAliases.length || (fallback && !finalSmb.addressByHostname.has(key)))) {
+            const identities = new Set((fallback ? [fallback] : uniqueAliases).map(smbAliasIdentity));
+            continuations = connections.value.filter((row) => {
+                const rowKey = discoveryConnectionKey(row);
+                if (!rowKey || matchingKeys.has(rowKey) || finalSmb.endpoints.has(rowKey)) return false;
+                if (fallback) {
+                    const previous = parseSmbRootEndpoint(row.baseUrl);
+                    if (!previous || !isIpAddress(previous.host)) return false;
+                }
+                return unmodifiedDiscovery(row)?.smbAliases.some((alias) => identities.has(smbAliasIdentity(alias)));
+            });
+            // A hostname-only reply cannot choose between several previously observed addresses.
+            if (fallback && continuations.length > 1) continuations = [];
+        }
+        const continuation = continuations.find((row) => row.id === selectedConnectionId.value) ?? continuations[0];
+        let existing: NetworkConnection | undefined =
+            matches.find((connection) => !unmodifiedDiscovery(connection)) ?? continuation ?? matches[0];
+        if (!existing && mapped.protocol === "http-dlna" && discoveredConnection.usn) {
+            existing = connections.value.find((connection) => {
+                const origin = discoveryOrigins.get(toRaw(connection));
+                return origin?.snapshot.protocol === mapped.protocol &&
+                    origin.usn === discoveredConnection.usn;
+            });
+        }
+        const rememberLiveSmb = (row: NetworkConnection) => {
+            if (finalSmb || !isSmb) return;
+            const aliases = verifiedSmbAliases(discoveredConnection);
+            const previous = provisionalSmbRows.get(row.id);
+            provisionalSmbRows.set(row.id, {
+                key,
+                aliases: !aliases.length && previous?.key === key ? previous.aliases : aliases,
+            });
+        };
+        if (existing) {
+            const origin = unmodifiedDiscovery(existing);
+            const duplicates = [...matches, ...continuations].filter((row) => row !== existing && unmodifiedDiscovery(row));
+            removeDiscoveryRows(duplicates, scan, existing);
+            if (!origin) return;
+            if (verifiedAliases.length) origin.smbAliases = verifiedAliases;
+            const existingKey = discoveryConnectionKey(existing);
+            const replaceSmbEndpoint = finalSmb && existingKey !== key;
+            const baseUrl = !isSmb || replaceSmbEndpoint
+                ? mapped.baseUrl
+                : existing.baseUrl;
+            const changed = existing.baseUrl !== baseUrl || existing.label !== mapped.label;
+            if (changed) {
+                existing.baseUrl = baseUrl;
+                existing.label = mapped.label;
+                origin.snapshot = cloneConnection(existing);
+            }
+            rememberLiveSmb(existing);
+            return changed ? existing.id : undefined;
+        }
+
+        const baseId = mapped.id;
+        const usedIds = new Set(connections.value.map((connection) => connection.id));
+        for (let suffix = 2; usedIds.has(mapped.id); suffix += 1) {
+            mapped.id = `${baseId}-${suffix}`;
+        }
+        discoveryOrigins.set(mapped, { snapshot: cloneConnection(mapped), usn: discoveredConnection.usn, smbAliases: verifiedAliases });
+        rememberLiveSmb(mapped);
         connections.value = [...connections.value, mapped];
         ensureSelection();
-        return true;
+        return mapped.id;
+    };
+
+    const reconcileFinalDiscovery = (devices: DiscoveredNetworkConnection[], scan: DiscoveryScan) => {
+        const smb = collectSmbDiscoverySnapshot(devices);
+        for (const device of devices) {
+            const id = mergeDiscoveredConnection(device, scan, smb);
+            if (id) scan.updatedIds.add(id);
+        }
+
+        // Final discovery can omit an earlier live result, including one from a superseded scan.
+        const staleRows = connections.value.filter((row) => {
+            const liveKey = provisionalSmbRows.get(row.id)?.key;
+            return liveKey && !smb.endpoints.has(liveKey) &&
+                discoveryConnectionKey(row) === liveKey && unmodifiedDiscovery(row);
+        });
+        const staleSelection = staleRows.find((row) => row.id === selectedConnectionId.value);
+        const replacementAliases = staleSelection
+            ? provisionalSmbRows.get(staleSelection.id)?.aliases ?? []
+            : [];
+        const replacementKeys = new Set(replacementAliases.flatMap(({ hostnameKey }) => {
+            const address = smb.addressByHostname.get(hostnameKey);
+            return address ? [address, hostnameKey] : [];
+        }));
+        const replacement = connections.value.find((row) => replacementKeys.has(discoveryConnectionKey(row) ?? ""));
+        removeDiscoveryRows(staleRows, scan, replacement);
+
+        const rows = new Map(connections.value.map((row) => [row.id, row]));
+        for (const [id, preview] of provisionalSmbRows) {
+            const row = rows.get(id);
+            if (!row || discoveryConnectionKey(row) !== preview.key || smb.endpoints.has(preview.key)) {
+                provisionalSmbRows.delete(id);
+            }
+        }
     };
 
     const ensureDiscoveryEventListener = async () => {
@@ -260,16 +517,13 @@ export const useNetworkConnections = () => {
         discoveryEventListenPromise = listen<NetworkDiscoveryFoundPayload>(
             "network-discovery-found",
             (event) => {
-                if (
-                    event.payload.scanId &&
-                    event.payload.scanId !== activeDiscoveryScanId.value
-                ) {
-                    return;
-                }
-                mergeDiscoveredConnection(
+                const scan = activeDiscoveryScan;
+                if (!scan || event.payload.scanId !== scan.id) return;
+                const connectionId = mergeDiscoveredConnection(
                     event.payload.connection,
-                    connections.value.length,
+                    scan,
                 );
+                if (connectionId) scan.updatedIds.add(connectionId);
             },
         ).then((unlisten) => {
             discoveryEventUnlisten = unlisten;
@@ -282,6 +536,7 @@ export const useNetworkConnections = () => {
         const loaded = await invoke<NetworkConnection[]>(
             "list_network_connections",
         );
+        savedConnectionIds = new Set(loaded.map((connection) => connection.id));
         connections.value =
             loaded.length > 0
                 ? loaded
@@ -297,70 +552,101 @@ export const useNetworkConnections = () => {
         selectedConnectionId.value = connection.id;
     };
 
-    const saveSelectedConnection = async () => {
+    const applySavedConnections = (saved: NetworkConnection[], removedId?: string) => {
+        const savedById = new Map(saved.map((connection) => [connection.id, connection]));
+        const retained: NetworkConnection[] = [];
+        for (const connection of connections.value) {
+            const replacement = savedById.get(connection.id);
+            if (replacement) {
+                retained.push(replacement);
+                savedById.delete(connection.id);
+            } else if (connection.id !== removedId && !savedConnectionIds.has(connection.id)) {
+                retained.push(connection);
+            }
+        }
+        savedConnectionIds = new Set(saved.map((connection) => connection.id));
+        connections.value = [...retained, ...savedById.values()];
+        ensureSelection();
+    };
+
+    const saveSelectedConnection = async (updated?: NetworkConnection) => {
         const connection = selectedConnection.value;
         if (!connection) return;
-        const oldId = connection.id;
-        connection.id = normalizeGeneratedConnectionIdForProtocol(
-            connection.id,
-            connection.protocol,
-        );
-        let saved = await invoke<NetworkConnection[]>("save_network_connection", {
-            connection,
-        });
-        if (oldId !== connection.id) {
-            saved = await invoke<NetworkConnection[]>("delete_network_connection", {
-                connectionId: oldId,
+        const raw = toRaw(connection);
+        savingConnections.set(raw, (savingConnections.get(raw) ?? 0) + 1);
+        try {
+            const draft = updated ?? connection;
+            const generatedId = normalizeGeneratedConnectionIdForProtocol(connection.id, draft.protocol);
+            const sameSavedProtocol = savedConnectionIds.has(connection.id) &&
+                protocolIdPrefix(connection.protocol) === protocolIdPrefix(draft.protocol);
+            const id = sameSavedProtocol || savedConnectionIds.has(generatedId) ? connection.id : generatedId;
+            let saved = await invoke<NetworkConnection[]>("save_network_connection", {
+                connection: { ...draft, id },
             });
-            selectedConnectionId.value = connection.id;
+            if (connection.id !== id) {
+                saved = await invoke<NetworkConnection[]>("delete_network_connection", {
+                    connectionId: connection.id,
+                });
+                if (selectedConnectionId.value === connection.id) selectedConnectionId.value = id;
+            }
+            discoveryOrigins.delete(raw);
+            provisionalSmbRows.delete(connection.id);
+            applySavedConnections(saved, connection.id === id ? undefined : connection.id);
+        } finally {
+            const remaining = (savingConnections.get(raw) ?? 1) - 1;
+            if (remaining) savingConnections.set(raw, remaining);
+            else savingConnections.delete(raw);
         }
-        connections.value = saved;
-        ensureSelection();
     };
 
     const deleteSelectedConnection = async () => {
         const connection = selectedConnection.value;
         if (!connection) return;
+        const key = discoveryConnectionKey(connection);
+        const verifiedAliases = unmodifiedDiscovery(connection)?.smbAliases ?? [];
+        const preview = provisionalSmbRows.get(connection.id);
         const saved = await invoke<NetworkConnection[]>("delete_network_connection", {
             connectionId: connection.id,
         });
-        connections.value = saved;
-        ensureSelection();
+        if (key && activeDiscoveryScan) {
+            activeDiscoveryScan.deletedKeys.add(key);
+            const aliases = preview?.key === key ? [...verifiedAliases, ...preview.aliases] : verifiedAliases;
+            rememberDeletedSmbAliases(activeDiscoveryScan, key, aliases);
+        }
+        provisionalSmbRows.delete(connection.id);
+        applySavedConnections(saved, connection.id);
     };
 
     const discoverConnections = async () => {
+        const scan: DiscoveryScan = {
+            id: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+            updatedIds: new Set<string>(),
+            deletedKeys: new Set<string>(),
+            deletedSmbAliases: new Map(),
+        };
+        activeDiscoveryScan = scan;
         try {
             await ensureDiscoveryEventListener();
-            const scanId = `${Date.now()}-${Math.random()
-                .toString(36)
-                .slice(2)}`;
-            activeDiscoveryScanId.value = scanId;
+            if (activeDiscoveryScan !== scan) return 0;
             const discoveredConnections = await invoke<DiscoveredNetworkConnection[]>(
                 "discover_network_connections",
                 {
                     payload: {
                         protocol: "all",
-                        scanId,
+                        scanId: scan.id,
                     },
                 },
             );
-            if (!discoveredConnections.length) return 0;
-            let updatedCount = 0;
-            for (const discoveredConnection of discoveredConnections) {
-                if (
-                    mergeDiscoveredConnection(
-                        discoveredConnection,
-                        connections.value.length + updatedCount,
-                    )
-                ) {
-                    updatedCount += 1;
-                }
-            }
-            return updatedCount;
+            if (activeDiscoveryScan !== scan) return 0;
+            reconcileFinalDiscovery(discoveredConnections, scan);
+            return scan.updatedIds.size;
         } catch (error) {
+            if (activeDiscoveryScan !== scan) return 0;
             if (!shouldUseMockConnections) {
                 throw error;
             }
+        } finally {
+            if (activeDiscoveryScan === scan) activeDiscoveryScan = null;
         }
 
         const existingIds = new Set(
@@ -379,6 +665,7 @@ export const useNetworkConnections = () => {
         connections,
         selectedConnectionId,
         selectedConnection,
+        setEditingConnectionId,
         loadConnections,
         createConnection,
         saveSelectedConnection,

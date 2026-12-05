@@ -343,6 +343,7 @@ mod tests {
             base_url: base_url.to_string(),
             username: String::new(),
             password: String::new(),
+            smb_use_explicit_credentials: None,
             default_path: "/".to_string(),
             tls_certificate_der: None,
         }

@@ -19,8 +19,7 @@ pub(crate) enum CastMediaSource {
         basic_auth: Option<(String, String)>,
     },
     Smb {
-        url: String,
-        basic_auth: Option<(String, String)>,
+        open_url: String,
     },
     /// The experimental HLS/CMAF transport, retained for receivers which explicitly support it.
     HlsCmafStream {
@@ -84,20 +83,15 @@ impl CastMediaSource {
                     infer_http_mime(&url),
                 )
             }
-            Self::Smb { url, basic_auth } => {
-                if let Some((username, password)) = basic_auth {
-                    crate::media_gateway::register_basic_auth(&url, &username, &password);
-                }
-                (
-                    crate::media_gateway::create_cast_smb_media_url(
-                        app,
-                        cast_session_id,
-                        receiver_ip,
-                        &url,
-                    )?,
-                    None,
-                )
-            }
+            Self::Smb { open_url } => (
+                crate::media_gateway::create_cast_smb_media_url(
+                    app,
+                    cast_session_id,
+                    receiver_ip,
+                    &open_url,
+                )?,
+                None,
+            ),
             Self::HlsCmafStream {
                 video_url,
                 audio_url,
@@ -281,15 +275,19 @@ fn resolve_network_source(
         Some(protocol),
         file_path,
     )?;
-    crate::media_gateway::register_tls_certificate(
-        &url,
-        connection.tls_certificate_der.as_deref(),
-    );
-    let basic_auth = (!connection.username.trim().is_empty())
-        .then(|| (connection.username.trim().to_string(), connection.password));
     match protocol {
-        "webdav" => Ok(CastMediaSource::Http { url, basic_auth }),
-        "smb" => Ok(CastMediaSource::Smb { url, basic_auth }),
+        "webdav" => {
+            crate::media_gateway::register_tls_certificate(
+                &url,
+                connection.tls_certificate_der.as_deref(),
+            );
+            let basic_auth = (!connection.username.trim().is_empty())
+                .then(|| (connection.username.trim().to_string(), connection.password));
+            Ok(CastMediaSource::Http { url, basic_auth })
+        }
+        "smb" => Ok(CastMediaSource::Smb {
+            open_url: crate::network::protocols::smb::playback_open_url(&connection, &url)?,
+        }),
         _ => Err(format!("unsupported cast network protocol: {protocol}")),
     }
 }
@@ -313,8 +311,7 @@ fn classify_direct_source(value: &str) -> Result<CastMediaSource, String> {
                 basic_auth: None,
             }),
             "smb" => Ok(CastMediaSource::Smb {
-                url: url.to_string(),
-                basic_auth: None,
+                open_url: crate::network::protocols::smb::direct_cast_open_url(trimmed, &url),
             }),
             "file" => local_file_source(
                 url.to_file_path().map_err(|_| "invalid local file URL".to_string())?,
@@ -395,13 +392,44 @@ mod tests {
         ));
         assert!(matches!(
             classify_direct_source("smb://nas.example.test/media/video.mkv").unwrap(),
-            CastMediaSource::Smb { basic_auth: None, .. }
+            CastMediaSource::Smb { .. }
         ));
         let error = match classify_direct_source("/Movies/playlist.m3u8") {
             Err(error) => error,
             Ok(_) => panic!("local HLS must not be cast before child-resource authorization exists"),
         };
         assert!(error.contains("restricted child-resource authorization"));
+    }
+
+    #[test]
+    fn direct_smb_cast_keeps_its_own_url_credentials() {
+        for (url, expected) in [
+            (
+                "smb://WORKGROUP;fixture:secret@nas.test/share/file.mkv",
+                "smb://WORKGROUP;fixture:secret@nas.test/share/file.mkv",
+            ),
+            (
+                "smb://fixture:@nas.test/share/file.mkv",
+                "smb://fixture:@nas.test/share/file.mkv",
+            ),
+            (
+                "SMB://DO%3BMAIN;fix@ture:pa;ss@%25@nas.test/share/folder/../file.mkv",
+                "smb://DO%3BMAIN;fix%40ture:pa%3Bss%40%25@nas.test/share/file.mkv",
+            ),
+            (
+                "smb://fixture:raw%percent=value@nas.test/share/file.mkv",
+                "smb://fixture:raw%25percent%3Dvalue@nas.test/share/file.mkv",
+            ),
+            (
+                "smb://team%3Bfixture@nas.test/share/file.mkv",
+                "smb://team%3Bfixture@nas.test/share/file.mkv",
+            ),
+        ] {
+            assert!(matches!(
+                classify_direct_source(url).unwrap(),
+                CastMediaSource::Smb { open_url } if open_url == expected
+            ));
+        }
     }
 
     #[test]

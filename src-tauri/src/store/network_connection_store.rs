@@ -22,6 +22,8 @@ pub struct NetworkConnectionRecord {
     pub base_url: String,
     pub username: String,
     pub password: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smb_use_explicit_credentials: Option<bool>,
     pub default_path: String,
     #[serde(default)]
     pub tls_certificate_der: Option<String>,
@@ -59,6 +61,10 @@ fn normalize_connection(
     let is_dlna =
         protocol.eq_ignore_ascii_case("http-dlna") || protocol.eq_ignore_ascii_case("dlna");
     let is_http_based = is_dlna || protocol.eq_ignore_ascii_case("webdav");
+    let is_smb = crate::network::service::protocol_from_str(&protocol)
+        == Some(crate::network::service::BrowseProtocol::Smb);
+    let smb_use_explicit_credentials = connection.smb_use_explicit_credentials
+        .filter(|enabled| is_smb && *enabled);
     // Keep the stored URL parseable so browsing, playback and the connection list all agree,
     // even when the user typed `host:port/path` without a scheme.
     let base_url = if is_http_based {
@@ -92,6 +98,7 @@ fn normalize_connection(
         base_url,
         username: connection.username.trim().to_string(),
         password: connection.password.clone(),
+        smb_use_explicit_credentials,
         default_path,
         tls_certificate_der: connection
             .tls_certificate_der
@@ -122,8 +129,17 @@ pub fn save_network_connection(
     let mut connections: Vec<NetworkConnectionRecord> = json_io::read_json_or_default(&path)?;
 
     if let Some(index) = connections.iter().position(|item| item.id == normalized.id) {
-        if normalized.base_url == connections[index].base_url {
-            normalized.tls_certificate_der = connections[index].tls_certificate_der.clone();
+        let previous = &connections[index];
+        if normalized.base_url == previous.base_url {
+            normalized.tls_certificate_der = previous.tls_certificate_der.clone();
+        }
+        if previous.smb_use_explicit_credentials == Some(true)
+            && normalized.smb_use_explicit_credentials.is_none()
+            && crate::network::service::protocol_from_str(&normalized.protocol)
+                == Some(crate::network::service::BrowseProtocol::Smb)
+        {
+            // Older clients can update the connection without sending this SMB preference.
+            normalized.smb_use_explicit_credentials = Some(true);
         }
         connections[index] = normalized;
     } else {
@@ -203,6 +219,7 @@ mod tests {
             base_url: base_url.to_string(),
             username: String::new(),
             password: String::new(),
+            smb_use_explicit_credentials: None,
             default_path: "/".to_string(),
             tls_certificate_der: None,
         }
@@ -224,5 +241,30 @@ mod tests {
 
         let ftp = normalize_connection(&record("ftp", "ftp://nas:2121")).unwrap();
         assert_eq!(ftp.base_url, "ftp://nas:2121");
+    }
+
+    #[test]
+    fn saves_explicit_smb_credential_preference_without_altering_legacy_url() {
+        let mut smb = record("samba", "smb://fixture:legacy@nas/media/subdir");
+        let legacy = serde_json::to_value(&smb).unwrap();
+        assert!(legacy.get("smbUseExplicitCredentials").is_none());
+        assert_eq!(
+            serde_json::from_value::<NetworkConnectionRecord>(legacy)
+                .unwrap()
+                .smb_use_explicit_credentials,
+            None,
+        );
+
+        smb.smb_use_explicit_credentials = Some(true);
+        let normalized = normalize_connection(&smb).unwrap();
+        assert_eq!(normalized.base_url, smb.base_url);
+        let saved = serde_json::to_value(&normalized).unwrap();
+        assert_eq!(saved["smbUseExplicitCredentials"], serde_json::json!(true));
+        assert_eq!(
+            serde_json::from_value::<NetworkConnectionRecord>(saved)
+                .unwrap()
+                .smb_use_explicit_credentials,
+            Some(true),
+        );
     }
 }

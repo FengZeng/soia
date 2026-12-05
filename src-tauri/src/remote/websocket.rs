@@ -218,6 +218,7 @@ async fn handle_websocket_text(
                 base_url: request.base_url,
                 username: request.username,
                 password: request.password,
+                smb_use_explicit_credentials: None,
                 default_path: request.default_path,
                 tls_certificate_der: None,
             };

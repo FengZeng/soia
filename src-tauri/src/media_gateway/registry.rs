@@ -60,11 +60,14 @@ impl MediaSourceRegistry {
             .any(|entry| entry.backend.origin() == origin)
     }
 
-    pub(super) fn find_token_by_origin(&mut self, origin: &str) -> Option<String> {
+    pub(super) fn find_token_matching(
+        &mut self,
+        matches: impl Fn(&dyn MediaSourceBackend) -> bool,
+    ) -> Option<String> {
         let now = Instant::now();
         self.cleanup_if_due(now);
         for (token, entry) in self.entries.iter_mut() {
-            if entry.backend.origin() == origin {
+            if matches(entry.backend.as_ref()) {
                 entry.last_access = now;
                 return Some(token.clone());
             }

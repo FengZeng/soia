@@ -1,5 +1,5 @@
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
-import type { NetworkFileRow, NetworkPlayRequest } from "../types/network";
+import type { NetworkConnection, NetworkFileRow, NetworkPlayRequest } from "../types/network";
 import {
     NETWORK_START_AT_ROOT_SETTING_LABEL,
     SETTINGS_UPDATED_EVENT,
@@ -53,6 +53,7 @@ export const useNetworkPanel = () => {
         connections,
         selectedConnectionId,
         selectedConnection,
+        setEditingConnectionId,
         loadConnections,
         createConnection,
         saveSelectedConnection,
@@ -212,15 +213,16 @@ export const useNetworkPanel = () => {
         saveUiState();
     };
 
-    const onSaveConnection = async () => {
+    const onSaveConnection = async (updated?: NetworkConnection) => {
         try {
-            await saveSelectedConnection();
+            await saveSelectedConnection(updated);
             browser.errorMessage.value = "";
         } catch (error) {
             browser.errorMessage.value = toErrorMessage(
                 error,
                 "Failed to save connection",
             );
+            throw error;
         }
     };
 
@@ -333,6 +335,7 @@ export const useNetworkPanel = () => {
         networkConnections: connections,
         selectedConnection: selectedConnectionId,
         selectedConnectionConfig: selectedConnection,
+        setEditingConnectionId,
         networkEntries: browser.networkEntries,
         networkSortField: browser.sortField,
         networkSortDirection: browser.sortDirection,

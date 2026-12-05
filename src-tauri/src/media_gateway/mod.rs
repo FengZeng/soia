@@ -447,6 +447,10 @@ pub(crate) trait MediaSourceBackend: Send + Sync {
 
     fn origin(&self) -> &str;
 
+    fn matches_loopback_smb_source(&self, _origin: &str, _open_url: &str) -> bool {
+        false
+    }
+
     fn download_speed_meter(&self) -> &DownloadSpeedMeterHandle;
 
     fn shutdown(&self) {}
@@ -852,17 +856,19 @@ pub(crate) fn infer_media_mime(path: &Path) -> &'static str {
 }
 
 struct SmbMediaSourceBackend {
-    url: String,
+    origin: String,
     open_url: String,
+    allow_loopback_reuse: bool,
     file: Arc<Mutex<Option<crate::network::protocols::smb::SmbPlaybackFile>>>,
     download_speed_meter: DownloadSpeedMeterHandle,
 }
 
 impl SmbMediaSourceBackend {
-    fn new(url: String, open_url: String) -> Self {
+    fn new(origin: String, open_url: String, allow_loopback_reuse: bool) -> Self {
         Self {
-            url,
+            origin,
             open_url,
+            allow_loopback_reuse,
             file: Arc::new(Mutex::new(None)),
             download_speed_meter: Arc::new(Mutex::new(DownloadSpeedMeter::default())),
         }
@@ -920,7 +926,7 @@ impl SmbMediaSourceBackend {
             Err(first_error) => {
                 warn!(
                     "media gateway: SMB persistent read failed, reconnecting url={} offset={} length={} error={first_error}",
-                    redact_url(&self.url),
+                    redact_url(&self.origin),
                     offset,
                     length
                 );
@@ -957,7 +963,7 @@ impl SmbMediaSourceBackend {
             Err(first_error) => {
                 warn!(
                     "media gateway: SMB pipeline read failed, reconnecting url={} error={first_error}",
-                    redact_url(&self.url),
+                    redact_url(&self.origin),
                 );
                 self.clear_playback_file();
                 self.read_pipeline_once(requests).await
@@ -989,7 +995,7 @@ impl SmbMediaSourceBackend {
         method: &str,
         range: Option<&str>,
     ) -> Result<(), String> {
-        handle_smb_stream_source(self, stream, method, &self.url, range).await
+        handle_smb_stream_source(self, stream, method, &self.origin, range).await
     }
 }
 
@@ -999,7 +1005,11 @@ impl MediaSourceBackend for SmbMediaSourceBackend {
     }
 
     fn origin(&self) -> &str {
-        &self.url
+        &self.origin
+    }
+
+    fn matches_loopback_smb_source(&self, origin: &str, open_url: &str) -> bool {
+        self.allow_loopback_reuse && self.origin == origin && self.open_url == open_url
     }
 
     fn download_speed_meter(&self) -> &DownloadSpeedMeterHandle {
@@ -1792,34 +1802,33 @@ pub(crate) fn create_loopback_http_media_url(url: &str) -> Option<String> {
     Some(proxied)
 }
 
-pub(crate) fn create_loopback_smb_media_url(url: &str) -> Option<String> {
-    if !crate::mpv::USE_SMB_STREAM_PROXY {
-        return None;
+pub(crate) fn create_loopback_smb_media_url(open_url: &str) -> Option<String> {
+    let origin = smb_media_origin(open_url)?;
+    let base = LOOPBACK_MEDIA_BASE_URL.get()?;
+    let mut registry = media_source_registry().lock().ok()?;
+    let token = register_loopback_smb_source(&mut registry, origin, open_url);
+    Some(format!("{base}/stream/{token}"))
+}
+
+fn register_loopback_smb_source(
+    registry: &mut MediaSourceRegistry,
+    origin: String,
+    open_url: &str,
+) -> String {
+    let matching_token = registry.find_token_matching(|backend| {
+        backend.matches_loopback_smb_source(&origin, open_url)
+    });
+    if let Some(token) = matching_token {
+        debug!("media gateway: reused SMB backend url={}", redact_url(&origin));
+        return token;
     }
-    if !is_smb_url(url) {
-        return None;
-    }
-    // Reuse an existing backend for the same origin URL if available
-    if let Some(proxied) = loopback_media_url_for_existing_origin(url) {
-        info!("media gateway: reused SMB backend url={}", redact_url(url));
-        return Some(proxied);
-    }
-    let open_url = lookup_basic_auth(url)
-        .and_then(|(username, password)| {
-            crate::network::protocols::smb::playback_url_with_credentials(
-                url,
-                &username,
-                &password,
-            )
-            .ok()
-        })
-        .unwrap_or_else(|| url.to_string());
-    let proxied = create_loopback_media_url_for_source(Arc::new(SmbMediaSourceBackend::new(
-        url.to_string(),
-        open_url,
-    )))?;
-    info!("media gateway: rewrote SMB stream url={}", redact_url(url));
-    Some(proxied)
+    info!("media gateway: rewrote SMB stream url={}", redact_url(&origin));
+    let token = uuid::Uuid::now_v7().to_string();
+    registry.insert(
+        token.clone(),
+        Arc::new(SmbMediaSourceBackend::new(origin, open_url.to_string(), true)),
+    );
+    token
 }
 
 /// Registers an HTTP(S) source for one receiver and returns an opaque LAN URL. This endpoint is
@@ -1942,26 +1951,15 @@ pub(crate) fn create_cast_smb_media_url(
     app_handle: AppHandle,
     session_id: &str,
     receiver_ip: Ipv4Addr,
-    source_url: &str,
+    open_url: &str,
 ) -> Result<String, String> {
-    if !is_smb_url(source_url) {
-        return Err("cast media gateway only accepts SMB media sources".to_string());
-    }
-    let open_url = lookup_basic_auth(source_url)
-        .and_then(|(username, password)| {
-            crate::network::protocols::smb::playback_url_with_credentials(
-                source_url,
-                &username,
-                &password,
-            )
-            .ok()
-        })
-        .unwrap_or_else(|| source_url.to_string());
+    let origin = smb_media_origin(open_url)
+        .ok_or_else(|| "cast media gateway only accepts SMB media sources".to_string())?;
     create_cast_media_url_for_backend(
         app_handle,
         session_id,
         receiver_ip,
-        move |_| Arc::new(SmbMediaSourceBackend::new(source_url.to_string(), open_url)),
+        move |_| Arc::new(SmbMediaSourceBackend::new(origin, open_url.to_string(), false)),
     )
 }
 
@@ -2032,11 +2030,14 @@ fn is_https_url(raw: &str) -> bool {
     url.scheme() == "https"
 }
 
-fn is_smb_url(raw: &str) -> bool {
-    let Ok(url) = Url::parse(raw) else {
-        return false;
-    };
-    url.scheme().eq_ignore_ascii_case("smb")
+fn smb_media_origin(open_url: &str) -> Option<String> {
+    let mut url = Url::parse(open_url).ok()?;
+    if url.scheme() != "smb" {
+        return None;
+    }
+    url.set_password(None).ok()?;
+    url.set_username("").ok()?;
+    Some(url.to_string())
 }
 
 fn media_source_registry() -> &'static Mutex<MediaSourceRegistry> {
@@ -2234,12 +2235,6 @@ fn register_media_source(backend: Arc<dyn MediaSourceBackend>) -> Option<String>
     let token = uuid::Uuid::now_v7().to_string();
     media_source_registry().lock().ok()?.insert(token.clone(), backend);
     Some(token)
-}
-
-fn loopback_media_url_for_existing_origin(origin: &str) -> Option<String> {
-    let base = LOOPBACK_MEDIA_BASE_URL.get()?;
-    let token = media_source_registry().lock().ok()?.find_token_by_origin(origin)?;
-    Some(format!("{base}/stream/{token}"))
 }
 
 pub(crate) fn network_disc_device(url: &str) -> Option<(&'static str, &str)> {
@@ -3905,6 +3900,7 @@ mod tests {
         new_download_speed_meter, DownloadSpeedMeter, DownloadSpeedMeterHandle, DownloadSpeedRecorder,
         LocalFileMediaSourceBackend,
         MediaSourceBackend,
+        register_loopback_smb_source, smb_media_origin, SmbMediaSourceBackend,
         LOOPBACK_MEDIA_BASE_URL, PARALLEL_RANGE_CHUNK_BYTES, PARALLEL_RANGE_CONNECTIONS,
     };
     use super::lease::CastMediaLease;
@@ -4678,7 +4674,7 @@ mod tests {
 
         assert_eq!(
             registry
-                .find_token_by_origin("https://example.test/a.mp4")
+                .find_token_matching(|backend| backend.origin() == "https://example.test/a.mp4")
                 .as_deref(),
             Some("token-a")
         );
@@ -4688,5 +4684,43 @@ mod tests {
         registry.entries.get_mut("token-a").unwrap().last_access = now - MEDIA_SOURCE_IDLE_TIMEOUT - Duration::from_secs(1);
         registry.cleanup_idle(now);
         assert!(registry.get("token-a").is_none());
+    }
+
+    #[test]
+    fn loopback_smb_reuses_only_matching_credentials_and_excludes_cast_backends() {
+        let origin = "smb://nas.test/share/file.mkv";
+        let authenticated = "smb://fixture:secret@nas.test/share/file.mkv";
+        let mut registry = MediaSourceRegistry::new();
+        registry.insert(
+            "cast-token".to_string(),
+            Arc::new(SmbMediaSourceBackend::new(
+                origin.to_string(),
+                authenticated.to_string(),
+                false,
+            )),
+        );
+
+        let mut tokens = std::collections::HashSet::new();
+        for open_url in [
+            authenticated,
+            origin,
+            "smb://fixture:new-secret@nas.test/share/file.mkv",
+            "smb://other:secret@nas.test/share/file.mkv",
+            "smb://fixture:@nas.test/share/file.mkv",
+        ] {
+            let safe_origin = smb_media_origin(open_url).unwrap();
+            assert_eq!(safe_origin, origin);
+            let token = register_loopback_smb_source(&mut registry, safe_origin.clone(), open_url);
+            assert_ne!(token, "cast-token");
+            assert!(tokens.insert(token.clone()));
+            assert_eq!(registry.get(&token).unwrap().origin(), origin);
+            assert_eq!(
+                register_loopback_smb_source(&mut registry, safe_origin, open_url),
+                token,
+            );
+        }
+        for token in tokens {
+            assert!(registry.get(&token).is_some());
+        }
     }
 }

@@ -317,6 +317,7 @@ pub(crate) async fn discover_connections(
             friendly_name: item.friendly_name,
             server: item.server,
             st: Some(item.st),
+            smb_aliases: Vec::new(),
         };
         let result = dlna::discover_devices_with_callback(app, deadline, |item| {
             emit_discovered_connection(app, scan_id, to_connection(item));
@@ -335,6 +336,7 @@ pub(crate) async fn discover_connections(
             friendly_name: item.friendly_name,
             server: item.server,
             st: Some(item.service_type),
+            smb_aliases: item.smb_aliases,
         };
         let result = smb::discover_devices_with_callback(deadline, |item| {
             emit_discovered_connection(app, scan_id, to_connection(item));
@@ -453,6 +455,7 @@ mod tests {
             friendly_name: None,
             server: None,
             st: None,
+            smb_aliases: Vec::new(),
         };
         let devices = combine_discovery_results(
             Some(Err("DLNA unavailable".into())),

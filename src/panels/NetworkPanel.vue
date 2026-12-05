@@ -45,6 +45,7 @@ const {
     onRefresh,
     onSaveConnection,
     onCreateConnection,
+    setEditingConnectionId,
     onDeleteConnection,
     onDiscoverConnections,
     onOpenBrowser,
@@ -208,20 +209,61 @@ const resetCreateForm = () => {
 
 const openCreateModal = () => {
     editingConnectionId.value = null;
+    setEditingConnectionId(null);
     resetCreateForm();
     isCreateModalOpen.value = true;
 };
 
+const smbLocationFields = (baseUrl: string) => {
+    const match = baseUrl.match(/^smb:\/\/([^/?#]+)\/?(.*)$/i);
+    const authority = match?.[1] ?? baseUrl;
+    const userInfoEnd = match ? authority.lastIndexOf("@") + 1 : 0;
+    return {
+        host: authority.slice(userInfoEnd),
+        share: match?.[2] ?? "",
+        userInfo: authority.slice(0, userInfoEnd),
+    };
+};
+
+const smbUserInfoDecoder = new TextDecoder("utf-8", { ignoreBOM: true });
+const decodeSmbUserInfo = (value: string) =>
+    value.replace(/(?:%[\da-f]{2})+/gi, (escaped) => {
+        const bytes = Uint8Array.from(escaped.match(/[\da-f]{2}/gi) ?? [], (hex) => Number.parseInt(hex, 16));
+        return smbUserInfoDecoder.decode(bytes);
+    });
+
+const smbCredentialFields = (connection: NetworkConnection) => {
+    let username = connection.username.trim();
+    let password = connection.password;
+    if (!connection.smbUseExplicitCredentials && (!username || !password)) {
+        try {
+            const url = new URL(connection.baseUrl);
+            if (url.protocol === "smb:") {
+                if (!username) username = decodeSmbUserInfo(url.username);
+                if (!password) password = decodeSmbUserInfo(url.password);
+            }
+        } catch {
+            // The host field still shows an invalid address so it can be corrected.
+        }
+    }
+    const delimiter = username.indexOf(";");
+    if (delimiter < 0) return { group: "", username: username.trim(), password };
+    return {
+        group: username.slice(0, delimiter).trim(),
+        username: username.slice(delimiter + 1).trim(),
+        password,
+    };
+};
+
 const openEditModal = (connection: NetworkConnection) => {
-    const protocol = protocolOptions.some(
-        (option) => option.value === connection.protocol,
-    )
-        ? (connection.protocol as SupportedProtocol)
-        : "webdav";
+    const storedProtocol = connection.protocol.trim().toLowerCase();
+    const formProtocol = storedProtocol === "samba" ? "smb" : storedProtocol;
+    const protocol = protocolOptions.find((option) => option.value === formProtocol)?.value ?? "webdav";
     const normalizedBaseUrl = connection.baseUrl || "";
     const normalizedDefaultPath = connection.defaultPath || "/";
 
     editingConnectionId.value = connection.id;
+    setEditingConnectionId(connection.id);
     createForm.label = connection.label || "WebDAV";
     createForm.protocol = protocol;
     createForm.baseUrl = normalizedBaseUrl;
@@ -234,20 +276,13 @@ const openEditModal = (connection: NetworkConnection) => {
     createForm.defaultPath = normalizedDefaultPath;
 
     if (protocol === "smb") {
-        const username = connection.username || "";
-        const [group, user] = username.includes(";")
-            ? username.split(/;(.*)/s)
-            : ["", username];
-        createForm.group = group?.trim() ?? "";
-        createForm.username = user?.trim() ?? "";
-        const smbMatch = normalizedBaseUrl.match(/^smb:\/\/([^/]+)\/?(.*)$/i);
-        if (smbMatch) {
-            createForm.host = smbMatch[1] ?? "";
-            const sharePath = smbMatch[2] ?? "";
-            createForm.share = sharePath.split("/").filter(Boolean)[0] ?? "";
-        } else {
-            createForm.host = normalizedBaseUrl;
-        }
+        const credentials = smbCredentialFields(connection);
+        createForm.group = credentials.group;
+        createForm.username = credentials.username;
+        createForm.password = credentials.password;
+        const { host, share } = smbLocationFields(normalizedBaseUrl);
+        createForm.host = host;
+        createForm.share = share;
     }
 
     if (protocol === "ftp") {
@@ -269,6 +304,7 @@ const closeCreateModal = () => {
     if (isCreatingConnection.value) return;
     isCreateModalOpen.value = false;
     editingConnectionId.value = null;
+    setEditingConnectionId(null);
     createError.value = "";
 };
 
@@ -647,7 +683,8 @@ const maybeOpenSmbCredentialsEditor = (error: unknown) => {
     if (!connection) return false;
     const protocol = connection.protocol.trim().toLowerCase();
     if (protocol !== "smb" && protocol !== "samba") return false;
-    if (connection.username.trim() || connection.password) return false;
+    const { username, password } = smbCredentialFields(connection);
+    if (username || password) return false;
     openEditModal(connection);
     return true;
 };
@@ -670,7 +707,15 @@ const buildConnectionBaseUrl = () => {
         if (!host) {
             throw new Error("SMB host is required");
         }
-        return share ? `smb://${host}/${share}` : `smb://${host}/`;
+        if (editingConnectionId.value && /^smb:\/\//i.test(createForm.baseUrl)) {
+            const original = smbLocationFields(createForm.baseUrl);
+            if (createForm.host === original.host && createForm.share === original.share) {
+                return createForm.baseUrl;
+            }
+            const authority = host.includes("@") ? host : `${original.userInfo}${host}`;
+            return `smb://${authority}/${share}`;
+        }
+        return `smb://${host}/${share}`;
     }
     if (isFtpProtocol.value) {
         const host = createForm.host.trim();
@@ -693,7 +738,7 @@ const buildConnectionBaseUrl = () => {
 
 const buildAutoConnectionLabel = (baseUrl: string) => {
     if (isSmbProtocol.value) {
-        const host = createForm.host.trim();
+        const { host } = smbLocationFields(baseUrl);
         const share = createForm.share.trim().replace(/^\/+/, "");
         if (host && share) return `${share} @ ${host}`;
         if (host) return host;
@@ -713,12 +758,6 @@ const buildAutoConnectionLabel = (baseUrl: string) => {
 
 const onCreateConnectionSubmit = async () => {
     const label = createForm.label.trim();
-    const username =
-        requiresAuthFields.value && isSmbProtocol.value && createForm.group.trim()
-            ? `${createForm.group.trim()};${createForm.username.trim()}`
-            : requiresAuthFields.value
-              ? createForm.username.trim()
-              : "";
     const defaultPath = createForm.defaultPath.trim() || "/";
     const isEditing = Boolean(editingConnectionId.value);
 
@@ -741,18 +780,39 @@ const onCreateConnectionSubmit = async () => {
         if (!connection) {
             throw new Error("Connection draft is not ready");
         }
-        connection.label = normalizedLabel;
-        connection.protocol = createForm.protocol;
-        if (connection.baseUrl !== baseUrl) {
-            connection.tlsCertificateDer = null;
+        let username = requiresAuthFields.value ? createForm.username.trim() : "";
+        let password = requiresAuthFields.value ? createForm.password : "";
+        let smbUseExplicitCredentials = connection.smbUseExplicitCredentials;
+        if (isSmbProtocol.value) {
+            const group = createForm.group.trim();
+            const original = smbCredentialFields(connection);
+            const credentialsUnchanged = group === original.group && username === original.username && password === original.password;
+            if (isEditing && credentialsUnchanged) {
+                username = connection.username;
+                password = connection.password;
+            } else {
+                if (isEditing || group || username || password || !smbLocationFields(baseUrl).userInfo) {
+                    smbUseExplicitCredentials = true;
+                }
+                if (group) username = `${group};${username}`;
+            }
+        } else {
+            smbUseExplicitCredentials = undefined;
         }
-        connection.baseUrl = baseUrl;
-        connection.username = username;
-        connection.password = requiresAuthFields.value ? createForm.password : "";
-        connection.defaultPath = defaultPath;
-        await onSaveConnection();
+        await onSaveConnection({
+            ...connection,
+            label: normalizedLabel,
+            protocol: createForm.protocol,
+            baseUrl,
+            username,
+            password,
+            defaultPath,
+            smbUseExplicitCredentials,
+            tlsCertificateDer: connection.baseUrl === baseUrl ? connection.tlsCertificateDer : null,
+        });
         isCreateModalOpen.value = false;
         editingConnectionId.value = null;
+        setEditingConnectionId(null);
         resetCreateForm();
         if (shouldRefreshBrowserAfterSave) {
             await onRefresh();
