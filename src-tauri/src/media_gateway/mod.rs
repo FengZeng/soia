@@ -1,9 +1,11 @@
 mod backends;
+mod disc_image;
 mod lease;
 mod registry;
 
 use lease::{CastMediaLease, CastMediaLeaseRegistry, ResourceRegistration};
 pub(crate) use backends::ProgressiveRemuxFormat;
+pub(crate) use disc_image::probe_network_disc_image;
 use registry::MediaSourceRegistry;
 
 use log::{debug, info, warn};
@@ -2240,9 +2242,20 @@ fn loopback_media_url_for_existing_origin(origin: &str) -> Option<String> {
     Some(format!("{base}/stream/{token}"))
 }
 
+pub(crate) fn network_disc_device(url: &str) -> Option<(&'static str, &str)> {
+    [("dvd://longest/", "soia-dvd"), ("bluray://longest/", "soia-bluray")]
+        .into_iter()
+        .find_map(|(prefix, protocol)| {
+            let device_url = url.strip_prefix(prefix)?;
+            is_loopback_media_url(device_url).then_some((protocol, device_url))
+        })
+}
+
 fn media_sources_for_playback_url(url: &str) -> Vec<Arc<dyn MediaSourceBackend>> {
     let urls = if url.starts_with("edl://") {
         edl_stream_urls(url)
+    } else if let Some((_, device_url)) = network_disc_device(url) {
+        vec![device_url]
     } else {
         vec![url]
     };

@@ -117,17 +117,45 @@ fn network_title(file_path: &str) -> Option<String> {
     title
 }
 
+fn network_iso_source(source: &str) -> Option<(&'static str, String)> {
+    let url = url::Url::parse(source).ok()?;
+    let protocol = match url.scheme() {
+        "http" | "https" => "webdav",
+        "smb" => "smb",
+        _ => return None,
+    };
+    let name = percent_encoding::percent_decode_str(url.path_segments()?.next_back()?)
+        .decode_utf8().ok()?.into_owned();
+    Path::new(&name).extension()?.eq_ignore_ascii_case("iso").then_some((protocol, name))
+}
+
+async fn prepare_network_iso(url: &str, protocol: &str) -> Result<String, String> {
+    let loopback_url = crate::mpv::rewrite_network_stream_url(protocol, url)
+        .ok_or_else(|| "Could not open the network ISO through the Soia media gateway.".to_owned())?;
+    match crate::media_gateway::probe_network_disc_image(&loopback_url).await? {
+        Some(disc) => Ok(format!("{disc}://longest/{loopback_url}")),
+        None => Ok(loopback_url),
+    }
+}
+
 async fn prepare_direct_source(
     app: &tauri::AppHandle,
     url: String,
     resolution_error: Option<String>,
-) -> PreparedPlaybackSource {
+) -> Result<PreparedPlaybackSource, String> {
+    if let Some((protocol, name)) = network_iso_source(&url) {
+        let playback_url = prepare_network_iso(&url, protocol).await?;
+        let mut prepared = prepare_direct_source_result(playback_url, Ok(None));
+        prepared.command_mode = LoadCommandMode::Direct;
+        prepared.title = Some(name);
+        return Ok(prepared);
+    }
     let resolution = match resolution_error {
         // A playlist extractor already tried this source; do not repeat that failed request.
         Some(error) => Err(error),
         None => crate::mpv::try_resolve_with_ytdlp(app, &url).await,
     };
-    prepare_direct_source_result(url, resolution)
+    Ok(prepare_direct_source_result(url, resolution))
 }
 
 fn prepare_direct_source_result(
@@ -193,9 +221,11 @@ async fn prepare_network_source(
         &connection.password,
         connection.tls_certificate_der.as_deref(),
     )?;
-    if let Some(rewritten) = crate::mpv::rewrite_network_stream_url(protocol, &playback_url) {
-        playback_url = rewritten;
-    }
+    let playback_url = if network_iso_source(&playback_url).is_some() {
+        prepare_network_iso(&playback_url, protocol).await?
+    } else {
+        crate::mpv::rewrite_network_stream_url(protocol, &playback_url).unwrap_or(playback_url)
+    };
     let title = network_title(file_path);
     Ok(PreparedPlaybackSource {
         playback_url,
@@ -223,7 +253,7 @@ pub(crate) async fn prepare(
                 }
                 None => None,
             };
-            Ok(prepare_direct_source(app, disc_url.unwrap_or(file_path), resolution_error).await)
+            prepare_direct_source(app, disc_url.unwrap_or(file_path), resolution_error).await
         }
         ResolvedPlaybackSourceResult::Webdav {
             connection_id,
@@ -232,7 +262,7 @@ pub(crate) async fn prepare(
         } => prepare_network_source(app, "webdav", &connection_id, &file_path).await,
         ResolvedPlaybackSourceResult::Dlna { resource_url, .. }
         | ResolvedPlaybackSourceResult::DirectSmb { resource_url, .. } => {
-            Ok(prepare_direct_source(app, resource_url, resolution_error).await)
+            prepare_direct_source(app, resource_url, resolution_error).await
         }
         ResolvedPlaybackSourceResult::Smb {
             connection_id,
@@ -246,7 +276,7 @@ pub(crate) async fn prepare(
 mod tests {
     use super::{
         check_local_file_presence, disc_image_playback_url, local_file_path, local_iso_path,
-        network_title, prepare_direct_source_result, source_failure_hint,
+        network_iso_source, network_title, prepare_direct_source_result, source_failure_hint,
     };
     use std::path::PathBuf;
 
@@ -356,6 +386,20 @@ mod tests {
         assert!(disc_image_playback_url(&path).is_none());
         std::fs::write(&path, b"not a video disc image").unwrap();
         assert!(disc_image_playback_url(&path).is_none());
+    }
+
+    #[test]
+    fn routes_remote_iso_file_extensions_to_the_network_probe() {
+        assert_eq!(network_iso_source("smb://server/share/Film%20%231.ISO"), Some(("smb", "Film #1.ISO".into())));
+        assert_eq!(network_iso_source("https://dav.example/discs/DVD%2Eiso?key=x"), Some(("webdav", "DVD.iso".into())));
+        for source in [
+            "https://dav.example/discs/index?file=DVD.iso",
+            "https://dav.example/discs/DVD.iso/",
+            "file:///DVD.iso",
+            "dvd://longest/DVD.iso",
+        ] {
+            assert_eq!(network_iso_source(source), None, "{source}");
+        }
     }
 
     #[test]

@@ -1,11 +1,21 @@
 use std::{
     ffi::{c_char, c_int, c_void, CStr, CString},
+    io,
     sync::Mutex,
 };
 
+const DISC_BLOCK_BYTES: usize = 2048;
+
 type SymbolLookup<'a> = dyn Fn(&CStr) -> *mut c_void + 'a;
+type ReadDiscAt<'a> = dyn FnMut(u64, &mut [u8]) -> io::Result<usize> + 'a;
+type ReadDiscBlocks = unsafe extern "C" fn(*mut c_void, *mut c_void, c_int, c_int) -> c_int;
 type OpenDiscDir = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut DiscDir;
 type OpenDiscFile = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut DiscFile;
+
+enum DiscImage<'a> {
+    Path(&'a CStr),
+    Stream(&'a mut ReadDiscAt<'a>),
+}
 
 // Public libbluray ABI from bluray.h and filesystem.h.
 #[repr(C)]
@@ -39,39 +49,103 @@ struct DiscFile {
 
 pub(crate) fn disc_image_protocol(path: &str) -> Option<&'static str> {
     let path = CString::new(path).ok()?;
+    probe_disc(DiscImage::Path(&path))
+}
+
+pub(crate) fn remote_disc_image_protocol(
+    mut read_at: impl FnMut(u64, &mut [u8]) -> io::Result<usize>,
+) -> Option<&'static str> {
+    probe_disc(DiscImage::Stream(&mut read_at))
+}
+
+fn probe_disc(mut source: DiscImage<'_>) -> Option<&'static str> {
     // A cancelled playback request can still be finishing a native probe.
     static PROBE_LOCK: Mutex<()> = Mutex::new(());
     let _probe = PROBE_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    with_libbluray(|lookup| probe_disc(&path, lookup))
-}
-
-fn probe_disc(path: &CStr, lookup: &SymbolLookup<'_>) -> Option<&'static str> {
-    let init = lookup(c"bd_init");
-    let open = lookup(c"bd_open_disc");
-    let close = lookup(c"bd_close");
-    if init.is_null() || open.is_null() || close.is_null() {
-        return None;
-    }
-
-    // The required functions are exported by the loaded libbluray.
-    unsafe {
-        let init: unsafe extern "C" fn() -> *mut c_void = std::mem::transmute(init);
-        let open: unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> c_int =
-            std::mem::transmute(open);
-        let close: unsafe extern "C" fn(*mut c_void) = std::mem::transmute(close);
-        let disc = init();
-        if disc.is_null() {
+    with_libbluray(|lookup| {
+        let init = lookup(c"bd_init");
+        let close = lookup(c"bd_close");
+        if init.is_null() || close.is_null() {
             return None;
         }
-        let protocol = if open(disc, path.as_ptr(), std::ptr::null()) == 1 {
-            Some("bluray")
-        } else if probe_dvd(disc, lookup) {
-            Some("dvd")
-        } else {
-            None
-        };
-        close(disc);
-        protocol
+
+        // The required functions are exported by the loaded libbluray.
+        unsafe {
+            let init: unsafe extern "C" fn() -> *mut c_void = std::mem::transmute(init);
+            let close: unsafe extern "C" fn(*mut c_void) = std::mem::transmute(close);
+            let disc = init();
+            if disc.is_null() {
+                return None;
+            }
+            let protocol = match open_disc(disc, &mut source, lookup) {
+                Some(1) => Some("bluray"),
+                Some(_) if probe_dvd(disc, lookup) => Some("dvd"),
+                _ => None,
+            };
+            close(disc);
+            protocol
+        }
+    })
+}
+
+unsafe fn open_disc(
+    disc: *mut c_void,
+    source: &mut DiscImage<'_>,
+    lookup: &SymbolLookup<'_>,
+) -> Option<c_int> {
+    match source {
+        DiscImage::Path(path) => {
+            let open = lookup(c"bd_open_disc");
+            if open.is_null() {
+                return None;
+            }
+            let open: unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> c_int =
+                std::mem::transmute(open);
+            Some(open(disc, path.as_ptr(), std::ptr::null()))
+        }
+        DiscImage::Stream(reader) => {
+            let open = lookup(c"bd_open_stream");
+            if open.is_null() {
+                return None;
+            }
+            let open: unsafe extern "C" fn(*mut c_void, *mut c_void, ReadDiscBlocks) -> c_int =
+                std::mem::transmute(open);
+            // Keep the callback context in `source` until the native disc is closed.
+            let context = (reader as *mut &mut ReadDiscAt<'_>).cast();
+            Some(open(disc, context, read_disc_blocks))
+        }
+    }
+}
+
+unsafe extern "C" fn read_disc_blocks(
+    context: *mut c_void,
+    buffer: *mut c_void,
+    lba: c_int,
+    blocks: c_int,
+) -> c_int {
+    let (Ok(lba), Ok(blocks)) = (u64::try_from(lba), usize::try_from(blocks)) else {
+        return -1;
+    };
+    if blocks == 0 {
+        return 0;
+    }
+    let Some(bytes) = blocks.checked_mul(DISC_BLOCK_BYTES) else {
+        return -1;
+    };
+    if context.is_null() || buffer.is_null() || bytes > isize::MAX as usize {
+        return -1;
+    }
+
+    let read_at = &mut *context.cast::<&mut ReadDiscAt<'_>>();
+    let buffer = buffer.cast::<u8>();
+    // libbluray can supply uninitialized storage. Initialize it before forming a Rust slice.
+    std::ptr::write_bytes(buffer, 0, bytes);
+    let buffer = std::slice::from_raw_parts_mut(buffer, bytes);
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        read_at(lba * DISC_BLOCK_BYTES as u64, buffer)
+    })) {
+        Ok(Ok(read)) if read <= bytes => (read / DISC_BLOCK_BYTES) as c_int,
+        _ => -1,
     }
 }
 

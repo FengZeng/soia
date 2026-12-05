@@ -8,7 +8,7 @@ mod series_match;
 mod stream_https;
 mod ytdlp;
 
-pub(crate) use disc_image::disc_image_protocol;
+pub(crate) use disc_image::{disc_image_protocol, remote_disc_image_protocol};
 #[cfg(target_os = "macos")]
 pub(crate) use ffi::SoiaUtils;
 pub(crate) use handle::MpvHandle;

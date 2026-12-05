@@ -64,6 +64,8 @@ The desktop app and web remote are two independent clients of the same playback 
 
 ## More playback tools
 
+- Automatic playback of the longest title in supported local Blu-ray and DVD ISO images
+- Audio effects with Movies, Music, and Gaming presets and custom controls (requires decoded PCM output)
 - Picture in Picture (PiP) on macOS and Windows
 - Dual subtitles for bilingual viewing
 - Fuzzy subtitle matching
@@ -205,9 +207,12 @@ sudo apt install -y \
 pnpm setup:libs
 ```
 
-- If `pnpm setup:libs` fails, confirm release access to:
-  - `https://github.com/FengZeng/mpv/releases/tag/v0.41.0-r20`
-  - or set `MPV_RELEASE_ASSET_URL` to a direct asset URL and retry.
+- If `pnpm setup:libs` fails, check that you can access the default mpv release for your platform. The release tags are set in the [mpv runtime configuration](scripts/runtime_libs_release_config.env).
+
+  - macOS uses [v0.41.0-r22](https://github.com/FengZeng/mpv/releases/tag/v0.41.0-r22).
+  - Linux and Windows use [v0.41.0-r20](https://github.com/FengZeng/mpv/releases/tag/v0.41.0-r20).
+
+  To override automatic asset selection, set `MPV_RELEASE_ASSET_URL` to the direct download URL for your platform and architecture, then rerun `pnpm setup:libs`.
 
 - If Linux/Windows bundle scripts report missing runtime manifest, generate it on the target platform:
 

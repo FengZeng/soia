@@ -64,6 +64,8 @@
 
 ## 更多播放功能
 
+- 自动识别本地蓝光和 DVD ISO 镜像并播放时长最长的标题
+- 音频效果支持电影、音乐和游戏预设，也可自定义调节（需使用解码后的 PCM 音频输出）
 - macOS 和 Windows 上的画中画（PiP）
 - 双字幕，方便双语观看
 - 字幕模糊匹配
@@ -205,9 +207,12 @@ sudo apt install -y \
 pnpm setup:libs
 ```
 
-- 如果 `pnpm setup:libs` 失败，请确认可以访问以下发布地址：
-  - `https://github.com/FengZeng/mpv/releases/tag/v0.41.0-r20`
-  - 或将 `MPV_RELEASE_ASSET_URL` 设置为直接资源 URL 后重试。
+- 如果 `pnpm setup:libs` 失败，请确认能访问对应平台的默认 mpv 发布页面。各平台的版本标签见 [mpv 运行时配置](scripts/runtime_libs_release_config.env)。
+
+  - macOS 使用 [v0.41.0-r22](https://github.com/FengZeng/mpv/releases/tag/v0.41.0-r22)。
+  - Linux 和 Windows 使用 [v0.41.0-r20](https://github.com/FengZeng/mpv/releases/tag/v0.41.0-r20)。
+
+  如需手动指定下载包，请将 `MPV_RELEASE_ASSET_URL` 设为对应平台和架构的直接下载地址，再运行 `pnpm setup:libs`。
 
 - 如果 Linux/Windows 打包脚本提示缺少运行时清单，请在目标平台生成：
 

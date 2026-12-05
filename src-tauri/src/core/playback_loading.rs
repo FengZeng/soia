@@ -354,6 +354,12 @@ pub(crate) fn load(
     options: PlaybackLoadOptions,
     command_mode: LoadCommandMode,
 ) -> Result<(), String> {
+    if let Some((required_protocol, _)) = crate::media_gateway::network_disc_device(playback_url) {
+        let protocols = mpv.get_property_string("protocol-list").unwrap_or_default();
+        if !protocols.split(',').any(|protocol| protocol == required_protocol) {
+            return Err("The current mpv runtime does not support network disc images. Install the updated Soia mpv runtime.".into());
+        }
+    }
     mpv_set_option_string_checked(mpv, "speed", &options.playback_speed.to_string())?;
     let command_args = build_load_file_command_args(
         playback_url,
