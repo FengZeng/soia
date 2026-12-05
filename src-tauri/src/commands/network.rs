@@ -1,3 +1,4 @@
+use crate::network::reachability::NetworkConnectionTarget;
 use crate::network::types::{
     BrowseNetworkPayload, DiscoverNetworkPayload, DiscoveredNetworkConnection, NetworkBrowseResult,
 };
@@ -22,6 +23,13 @@ pub(crate) async fn discover_network_connections(
         payload.as_ref().and_then(|item| item.scan_id.as_deref()),
     )
     .await
+}
+
+#[tauri::command]
+pub(crate) async fn check_network_connections(
+    targets: Vec<NetworkConnectionTarget>,
+) -> Vec<String> {
+    crate::network::reachability::check_connections(targets).await
 }
 
 #[tauri::command]

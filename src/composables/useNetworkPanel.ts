@@ -5,6 +5,7 @@ import {
     SETTINGS_UPDATED_EVENT,
 } from "../mock/settings";
 import { useNetworkConnections } from "./useNetworkConnections";
+import { useNetworkReachability } from "./useNetworkReachability";
 import {
     useNetworkBrowser,
     type NetworkSortDirection,
@@ -48,7 +49,7 @@ const isSettingEnabled = (
         .find((item) => item.label === label)
         ?.value === "On";
 
-export const useNetworkPanel = () => {
+export const useNetworkPanel = (isVisible: () => boolean) => {
     const {
         connections,
         selectedConnectionId,
@@ -62,6 +63,10 @@ export const useNetworkPanel = () => {
     } = useNetworkConnections();
     const browser = useNetworkBrowser(selectedConnectionId, selectedConnection);
     const viewMode = ref<NetworkPanelViewMode>("connections");
+    const { onlineConnectionIds, refreshReachability } = useNetworkReachability(
+        connections,
+        () => isVisible() && viewMode.value === "connections",
+    );
     const hasConnected = ref(false);
     const shouldStartAtRoot = ref(false);
     const activeConnectionLabel = computed(
@@ -247,6 +252,7 @@ export const useNetworkPanel = () => {
     };
 
     const onDiscoverConnections = async () => {
+        void refreshReachability();
         await discoverConnections();
     };
 
@@ -333,6 +339,7 @@ export const useNetworkPanel = () => {
         viewMode,
         activeConnectionLabel,
         networkConnections: connections,
+        onlineConnectionIds,
         selectedConnection: selectedConnectionId,
         selectedConnectionConfig: selectedConnection,
         setEditingConnectionId,

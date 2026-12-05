@@ -29,6 +29,7 @@ const {
     viewMode,
     activeConnectionLabel,
     networkConnections,
+    onlineConnectionIds,
     networkEntries,
     networkSortField,
     networkSortDirection,
@@ -55,7 +56,7 @@ const {
     buildPlayRequest,
     getAncestorPaths,
     hasFiles,
-} = useNetworkPanel();
+} = useNetworkPanel(() => props.isVisible);
 
 const emit = defineEmits<{
     (e: "play-network", payload: NetworkPlayRequest): void;
@@ -451,7 +452,7 @@ const onRefreshClick = async () => {
     await onRefresh();
 };
 
-const onConnectionsRefreshClick = async () => {
+const onScanConnectionsClick = async () => {
     if (isDiscovering.value) return;
     isDiscovering.value = true;
     try {
@@ -868,9 +869,6 @@ const pendingDeleteLabel = computed(
 const deleteConfirmMessage = computed(
     () => `${tr("Delete connection")} "${pendingDeleteLabel.value}"?`,
 );
-
-const formatProtocolLabel = (protocol: string) =>
-    protocol?.trim() ? protocol.trim().toUpperCase() : "WEBDAV";
 </script>
 
 <template>
@@ -878,14 +876,17 @@ const formatProtocolLabel = (protocol: string) =>
         <div
             class="network-body"
         >
-            <div class="panel__header network-header">
+            <div
+                class="panel__header network-header"
+                :class="{ 'network-header--connections': viewMode === 'connections' }"
+            >
             <div class="network-header__main">
                 <div
                     class="panel__title network-title"
                     :class="{ 'network-title--browser': viewMode === 'browser' }"
                 >
                     <template v-if="viewMode === 'connections'">
-                        {{ tr("Network") }}
+                        {{ tr("Network connections") }}
                     </template>
                     <template v-else>
                         <button
@@ -923,8 +924,9 @@ const formatProtocolLabel = (protocol: string) =>
                         </span>
                     </template>
                 </div>
-                <div v-if="viewMode === 'connections'" class="network-header__meta">
-                    {{ `${networkConnections.length} ${tr("connections")}` }}
+                <div v-if="viewMode === 'connections'" class="network-header__meta" role="status">
+                    {{ networkConnections.length }}
+                    {{ tr(networkConnections.length === 1 ? "connection" : "connections") }}
                 </div>
                 <div
                     v-else-if="shouldShowPathBar"
@@ -1105,13 +1107,11 @@ const formatProtocolLabel = (protocol: string) =>
                 <template v-if="viewMode === 'connections'">
                     <button
                         v-if="canDiscoverConnections"
-                        class="network-new-btn network-new-btn--refresh"
-                        :class="{ 'network-new-btn--spinning': isDiscovering }"
+                        class="network-toolbar-button"
+                        :class="{ 'network-toolbar-button--scanning': isDiscovering }"
                         type="button"
-                        :aria-label="tr('Refresh connections')"
-                        :title="isDiscovering ? tr('Refreshing') : tr('Refresh')"
                         :disabled="isDiscovering"
-                        @click="onConnectionsRefreshClick"
+                        @click="onScanConnectionsClick"
                     >
                         <svg
                             viewBox="0 0 24 24"
@@ -1120,22 +1120,23 @@ const formatProtocolLabel = (protocol: string) =>
                             stroke-width="2"
                             stroke-linecap="round"
                             stroke-linejoin="round"
+                            aria-hidden="true"
                         >
                             <path d="M21 12a9 9 0 1 1-2.64-6.36" />
                             <path d="M21 3v6h-6" />
                         </svg>
+                        {{ tr(isDiscovering ? "Scanning…" : "Scan") }}
                     </button>
                     <button
-                        class="network-new-btn"
+                        class="network-toolbar-button network-toolbar-button--primary"
                         type="button"
-                        :aria-label="tr('Add connection')"
-                        :title="tr('New')"
                         @click="openCreateModal"
                     >
                         <svg
                             viewBox="0 0 24 24"
                             fill="none"
                             stroke="currentColor"
+                            aria-hidden="true"
                         >
                             <path
                                 d="M12 5v14M5 12h14"
@@ -1143,6 +1144,7 @@ const formatProtocolLabel = (protocol: string) =>
                                 stroke-linecap="round"
                             />
                         </svg>
+                        {{ tr("Add connection") }}
                     </button>
                 </template>
                 <template v-else>
@@ -1181,8 +1183,8 @@ const formatProtocolLabel = (protocol: string) =>
                 v-if="viewMode === 'connections'"
                 key="connections"
                 :network-connections="networkConnections"
+                :online-connection-ids="onlineConnectionIds"
                 :selected-connection="selectedConnection"
-                :format-protocol-label="formatProtocolLabel"
                 @open-browser="onOpenConnectionBrowser"
                 @edit="openEditModal"
                 @delete="onDeleteConnectionItem"

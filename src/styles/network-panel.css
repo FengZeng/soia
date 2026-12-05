@@ -392,30 +392,82 @@
     }
 }
 
-.network-connections__list {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    padding: 10px 12px 12px;
-    min-height: 0;
-    overflow-y: auto;
+.network-header--connections {
+  align-items: center;
+  flex-wrap: wrap;
 }
 
-.network-new-btn {
-    border: 1px solid rgba(0, 0, 0, 0.12);
-    background: rgba(255, 255, 255, 0.7);
-    color: inherit;
-    width: 36px;
-    height: 36px;
-    padding: 0;
-    border-radius: 999px;
-    cursor: pointer;
-    display: grid;
-    place-items: center;
-    transition:
-        transform 0.15s ease,
-        box-shadow 0.15s ease,
-        border-color 0.15s ease;
+.network-header--connections .network-header__main {
+  flex: 1 0 min(100%, 132px);
+}
+
+.network-header--connections .network-header__actions {
+  flex-wrap: wrap;
+}
+
+.network-connections {
+  flex: 1;
+  min-height: 0;
+  padding: 2px 2px 10px;
+  overflow-y: auto;
+}
+
+.network-connections__grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 220px), 1fr));
+  gap: 12px;
+  padding: 0;
+  margin: 0;
+  list-style: none;
+}
+
+.network-connections__empty {
+  min-height: 112px;
+  margin: 0;
+  box-sizing: border-box;
+}
+
+.network-toolbar-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 34px;
+  padding: 5px 10px;
+  border: 1px solid var(--glass-border);
+  border-color: color-mix(in srgb, currentColor 20%, transparent);
+  border-radius: 9px;
+  background: var(--glass-bg-strong);
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.network-toolbar-button svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+
+.network-toolbar-button--primary {
+  border-color: rgba(88, 134, 232, 0.38);
+  background: rgba(88, 134, 232, 0.14);
+}
+
+.network-toolbar-button:hover:not(:disabled) {
+  border-color: var(--focus-color);
+}
+
+.network-toolbar-button:disabled {
+  opacity: 0.7;
+  cursor: default;
+}
+
+.network-toolbar-button--scanning svg {
+  animation: network-spin 0.9s linear infinite;
 }
 
 .network-icon-btn {
@@ -456,176 +508,219 @@
     outline-offset: 2px;
 }
 
-.network-new-btn svg {
-    width: 18px;
-    height: 18px;
-}
-
-.network-new-btn:hover {
-    transform: translateY(-1px);
-    border-color: rgba(0, 0, 0, 0.2);
-    box-shadow: 0 6px 16px rgba(0, 0, 0, 0.15);
-}
-
-.network-new-btn:disabled {
-    opacity: 0.62;
-    cursor: default;
-    transform: none;
-    box-shadow: none;
-}
-
-.network-new-btn:focus-visible {
-    outline: 2px solid rgba(57, 108, 216, 0.6);
-    outline-offset: 2px;
-}
-
-.network-new-btn--refresh svg {
-    width: 16px;
-    height: 16px;
-}
-
-.network-new-btn--spinning svg {
-    animation: network-spin 0.9s linear infinite;
-}
-
 .network-connection-card {
-    border: 1px solid rgba(0, 0, 0, 0.1);
-    border-radius: 12px;
-    padding: 10px 12px;
-    padding-right: 80px;
-    text-align: left;
-    background: rgba(255, 255, 255, 0.7);
-    color: inherit;
-    cursor: pointer;
-    display: flex;
-    flex-direction: column;
-    gap: 5px;
-    min-width: 0;
-    position: relative;
-    transition:
-        transform 0.15s ease,
-        box-shadow 0.15s ease,
-        border-color 0.15s ease;
+  --network-card-divider: var(--glass-border);
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border: 1px solid var(--network-card-divider);
+  border-radius: 14px;
+  background: var(--glass-bg-strong);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.08);
+  transition: border-color 0.15s ease;
 }
 
-.network-connection-card:hover {
-    transform: translateY(-1px);
-    border-color: rgba(0, 0, 0, 0.2);
-    box-shadow: 0 6px 16px rgba(0, 0, 0, 0.15);
+@supports (color: color-mix(in srgb, white, transparent)) {
+  .network-connection-card {
+    --network-card-divider: color-mix(in srgb, var(--text-color) 15%, transparent);
+  }
 }
 
+.network-connection-card:hover,
 .network-connection-card--active {
-    border-color: rgba(88, 134, 232, 0.56);
-    box-shadow: 0 0 0 1px rgba(88, 134, 232, 0.18);
+  border-color: var(--focus-color);
 }
 
-.network-connection-card:focus-visible {
-    outline: 2px solid rgba(88, 134, 232, 0.56);
-    outline-offset: 2px;
+.network-connection-card--active .network-connection-card__icon {
+  background: rgba(88, 134, 232, 0.22);
 }
 
-.network-connection-card__title-row {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    min-width: 0;
+.network-connection-card__open {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px 8px;
+  width: 100%;
+  min-width: 0;
+  padding: 12px;
+  border: 0;
+  border-radius: 13px 13px 0 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.network-connection-card__open:hover {
+  background: rgba(88, 134, 232, 0.08);
+}
+
+.network-connection-card__header {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.network-connection-card__icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  background: rgba(88, 134, 232, 0.13);
+  color: var(--focus-color);
+}
+
+.network-connection-card__icon svg {
+  width: 20px;
+  height: 20px;
+}
+
+.network-connection-card__status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.network-connection-card__online {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  margin-right: 2px;
+  border-radius: 50%;
+  background: #28a568;
+  box-shadow: 0 0 0 2px rgba(40, 165, 104, 0.18);
 }
 
 .network-connection-card__badge {
-    font-size: 10px;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
-    padding: 2px 6px;
-    border-radius: 999px;
-    border: 1px solid rgba(0, 0, 0, 0.18);
-    color: rgba(0, 0, 0, 0.6);
-    flex: 0 0 auto;
+  padding: 2px 7px;
+  border: 1px solid var(--network-card-divider);
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 16px;
+  opacity: 0.84;
+}
+
+.network-connection-card__details {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+
+.network-connection-card__title,
+.network-connection-card__address,
+.network-connection-card__account,
+.network-connection-card__badge {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .network-connection-card__title {
-    font-size: 13px;
-    font-weight: 600;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 20px;
 }
 
-.network-connection-card__sub {
-    font-size: 11px;
-    color: rgba(0, 0, 0, 0.55);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+.network-connection-card__address,
+.network-connection-card__account {
+  font-size: 12px;
+  line-height: 16px;
+  opacity: 0.78;
 }
 
-.network-connection-card__meta {
-    font-size: 11px;
-    color: rgba(0, 0, 0, 0.5);
+.network-connection-card__chevron {
+  width: 16px;
+  height: 16px;
+  opacity: 0.68;
+}
+
+.network-connection-card__open:hover .network-connection-card__chevron,
+.network-connection-card__open:focus-visible .network-connection-card__chevron {
+  color: var(--focus-color);
+  opacity: 1;
+}
+
+.network-connection-card__footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 4px 6px 4px 12px;
+  border-top: 1px solid var(--network-card-divider);
 }
 
 .network-connection-card__actions {
-    position: absolute;
-    right: 6px;
-    bottom: 6px;
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    opacity: 0;
-    pointer-events: none;
-    transition: opacity 0.3s ease;
+  display: flex;
+  gap: 2px;
+  flex: none;
 }
 
 .network-connection-card__action {
-    width: 32px;
-    height: 32px;
-    border: none;
-    background: transparent;
-    color: inherit;
-    padding: 0;
-    border-radius: 8px;
-    cursor: pointer;
-    display: grid;
-    place-items: center;
-    transition:
-        color 0.2s ease,
-        background-color 0.2s ease,
-        transform 0.2s ease;
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
 }
 
 .network-connection-card__action svg {
-    width: 18px;
-    height: 18px;
-}
-
-.network-connection-card__action--remove svg {
-    width: 20px;
-    height: 20px;
-}
-
-.network-connection-card:hover .network-connection-card__actions,
-.network-connection-card:focus-within .network-connection-card__actions {
-    opacity: 1;
-    pointer-events: auto;
+  width: 16px;
+  height: 16px;
+  opacity: 0.78;
 }
 
 .network-connection-card__action:hover {
-    background: rgba(0, 0, 0, 0.06);
-    transform: translateY(-1px);
-}
-
-.network-connection-card__action:focus-visible {
-    opacity: 1;
-    pointer-events: auto;
-    outline: 2px solid rgba(88, 134, 232, 0.48);
-    outline-offset: 1px;
-}
-
-.network-connection-card__action--edit:hover {
-    color: rgba(27, 73, 170, 0.95);
+  background: rgba(88, 134, 232, 0.13);
+  color: var(--focus-color);
 }
 
 .network-connection-card__action--remove:hover {
-    color: rgba(168, 35, 35, 0.95);
+  background: rgba(215, 76, 76, 0.16);
+  color: inherit;
+}
+
+.network-connection-card__action:hover svg,
+.network-connection-card__action:focus-visible svg {
+  opacity: 1;
+}
+
+.network-toolbar-button:focus-visible,
+.network-connection-card__open:focus-visible,
+.network-connection-card__action:focus-visible {
+  outline: 2px solid var(--focus-color);
+  outline-offset: -2px;
+}
+
+@media (pointer: coarse) {
+  .network-toolbar-button,
+  .network-connection-card__action {
+    min-height: 44px;
+    min-width: 44px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .network-toolbar-button--scanning svg {
+    animation: none;
+  }
+
+  .network-connection-card {
+    transition: none;
+  }
 }
 
 .network-browser__section {
@@ -893,6 +988,10 @@
 }
 
 @media (prefers-color-scheme: dark) {
+    :root:not([data-theme]) .panel--network {
+        --focus-color: #8ab7ff;
+    }
+
     :root:not([data-theme]) .network-sort-control {
         color: rgba(255, 255, 255, 0.72);
         --panel-select-card-bg: rgba(255, 255, 255, 0.08);
@@ -915,17 +1014,6 @@
         color: rgba(255, 255, 255, 0.7);
     }
 
-    :root:not([data-theme]) .network-new-btn {
-        border-color: rgba(255, 255, 255, 0.18);
-        background: rgba(255, 255, 255, 0.08);
-        color: #f6f6f6;
-    }
-
-    :root:not([data-theme]) .network-new-btn:hover {
-        border-color: rgba(255, 255, 255, 0.28);
-        box-shadow: 0 8px 18px rgba(0, 0, 0, 0.35);
-    }
-
     :root:not([data-theme]) .network-icon-btn {
         border-color: rgba(255, 255, 255, 0.18);
         background: rgba(255, 255, 255, 0.08);
@@ -937,40 +1025,8 @@
         background: rgba(255, 255, 255, 0.14);
     }
 
-    :root:not([data-theme]) .network-connection-card {
-        border-color: rgba(255, 255, 255, 0.12);
-        background: rgba(255, 255, 255, 0.06);
-    }
-
-    :root:not([data-theme]) .network-connection-card:hover {
-        border-color: rgba(255, 255, 255, 0.2);
-        box-shadow: 0 8px 18px rgba(0, 0, 0, 0.35);
-    }
-
-    :root:not([data-theme]) .network-connection-card__badge {
-        border-color: rgba(255, 255, 255, 0.22);
-        color: rgba(255, 255, 255, 0.7);
-    }
-
-    :root:not([data-theme]) .network-connection-card__sub,
-    :root:not([data-theme]) .network-connection-card__meta {
-        color: rgba(255, 255, 255, 0.62);
-    }
-
     :root:not([data-theme]) .network-folder-loading {
         background: rgba(10, 10, 10, 0.4);
-    }
-
-    :root:not([data-theme]) .network-connection-card__action:hover {
-        background: rgba(255, 255, 255, 0.1);
-    }
-
-    :root:not([data-theme]) .network-connection-card__action--edit:hover {
-        color: rgba(159, 195, 255, 0.95);
-    }
-
-    :root:not([data-theme]) .network-connection-card__action--remove:hover {
-        color: rgba(255, 177, 177, 0.95);
     }
 }
 
@@ -996,17 +1052,6 @@
     --panel-select-menu-selected-border: rgba(170, 190, 220, 0.3);
 }
 
-:root:is([data-theme="dark"], [data-theme="graphite"]) .network-new-btn {
-    border-color: rgba(255, 255, 255, 0.18);
-    background: rgba(255, 255, 255, 0.08);
-    color: #f6f6f6;
-}
-
-:root:is([data-theme="dark"], [data-theme="graphite"]) .network-new-btn:hover {
-    border-color: rgba(255, 255, 255, 0.28);
-    box-shadow: 0 8px 18px rgba(0, 0, 0, 0.35);
-}
-
 :root:is([data-theme="dark"], [data-theme="graphite"]) .network-icon-btn {
     border-color: rgba(255, 255, 255, 0.18);
     background: rgba(255, 255, 255, 0.08);
@@ -1018,40 +1063,8 @@
     background: rgba(255, 255, 255, 0.14);
 }
 
-:root:is([data-theme="dark"], [data-theme="graphite"]) .network-connection-card {
-    border-color: rgba(255, 255, 255, 0.12);
-    background: rgba(255, 255, 255, 0.06);
-}
-
-:root:is([data-theme="dark"], [data-theme="graphite"]) .network-connection-card:hover {
-    border-color: rgba(255, 255, 255, 0.2);
-    box-shadow: 0 8px 18px rgba(0, 0, 0, 0.35);
-}
-
-:root:is([data-theme="dark"], [data-theme="graphite"]) .network-connection-card__badge {
-    border-color: rgba(255, 255, 255, 0.22);
-    color: rgba(255, 255, 255, 0.7);
-}
-
-:root:is([data-theme="dark"], [data-theme="graphite"]) .network-connection-card__sub,
-:root:is([data-theme="dark"], [data-theme="graphite"]) .network-connection-card__meta {
-    color: rgba(255, 255, 255, 0.62);
-}
-
 :root:is([data-theme="dark"], [data-theme="graphite"]) .network-folder-loading {
     background: rgba(10, 10, 10, 0.4);
-}
-
-:root:is([data-theme="dark"], [data-theme="graphite"]) .network-connection-card__action:hover {
-    background: rgba(255, 255, 255, 0.1);
-}
-
-:root:is([data-theme="dark"], [data-theme="graphite"]) .network-connection-card__action--edit:hover {
-    color: rgba(159, 195, 255, 0.95);
-}
-
-:root:is([data-theme="dark"], [data-theme="graphite"]) .network-connection-card__action--remove:hover {
-    color: rgba(255, 177, 177, 0.95);
 }
 
 :root[data-theme="graphite"] .network-modal__backdrop {

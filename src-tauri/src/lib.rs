@@ -633,6 +633,7 @@ pub fn run() {
             commands::network::save_network_connection,
             commands::network::delete_network_connection,
             commands::network::discover_network_connections,
+            commands::network::check_network_connections,
             commands::network::browse_network_connection,
             commands::now_playing::set_now_playing_metadata,
             commands::now_playing::clear_now_playing,
