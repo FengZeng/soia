@@ -53,6 +53,6 @@ const connectionState = computed(() => connectionLabels[remoteConnectionState.va
         </nav>
         <RemotePlaybackPanel v-show="activeView === 'playback'" />
         <RemotePlaylistPanel :active="activeView === 'playlists'" v-show="activeView === 'playlists'" />
-        <RemoteNetworkPanel v-show="activeView === 'network'" />
+        <RemoteNetworkPanel :active="activeView === 'network'" v-show="activeView === 'network'" />
     </main>
 </template>

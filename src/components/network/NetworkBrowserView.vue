@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import { useVirtualDirectoryRows } from "../../composables/useVirtualDirectoryRows";
 import type { NetworkFileRow } from "../../types/network";
 import { settingsLocale, translateSettingsText } from "../../i18n";
 
@@ -18,17 +19,77 @@ const emit = defineEmits<{
     (e: "entry-click", entry: NetworkFileRow): void;
 }>();
 
+const entryHeight = 54;
+const entryGap = 8;
+
 const listEl = ref<HTMLElement | null>(null);
+const rowsEl = ref<HTMLElement | null>(null);
+const viewportHeight = ref(0);
+const scrollTop = ref(0);
 const tr = (text: string): string =>
     translateSettingsText(settingsLocale.value, text);
 
-const scrollEntryPath = computed(() => {
-    if (props.isLoading) return null;
-    if (props.returnTargetPath !== null) return props.returnTargetPath;
-    return props.entries.find(
-        (entry) => entry.isActive || entry.containsActive,
-    )?.path ?? null;
+const { renderedRows, rowsHeight, entryStride, focusedRowKey, onListFocusOut, onEntryTab } = useVirtualDirectoryRows({
+    entries: () => props.entries,
+    rowsEl,
+    viewportTop: scrollTop,
+    viewportHeight,
+    entryHeight,
+    entryGap,
 });
+
+const syncScrollTop = () => {
+    scrollTop.value = Math.max(0, listEl.value?.scrollTop ?? 0);
+};
+
+const measureViewport = () => {
+    viewportHeight.value = listEl.value?.clientHeight ?? 0;
+    syncScrollTop();
+};
+
+const scrollToOffset = (top: number) => {
+    const list = listEl.value;
+    if (!list) return;
+    list.scrollTop = Math.max(0, top);
+    syncScrollTop();
+};
+
+const scrollToEntry = (index: number) => {
+    const rows = rowsEl.value;
+    if (!rows) return;
+    scrollToOffset(rows.offsetTop + index * entryStride - (viewportHeight.value - entryHeight) / 2);
+};
+
+let resizeObserver: ResizeObserver | undefined;
+onMounted(() => {
+    measureViewport();
+    if (listEl.value && typeof ResizeObserver !== "undefined") {
+        resizeObserver = new ResizeObserver(measureViewport);
+        resizeObserver.observe(listEl.value);
+    }
+});
+onUnmounted(() => resizeObserver?.disconnect());
+
+const highlightedEntry = computed(() => {
+    if (props.isLoading) return null;
+
+    const returnTargetPath = props.returnTargetPath;
+    if (returnTargetPath !== null) {
+        const index = props.entries.findIndex(
+            (entry) => entry.type === "DIR" && entry.path === returnTargetPath,
+        );
+        if (index >= 0) return { index, className: "network-entry--return-target" };
+    }
+
+    const playingIndex = props.entries.findIndex((entry) => entry.isActive);
+    if (playingIndex >= 0) return { index: playingIndex, className: "network-entry--active" };
+
+    const playingFolderIndex = props.entries.findIndex((entry) => entry.containsActive);
+    return playingFolderIndex >= 0
+        ? { index: playingFolderIndex, className: "network-entry--contains-active" }
+        : null;
+});
+const scrollEntryIndex = computed(() => highlightedEntry.value?.index ?? -1);
 
 let refreshScrollTop: number | null = null;
 watch(
@@ -49,23 +110,29 @@ watch(
         () => props.networkPath,
         () => props.returnTargetPath,
         () => props.currentUrl,
-        scrollEntryPath,
+        scrollEntryIndex,
         () => props.isLoading,
+        () => props.entries.length,
     ],
     (
-        [list, isVisible, path, returnTarget, url, entryPath, isLoading],
+        [list, isVisible, path, returnTarget, url, entryIndex, isLoading],
         [previousList, wasVisible, previousPath, previousReturnTarget, previousUrl],
     ) => {
         if (!list || !isVisible) {
             refreshScrollTop = null;
+            focusedRowKey.value = null;
             return;
         }
 
-        const isEnteringDirectory = list !== previousList || !wasVisible || path !== previousPath;
+        measureViewport();
+        const directoryChanged = list !== previousList || path !== previousPath;
+        const isEnteringDirectory = directoryChanged || !wasVisible;
+        if (isLoading || isEnteringDirectory) focusedRowKey.value = null;
         if (isEnteringDirectory) refreshScrollTop = null;
+        if (directoryChanged) scrollToOffset(0);
         if (refreshScrollTop !== null) {
             if (isLoading) return;
-            list.scrollTop = refreshScrollTop;
+            scrollToOffset(refreshScrollTop);
             refreshScrollTop = null;
             pendingScroll = false;
             return;
@@ -78,25 +145,22 @@ watch(
             // Playback can change the URL while the file list is still visible.
             pendingScroll = false;
         }
-        if (!pendingScroll || entryPath === null) return;
-
-        const entry = list.querySelector<HTMLElement>(
-            returnTarget !== null
-                ? ".network-entry--return-target"
-                : ".network-entry--active, .network-entry--contains-active",
-        );
-        if (!entry) return;
+        if (!pendingScroll || entryIndex < 0 || !rowsEl.value) return;
 
         pendingScroll = false;
-        const top = entry.offsetTop - (list.clientHeight - entry.clientHeight) / 2;
-        list.scrollTo({ top: Math.max(0, top), behavior: "auto" });
+        scrollToEntry(entryIndex);
     },
     { flush: "post" },
 );
 </script>
 
 <template>
-    <div ref="listEl" class="network-browser-list">
+    <div
+        ref="listEl"
+        class="network-browser-list"
+        @scroll.passive="syncScrollTop"
+        @focusout="onListFocusOut"
+    >
         <div class="network-browser-content">
             <div
                 v-if="props.isLoading"
@@ -108,20 +172,28 @@ watch(
                     {{ tr("Loading") }} {{ props.networkPath }}
                 </div>
             </div>
-            <template v-else>
+            <div
+                v-else-if="props.entries.length"
+                ref="rowsEl"
+                class="network-browser-rows"
+                :style="{ height: rowsHeight + 'px', '--network-entry-height': entryHeight + 'px' }"
+            >
                 <button
-                    v-for="file in props.entries"
-                    :key="file.path"
+                    v-for="{ file, index, rowKey } in renderedRows"
+                    :key="rowKey"
                     class="network-entry"
-                    :class="{
-                        'network-entry--dir': file.type === 'DIR',
-                        'network-entry--parent': file.isParent,
-                        'network-entry--active': file.isActive,
-                        'network-entry--contains-active':
-                            file.containsActive,
-                        'network-entry--return-target': file.path === props.returnTargetPath,
-                    }"
+                    :class="[
+                        {
+                            'network-entry--dir': file.type === 'DIR',
+                            'network-entry--parent': file.isParent,
+                        },
+                        highlightedEntry?.index === index ? highlightedEntry.className : undefined,
+                    ]"
                     type="button"
+                    :style="{ top: index * entryStride + 'px' }"
+                    :data-entry-index="index"
+                    @focus="focusedRowKey = rowKey"
+                    @keydown.tab="onEntryTab($event, index, scrollToEntry)"
                     @click="emit('entry-click', file)"
                 >
                     <div
@@ -199,13 +271,13 @@ watch(
                         <path d="M9 6l6 6-6 6" />
                     </svg>
                 </button>
-                <div v-if="!props.hasFiles" class="panel__empty">
-                    <div class="panel__empty-title">{{ tr("Empty folder") }}</div>
-                    <div class="panel__empty-body">
-                        {{ tr("No files found for this location.") }}
-                    </div>
+            </div>
+            <div v-else-if="!props.hasFiles" class="panel__empty">
+                <div class="panel__empty-title">{{ tr("Empty folder") }}</div>
+                <div class="panel__empty-body">
+                    {{ tr("No files found for this location.") }}
                 </div>
-            </template>
+            </div>
         </div>
     </div>
 </template>

@@ -811,6 +811,7 @@
     z-index: 1;
     overflow-x: hidden;
     overflow-y: scroll;
+    overflow-anchor: none;
 }
 
 .network-browser-content {
@@ -821,8 +822,16 @@
     gap: 8px;
 }
 
-.network-entry {
+.network-browser-rows {
+    position: relative;
     flex: none;
+}
+
+.network-entry {
+    position: absolute;
+    inset-inline: 0;
+    width: 100%;
+    height: var(--network-entry-height);
     min-width: 0;
     box-sizing: border-box;
     border: 1px solid var(--network-item-divider);
@@ -835,7 +844,6 @@
     align-items: center;
     cursor: pointer;
     text-align: left;
-    position: relative;
     transition:
         border-color 0.16s ease,
         transform 0.16s ease;
@@ -899,6 +907,7 @@
 .network-entry__name {
     font-size: 13px;
     font-weight: 600;
+    line-height: 16px;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -908,8 +917,15 @@
     display: flex;
     gap: 10px;
     font-size: 11px;
+    line-height: 13px;
     color: var(--network-item-secondary);
     white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.network-entry__meta > span {
+    min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
 }
