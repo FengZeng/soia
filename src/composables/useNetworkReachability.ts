@@ -7,7 +7,8 @@ const REFRESH_INTERVAL_MS = 30_000;
 type Target = Pick<NetworkConnection, "id" | "protocol" | "baseUrl">;
 
 export const useNetworkReachability = (
-  connections: Ref<NetworkConnection[]>,
+  connections: Readonly<Ref<NetworkConnection[]>>,
+  discoveryRevision: Readonly<Ref<number>>,
   isVisible: () => boolean,
 ) => {
   const targets = computed<Target[]>((previous = []) => {
@@ -74,7 +75,7 @@ export const useNetworkReachability = (
     clearTimeout(timer);
   };
 
-  watch([isVisible, targets], ([visible]) => {
+  watch([isVisible, targets, discoveryRevision], ([visible]) => {
     if (!visible) {
       stopChecking();
       return;
@@ -85,5 +86,5 @@ export const useNetworkReachability = (
 
   onUnmounted(stopChecking);
 
-  return { onlineConnectionIds, refreshReachability };
+  return { onlineConnectionIds };
 };

@@ -52,6 +52,8 @@ const isSettingEnabled = (
 export const useNetworkPanel = (isVisible: () => boolean) => {
     const {
         connections,
+        probeConnections,
+        discoveryRevision,
         selectedConnectionId,
         selectedConnection,
         setEditingConnectionId,
@@ -59,15 +61,17 @@ export const useNetworkPanel = (isVisible: () => boolean) => {
         createConnection,
         saveSelectedConnection,
         deleteSelectedConnection,
-        discoverConnections,
+        discoverConnections: onDiscoverConnections,
     } = useNetworkConnections();
     const browser = useNetworkBrowser(selectedConnectionId, selectedConnection);
     const viewMode = ref<NetworkPanelViewMode>("connections");
-    const { onlineConnectionIds, refreshReachability } = useNetworkReachability(
-        connections,
+    const { onlineConnectionIds } = useNetworkReachability(
+        probeConnections,
+        discoveryRevision,
         () => isVisible() && viewMode.value === "connections",
     );
     const hasConnected = ref(false);
+    let browserVisit = 0;
     const shouldStartAtRoot = ref(false);
     const activeConnectionLabel = computed(
         () => selectedConnection.value?.label || "Network",
@@ -143,11 +147,17 @@ export const useNetworkPanel = (isVisible: () => boolean) => {
     };
 
     const onConnect = async () => {
+        const visit = browserVisit;
+        const connectionId = selectedConnectionId.value;
+        const isCurrentVisit = () => viewMode.value === "browser" &&
+            browserVisit === visit && selectedConnectionId.value === connectionId;
         try {
             await saveSelectedConnection();
-            await browser.connect();
-            hasConnected.value = true;
+            if (isCurrentVisit() && await browser.connect()) {
+                hasConnected.value = true;
+            }
         } catch (error) {
+            if (!isCurrentVisit()) return;
             hasConnected.value = false;
             browser.errorMessage.value = toErrorMessage(
                 error,
@@ -162,6 +172,8 @@ export const useNetworkPanel = (isVisible: () => boolean) => {
         }
         const connection = selectedConnection.value;
         if (!connection) return;
+        browserVisit += 1;
+        browser.cancelBrowse();
         browser.networkPath.value = shouldStartAtRoot.value
             ? getRootPathForSelectedConnection()
             : connection.protocol === "http-dlna"
@@ -176,7 +188,7 @@ export const useNetworkPanel = (isVisible: () => boolean) => {
         if (viewMode.value !== "browser") return;
         browser.clearReturnTarget();
         const rootPath = getRootPathForSelectedConnection();
-        if (!hasConnected.value) {
+        if (!hasConnected.value && !browser.isLoading.value) {
             browser.networkPath.value = rootPath;
             return;
         }
@@ -184,8 +196,9 @@ export const useNetworkPanel = (isVisible: () => boolean) => {
             return;
         }
         try {
-            await openDirectory(rootPath, { rememberPath: false });
-            hasConnected.value = true;
+            if (await openDirectory(rootPath, { rememberPath: false })) {
+                hasConnected.value = true;
+            }
         } catch (error) {
             browser.errorMessage.value = toErrorMessage(
                 error,
@@ -195,13 +208,14 @@ export const useNetworkPanel = (isVisible: () => boolean) => {
     };
 
     const onBackToConnections = () => {
+        browserVisit += 1;
+        browser.cancelBrowse();
         viewMode.value = "connections";
     };
 
     const onRefresh = async () => {
         try {
-            await browser.refresh();
-            hasConnected.value = true;
+            if (await browser.refresh()) hasConnected.value = true;
         } catch (error) {
             browser.errorMessage.value = toErrorMessage(
                 error,
@@ -233,7 +247,7 @@ export const useNetworkPanel = (isVisible: () => boolean) => {
     };
 
     const onCreateConnection = (protocol = "webdav") => {
-        viewMode.value = "connections";
+        onBackToConnections();
         return createConnection(protocol);
     };
 
@@ -243,18 +257,13 @@ export const useNetworkPanel = (isVisible: () => boolean) => {
             browser.currentFiles.value = [];
             browser.errorMessage.value = "";
             hasConnected.value = false;
-            viewMode.value = "connections";
+            onBackToConnections();
         } catch (error) {
             browser.errorMessage.value = toErrorMessage(
                 error,
                 "Failed to delete connection",
             );
         }
-    };
-
-    const onDiscoverConnections = async () => {
-        void refreshReachability();
-        await discoverConnections();
     };
 
     const openEntry = async (entry: NetworkFileRow) => {
@@ -273,8 +282,8 @@ export const useNetworkPanel = (isVisible: () => boolean) => {
             revealDepartedFolder?: boolean;
         } = {},
     ) => {
-        await browser.openDirectory(path, { revealDepartedFolder });
-        if (!rememberPath) return;
+        const applied = await browser.openDirectory(path, { revealDepartedFolder });
+        if (!applied || !rememberPath) return applied;
         const connection = selectedConnection.value;
         if (connection) {
             connection.defaultPath = browser.networkPath.value;
@@ -282,6 +291,7 @@ export const useNetworkPanel = (isVisible: () => boolean) => {
         // `defaultPath` is the shared last-opened directory for this connection.
         // Persist it after a successful browse so remote clients can resume here too.
         await saveSelectedConnection();
+        return true;
     };
 
     const buildPlayRequest = (entry: NetworkFileRow): NetworkPlayRequest => {
@@ -357,6 +367,7 @@ export const useNetworkPanel = (isVisible: () => boolean) => {
         clearReturnTarget: browser.clearReturnTarget,
         networkPath: browser.networkPath,
         isLoading: browser.isLoading,
+        isRefreshing: browser.isRefreshing,
         connectionStatus,
         errorMessage: browser.errorMessage,
         hasFiles: browser.hasFiles,

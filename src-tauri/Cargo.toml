@@ -31,6 +31,7 @@ serde_json = "1"
 axum = { version = "0.7", features = ["ws"] }
 futures-util = "0.3"
 hyper-util = { version = "0.1.12", features = ["client-proxy"] }
+tower = { version = "0.5.2", features = ["util"] }
 rusqlite = { version = "0.31", features = ["bundled"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 roxmltree = "0.20"

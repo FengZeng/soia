@@ -1,4 +1,4 @@
-import { computed, nextTick, type Ref, ref } from "vue";
+import { computed, nextTick, type Ref, ref, shallowRef } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import type {
     NetworkBrowseEntry,
@@ -21,6 +21,12 @@ type DirectoryReturnTarget = {
     connectionId: string;
     parentPath: string;
     childPath: string;
+};
+
+type ActiveBrowse = {
+    connectionId: string;
+    isRefresh: boolean;
+    previousDirectory: { path: string; entries: NetworkFileRow[] };
 };
 
 const DLNA_ROOT_ID = "0";
@@ -95,7 +101,9 @@ export const useNetworkBrowser = (
 ) => {
     const networkPath = ref("/");
     const currentFiles = ref<NetworkFileRow[]>([]);
-    const isLoading = ref(false);
+    const activeBrowse = shallowRef<ActiveBrowse | null>(null);
+    const isLoading = computed(() => activeBrowse.value !== null);
+    const isRefreshing = computed(() => activeBrowse.value?.isRefresh === true);
     const errorMessage = ref("");
     const sortField = ref<NetworkSortField>("name");
     const sortDirection = ref<NetworkSortDirection>("asc");
@@ -124,6 +132,10 @@ export const useNetworkBrowser = (
 
     const clearReturnTarget = () => {
         returnTarget.value = null;
+    };
+
+    const cancelBrowse = () => {
+        activeBrowse.value = null;
     };
 
     const getConnectionCache = (connectionId: string) => {
@@ -184,10 +196,13 @@ export const useNetworkBrowser = (
     const browse = async (
         path: string,
         mode: "connect" | "browse",
-        options: { allowCache?: boolean; revealDepartedFolder?: boolean } = {},
+        options: { allowCache?: boolean; revealDepartedFolder?: boolean; isRefresh?: boolean } = {},
     ) => {
         const connectionId = selectedConnectionId.value;
-        if (!connectionId) return;
+        if (!connectionId) {
+            cancelBrowse();
+            return false;
+        }
         const protocol = selectedConnection.value?.protocol?.toLowerCase() ?? "webdav";
         const isDlna = isDlnaConnection.value;
         const normalize = isDlna ? normalizeObjectId : normalizePath;
@@ -214,26 +229,31 @@ export const useNetworkBrowser = (
         if (options.allowCache) {
             const cached = readCache(connectionId, targetPath);
             if (cached) {
+                cancelBrowse();
                 applyDirectory(targetPath, cached.map((entry) => ({ ...entry })));
                 errorMessage.value = "";
-                return;
+                return true;
             }
         }
-        const previousFiles = [...currentFiles.value];
+
         const isDirectoryBrowse = mode === "browse";
-        const isConnect = mode === "connect";
-        const shouldOptimisticNavigate = isDirectoryBrowse || isConnect;
+        const pendingBrowse = activeBrowse.value;
+        // An in-flight browse has already cleared the visible rows. Keep its rollback snapshot.
+        const previousDirectory = isDirectoryBrowse && pendingBrowse?.connectionId === connectionId
+            ? pendingBrowse.previousDirectory
+            : { path: previousPath, entries: isDirectoryBrowse ? [...currentFiles.value] : [] };
+        const request = { connectionId, isRefresh: options.isRefresh === true, previousDirectory };
+        activeBrowse.value = request;
+        const isCurrentBrowse = () => activeBrowse.value === request &&
+            selectedConnectionId.value === connectionId;
 
-        if (shouldOptimisticNavigate) {
-            // Optimistically enter target directory for immediate UI feedback.
-            networkPath.value = targetPath;
-            currentFiles.value = [];
-        }
-
-        isLoading.value = true;
+        // Show the destination while its files load.
+        networkPath.value = targetPath;
+        currentFiles.value = [];
         errorMessage.value = "";
-        await nextTick();
         try {
+            await nextTick();
+            if (!isCurrentBrowse()) return false;
             const result = await invoke<NetworkBrowseResult>("browse_network_connection", {
                 payload: {
                     connectionId,
@@ -242,6 +262,7 @@ export const useNetworkBrowser = (
                     path: targetPath,
                 },
             });
+            if (!isCurrentBrowse()) return false;
             const directoryPath = normalize(result.path);
             if (isDlna) {
                 trackDlnaNavigation(connectionId, directoryPath, result.entries);
@@ -249,7 +270,9 @@ export const useNetworkBrowser = (
             const entries = result.entries.map(mapBrowseEntry);
             applyDirectory(directoryPath, entries);
             writeCache(connectionId, directoryPath, entries);
+            return true;
         } catch (error) {
+            if (!isCurrentBrowse()) return false;
             const message =
                 error instanceof Error
                     ? error.message
@@ -258,24 +281,23 @@ export const useNetworkBrowser = (
                       : "Network browse failed";
             errorMessage.value = message;
             if (isDirectoryBrowse) {
-                networkPath.value = previousPath;
-                currentFiles.value = previousFiles;
+                networkPath.value = previousDirectory.path;
+                currentFiles.value = previousDirectory.entries;
             } else {
                 currentFiles.value = [];
             }
             throw error;
         } finally {
-            isLoading.value = false;
+            if (activeBrowse.value === request) cancelBrowse();
         }
     };
 
     const connect = async () => browse(networkPath.value, "connect");
 
-    const refresh = async () => browse(networkPath.value, "browse");
+    const refresh = async () => browse(networkPath.value, "browse", { isRefresh: true });
 
-    const openDirectory = async (path: string, options?: { revealDepartedFolder?: boolean }) => {
-        await browse(path, "browse", { allowCache: true, ...options });
-    };
+    const openDirectory = (path: string, options?: { revealDepartedFolder?: boolean }) =>
+        browse(path, "browse", { allowCache: true, ...options });
 
     const getAncestorPaths = (path: string) => {
         const connectionId = selectedConnectionId.value;
@@ -399,12 +421,14 @@ export const useNetworkBrowser = (
         returnTargetPath,
         clearReturnTarget,
         isLoading,
+        isRefreshing,
         errorMessage,
         sortField,
         sortDirection,
         sortedEntries,
         hasFiles,
         connect,
+        cancelBrowse,
         refresh,
         openDirectory,
         getAncestorPaths,

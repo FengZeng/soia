@@ -311,6 +311,12 @@ const createDraftConnection = (protocol = "webdav"): NetworkConnection => ({
 export const useNetworkConnections = () => {
     const connections = ref<NetworkConnection[]>([]);
     const selectedConnectionId = ref("");
+    const discoveryRevision = ref(0);
+    const mockConnections = new WeakSet<NetworkConnection>();
+    const isMockConnection = (connection: NetworkConnection) => mockConnections.has(toRaw(connection));
+    const probeConnections = computed(() =>
+        connections.value.filter((connection) => !isMockConnection(connection)),
+    );
     const discoveryOrigins = new WeakMap<NetworkConnection, {
         snapshot: NetworkConnection;
         usn: string | null;
@@ -325,6 +331,12 @@ export const useNetworkConnections = () => {
     let editingConnectionId: string | null = null;
     let discoveryEventUnlisten: UnlistenFn | null = null;
     let discoveryEventListenPromise: Promise<void> | null = null;
+
+    const cloneMockConnection = (template: NetworkConnection) => {
+        const connection = cloneConnection(template);
+        mockConnections.add(connection);
+        return connection;
+    };
 
     const selectedConnection = computed(() => {
         if (!selectedConnectionId.value) return null;
@@ -414,6 +426,10 @@ export const useNetworkConnections = () => {
             return;
         }
 
+        const realMatches = matches.filter((row) => !isMockConnection(row));
+        const replaceableMocks = matches.filter((row) =>
+            isMockConnection(row) && row.id !== editingConnectionId && !savingConnections.has(toRaw(row)),
+        );
         let continuations: NetworkConnection[] = [];
         if (finalSmb && (uniqueAliases.length || (fallback && !finalSmb.addressByHostname.has(key)))) {
             const identities = new Set((fallback ? [fallback] : uniqueAliases).map(smbAliasIdentity));
@@ -431,7 +447,7 @@ export const useNetworkConnections = () => {
         }
         const continuation = continuations.find((row) => row.id === selectedConnectionId.value) ?? continuations[0];
         let existing: NetworkConnection | undefined =
-            matches.find((connection) => !unmodifiedDiscovery(connection)) ?? continuation ?? matches[0];
+            realMatches.find((connection) => !unmodifiedDiscovery(connection)) ?? continuation ?? realMatches[0];
         if (!existing && mapped.protocol === "http-dlna" && discoveredConnection.usn) {
             existing = connections.value.find((connection) => {
                 const origin = discoveryOrigins.get(toRaw(connection));
@@ -453,8 +469,8 @@ export const useNetworkConnections = () => {
         };
         if (existing) {
             const origin = unmodifiedDiscovery(existing);
-            const duplicates = [...matches, ...continuations].filter((row) => row !== existing && unmodifiedDiscovery(row));
-            removeDiscoveryRows(duplicates, scan, existing);
+            const duplicates = [...realMatches, ...continuations].filter((row) => row !== existing && unmodifiedDiscovery(row));
+            removeDiscoveryRows([...duplicates, ...replaceableMocks], scan, existing);
             if (!origin) return;
             if (isSmb && finalSmb) origin.currentSmbAliases = verifiedAliases;
             if (verifiedAliases.length) origin.smbAliases = verifiedAliases;
@@ -486,6 +502,7 @@ export const useNetworkConnections = () => {
         });
         rememberLiveSmb(mapped);
         connections.value = [...connections.value, mapped];
+        removeDiscoveryRows(replaceableMocks, scan, mapped);
         ensureSelection();
         return mapped.id;
     };
@@ -558,7 +575,7 @@ export const useNetworkConnections = () => {
             loaded.length > 0
                 ? loaded
                 : shouldUseMockConnections
-                  ? mockSeedConnections.map(cloneConnection)
+                  ? mockSeedConnections.map(cloneMockConnection)
                   : [];
         ensureSelection();
     };
@@ -637,6 +654,21 @@ export const useNetworkConnections = () => {
         applySavedConnections(saved, connection.id);
     };
 
+    const addMockDiscoveryResults = () => {
+        const existingIds = new Set(connections.value.map((connection) => connection.id));
+        const existingKeys = new Set(connections.value.map(discoveryConnectionKey));
+        const discovered = mockDiscoveredConnections
+            .filter((connection) => {
+                const key = discoveryConnectionKey(connection);
+                return !existingIds.has(connection.id) && (!key || !existingKeys.has(key));
+            })
+            .map(cloneMockConnection);
+        if (!discovered.length) return 0;
+        connections.value = [...connections.value, ...discovered];
+        ensureSelection();
+        return discovered.length;
+    };
+
     const discoverConnections = async () => {
         const scan: DiscoveryScan = {
             id: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
@@ -662,27 +694,21 @@ export const useNetworkConnections = () => {
             return scan.updatedIds.size;
         } catch (error) {
             if (activeDiscoveryScan !== scan) return 0;
-            if (!shouldUseMockConnections) {
-                throw error;
-            }
+            if (!shouldUseMockConnections) throw error;
+            return addMockDiscoveryResults();
         } finally {
-            if (activeDiscoveryScan === scan) activeDiscoveryScan = null;
+            if (activeDiscoveryScan === scan) {
+                activeDiscoveryScan = null;
+                // Publish completion in the same tick as the final connection changes.
+                discoveryRevision.value += 1;
+            }
         }
-
-        const existingIds = new Set(
-            connections.value.map((connection) => connection.id),
-        );
-        const discovered = mockDiscoveredConnections
-            .filter((connection) => !existingIds.has(connection.id))
-            .map(cloneConnection);
-        if (!discovered.length) return 0;
-        connections.value = [...connections.value, ...discovered];
-        ensureSelection();
-        return discovered.length;
     };
 
     return {
         connections,
+        probeConnections,
+        discoveryRevision,
         selectedConnectionId,
         selectedConnection,
         setEditingConnectionId,

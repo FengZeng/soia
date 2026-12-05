@@ -6,6 +6,7 @@ import { settingsLocale, translateSettingsText } from "../../i18n";
 const props = defineProps<{
     isVisible: boolean;
     isLoading: boolean;
+    isRefreshing: boolean;
     networkPath: string;
     returnTargetPath: string | null;
     currentUrl: string;
@@ -29,6 +30,17 @@ const scrollEntryPath = computed(() => {
     )?.path ?? null;
 });
 
+let refreshScrollTop: number | null = null;
+watch(
+    () => props.isRefreshing,
+    (isRefreshing) => {
+        if (isRefreshing && props.isVisible) {
+            // Capture the current offset before the loading state removes the rows.
+            refreshScrollTop = listEl.value?.scrollTop ?? null;
+        }
+    },
+);
+
 let pendingScroll = false;
 watch(
     [
@@ -38,14 +50,27 @@ watch(
         () => props.returnTargetPath,
         () => props.currentUrl,
         scrollEntryPath,
+        () => props.isLoading,
     ],
     (
-        [list, isVisible, path, returnTarget, url, entryPath],
+        [list, isVisible, path, returnTarget, url, entryPath, isLoading],
         [previousList, wasVisible, previousPath, previousReturnTarget, previousUrl],
     ) => {
-        if (!list || !isVisible) return;
+        if (!list || !isVisible) {
+            refreshScrollTop = null;
+            return;
+        }
 
         const isEnteringDirectory = list !== previousList || !wasVisible || path !== previousPath;
+        if (isEnteringDirectory) refreshScrollTop = null;
+        if (refreshScrollTop !== null) {
+            if (isLoading) return;
+            list.scrollTop = refreshScrollTop;
+            refreshScrollTop = null;
+            pendingScroll = false;
+            return;
+        }
+
         const hasNewReturnTarget = returnTarget !== null && returnTarget !== previousReturnTarget;
         if (isEnteringDirectory || hasNewReturnTarget) {
             pendingScroll = true;

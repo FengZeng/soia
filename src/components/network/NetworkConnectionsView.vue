@@ -25,11 +25,39 @@ const formatProtocolLabel = (protocol: string) => {
   return !normalized || normalized === "WEBDAV" ? "WebDAV" : normalized;
 };
 
+const formatConnectionAddress = ({ baseUrl, protocol }: NetworkConnection) => {
+  const address = baseUrl?.trim();
+  if (!address) return tr("Not configured");
+
+  // Match the backend's HTTP URL normalization for older saved connections.
+  const protocolName = protocol?.trim().toLowerCase() ?? "";
+  const usesHttp = ["", "webdav", "dlna", "http-dlna"].includes(protocolName);
+  const prefix = usesHttp && !/^[a-z][a-z\d+.-]*:\/\//i.test(address) ? "http://" : "";
+  const input = prefix + address;
+  let url: URL | undefined;
+  try {
+    url = new URL(input);
+  } catch {
+    // A malformed address can still expose user info in its authority.
+  }
+  if (url && !url.username && !url.password) return address;
+
+  const authority = /^(?:https?|ftp):/i.test(url?.protocol ?? input)
+    ? /^((?:https?|ftp):[/\\\t\r\n]*)[^/\\?#]*@/i
+    : /^((?:[a-z][a-z\d+.-]*:)?\/\/)?[^/?#]*@/i;
+  const masked = input.replace(authority, "$1");
+  if (!url || masked !== input) return masked.slice(prefix.length) || tr("Not configured");
+
+  // Use the parsed form if the original authority could not be isolated.
+  url.username = "";
+  url.password = "";
+  return url.href.slice(prefix.length);
+};
+
 const cards = computed(() => props.networkConnections.map((connection) => ({
   connection,
   protocol: formatProtocolLabel(connection.protocol),
-  address: connection.baseUrl?.trim()
-    .replace(/^([a-z][a-z\d+.-]*:\/\/)[^/?#]*@/i, "$1") || tr("Not configured"),
+  address: formatConnectionAddress(connection),
   account: connection.username || tr("Anonymous"),
 })));
 </script>

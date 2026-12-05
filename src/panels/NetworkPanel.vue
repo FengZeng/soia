@@ -43,6 +43,7 @@ const {
     selectedConnectionConfig,
     networkPath,
     isLoading,
+    isRefreshing,
     connectionStatus,
     errorMessage,
     openEntry,
@@ -456,7 +457,8 @@ const onPathCrumbClick = async (path: string) => {
     await onBrowsePath(path);
 };
 
-const onRefreshClick = async () => {
+const refreshDirectory = async () => {
+    if (isLoading.value || isSwitchingView.value) return;
     await onRefresh();
 };
 
@@ -820,7 +822,7 @@ const onCreateConnectionSubmit = async () => {
         setEditingConnectionId(null);
         resetCreateForm();
         if (shouldRefreshBrowserAfterSave) {
-            await onRefresh();
+            await refreshDirectory();
         }
     } catch (error) {
         createError.value = toErrorMessage(
@@ -1168,7 +1170,8 @@ const deleteConfirmMessage = computed(
                         type="button"
                         :aria-label="tr('Refresh')"
                         :title="tr('Refresh')"
-                        @click="onRefreshClick"
+                        :disabled="isLoading || isSwitchingView"
+                        @click="refreshDirectory"
                     >
                         <svg
                             viewBox="0 0 24 24"
@@ -1202,6 +1205,7 @@ const deleteConfirmMessage = computed(
                 key="browser"
                 :is-visible="props.isVisible"
                 :is-loading="isLoading || isSwitchingView"
+                :is-refreshing="isRefreshing"
                 :network-path="networkPath"
                 :return-target-path="returnTargetPath"
                 :current-url="props.currentUrl"

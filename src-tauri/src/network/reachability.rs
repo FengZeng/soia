@@ -4,13 +4,15 @@ use crate::store::network_connection_store::{list_network_connections, NetworkCo
 use futures_util::stream::{self, StreamExt};
 use hyper_util::client::proxy::matcher::Matcher;
 use reqwest::header::{HeaderMap, PROXY_AUTHENTICATE};
-use reqwest::{Client, ClientBuilder, StatusCode};
+use reqwest::{Client, ClientBuilder, Response, StatusCode};
 use serde::Deserialize;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::time::Duration;
 use tokio::net::TcpStream;
-use tokio::time::timeout;
+use tokio::sync::mpsc;
+use tokio::time::{timeout, timeout_at, Instant};
+use tower::util::MapResponseLayer;
 use url::{Host, Url};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -100,13 +102,37 @@ fn endpoint(
 fn http_probe_builder() -> ClientBuilder {
     Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
-        .read_timeout(HTTP_RESPONSE_TIMEOUT)
+        .timeout(CONNECT_TIMEOUT + HTTP_RESPONSE_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
 }
 
+async fn send_probe(builder: ClientBuilder, url: Url) -> Option<Response> {
+    let (notify_connected, mut connected) = mpsc::channel(1);
+    // A fresh client ties the connector signal to this probe alone.
+    let client = builder
+        // The connector finishes after TCP, proxy negotiation, and TLS are ready.
+        .connector_layer(MapResponseLayer::new(move |connection| {
+            let _ = notify_connected.try_send(Instant::now());
+            connection
+        }))
+        .build()
+        .ok()?;
+    let request = client.head(url).send();
+    tokio::pin!(request);
+
+    tokio::select! {
+        Some(connected_at) = connected.recv() => {
+            timeout_at(connected_at + HTTP_RESPONSE_TIMEOUT, request).await.ok()?.ok()
+        }
+        result = &mut request => result.ok(),
+    }
+}
+
 enum HttpProbeProxy {
-    Explicit,
+    Explicit(reqwest::Proxy),
     System(Matcher),
+    #[cfg(test)]
+    Direct,
 }
 
 impl HttpProbeProxy {
@@ -116,36 +142,34 @@ impl HttpProbeProxy {
         }
 
         match self {
-            Self::Explicit => true, // The app's proxy setting accepts only HTTP proxies.
+            Self::Explicit(_) => true, // The app's proxy setting accepts only HTTP proxies.
             Self::System(matcher) => url
                 .as_str()
                 .parse()
                 .ok()
                 .and_then(|uri| matcher.intercept(&uri))
                 .is_some_and(|proxy| matches!(proxy.uri().scheme_str(), Some("http" | "https"))),
+            #[cfg(test)]
+            Self::Direct => false,
+        }
+    }
+
+    fn configure(&self, builder: ClientBuilder) -> ClientBuilder {
+        match self {
+            Self::Explicit(proxy) => builder.proxy(proxy.clone()),
+            Self::System(_) => builder,
+            #[cfg(test)]
+            Self::Direct => builder.no_proxy(),
         }
     }
 }
 
-struct HttpProbeClient {
-    client: Client,
-    proxy: HttpProbeProxy,
-}
-
-fn unpinned_client(proxy: Option<&str>) -> Result<HttpProbeClient, reqwest::Error> {
-    let builder = http_probe_builder();
-    let (builder, proxy) = match proxy {
-        Some(proxy) => (
-            builder.proxy(reqwest::Proxy::all(proxy)?),
-            HttpProbeProxy::Explicit,
-        ),
+fn unpinned_proxy(proxy: Option<&str>) -> Result<HttpProbeProxy, reqwest::Error> {
+    match proxy {
+        Some(proxy) => Ok(HttpProbeProxy::Explicit(reqwest::Proxy::all(proxy)?)),
         // Match reqwest's automatic decisions without changing its connector.
-        None => (builder, HttpProbeProxy::System(Matcher::from_system())),
-    };
-    Ok(HttpProbeClient {
-        client: builder.build()?,
-        proxy,
-    })
+        None => Ok(HttpProbeProxy::System(Matcher::from_system())),
+    }
 }
 
 fn has_proxy_status_error(headers: &HeaderMap) -> bool {
@@ -173,35 +197,28 @@ fn has_proxy_status_error(headers: &HeaderMap) -> bool {
     })
 }
 
-async fn is_reachable(endpoint: Endpoint, default_http_client: Option<&HttpProbeClient>) -> bool {
+async fn is_reachable(endpoint: Endpoint, default_http_proxy: Option<&HttpProbeProxy>) -> bool {
     match endpoint {
         Endpoint::Http { url, certificate } => {
-            let (client, forwarded) = match certificate {
-                Some(certificate) => (
-                    crate::network::tls::configure_pinned_client_builder(
-                        http_probe_builder(),
-                        Some(certificate.as_str()),
-                    )
-                    .ok()
-                    .and_then(|builder| {
-                        builder.redirect(reqwest::redirect::Policy::none()).build().ok()
-                    }),
-                    false,
-                ),
-                None => {
-                    let Some(client) = default_http_client else {
+            let builder = http_probe_builder();
+            let (builder, forwarded) = match certificate {
+                Some(certificate) => {
+                    let Ok(pinned) = crate::network::tls::configure_pinned_client_builder(
+                        builder,
+                        Some(&certificate),
+                    ) else {
                         return false;
                     };
-                    (
-                        Some(client.client.clone()),
-                        client.proxy.forwards_plain_http(&url),
-                    )
+                    (pinned.redirect(reqwest::redirect::Policy::none()), false)
+                }
+                None => {
+                    let Some(proxy) = default_http_proxy else {
+                        return false;
+                    };
+                    (proxy.configure(builder), proxy.forwards_plain_http(&url))
                 }
             };
-            let Some(client) = client else {
-                return false;
-            };
-            client.head(url).send().await.is_ok_and(|response| {
+            send_probe(builder, url).await.is_some_and(|response| {
                 let status = response.status();
                 let headers = response.headers();
                 let ambiguous_proxy_response =
@@ -237,11 +254,11 @@ fn group_endpoints(
 
 async fn check_endpoints(
     endpoints: HashMap<Endpoint, Vec<String>>,
-    default_http_client: Option<&HttpProbeClient>,
+    default_http_proxy: Option<&HttpProbeProxy>,
 ) -> Vec<String> {
     stream::iter(endpoints)
         .map(|(endpoint, ids)| async move {
-            if is_reachable(endpoint, default_http_client).await {
+            if is_reachable(endpoint, default_http_proxy).await {
                 ids
             } else {
                 Vec::new()
@@ -268,33 +285,37 @@ pub(crate) async fn check_connections(
         None
     };
     let endpoints = group_endpoints(targets, saved.as_deref());
-    let default_http_client = if endpoints
+    let default_http_proxy = if endpoints
         .keys()
         .any(|endpoint| matches!(endpoint, Endpoint::Http { certificate: None, .. }))
     {
         crate::network::proxy::current_proxy_key(app)
             .ok()
-            .and_then(|proxy| unpinned_client(proxy.as_deref()).ok())
+            .and_then(|proxy| unpinned_proxy(proxy.as_deref()).ok())
     } else {
         None
     };
-    check_endpoints(endpoints, default_http_client.as_ref()).await
+    check_endpoints(endpoints, default_http_proxy.as_ref()).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        check_endpoints, endpoint, group_endpoints, http_probe_builder, unpinned_client,
-        Endpoint, HttpProbeClient, HttpProbeProxy, NetworkConnectionTarget, CONNECT_TIMEOUT,
+        check_endpoints, endpoint, group_endpoints, unpinned_proxy, Endpoint, HttpProbeProxy,
+        NetworkConnectionTarget, CONNECT_TIMEOUT,
         HTTP_RESPONSE_TIMEOUT,
     };
     use crate::store::network_connection_store::NetworkConnectionRecord;
     use hyper_util::client::proxy::matcher::Matcher;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use std::collections::HashMap;
+    use std::sync::Arc;
     use std::time::Duration;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
     use tokio::net::{TcpListener, TcpSocket};
     use tokio::task::JoinHandle;
     use tokio::time::{sleep, timeout};
+    use tokio_rustls::TlsAcceptor;
     use url::Url;
 
     fn target(id: &str, protocol: &str, base_url: &str) -> NetworkConnectionTarget {
@@ -390,6 +411,30 @@ mod tests {
         assert_eq!(online, ["ftp", "smb"]);
     }
 
+    async fn reply(
+        socket: impl AsyncRead + AsyncWrite + Unpin,
+        status: &str,
+        headers: &str,
+        delay: Duration,
+    ) -> String {
+        let mut socket = BufReader::new(socket);
+        let mut request = String::new();
+        loop {
+            let mut line = String::new();
+            if socket.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                break;
+            }
+            request.push_str(&line);
+        }
+        if !delay.is_zero() {
+            sleep(delay).await;
+        }
+        let response =
+            format!("HTTP/1.1 {status}\r\n{headers}Content-Length: 0\r\nConnection: close\r\n\r\n");
+        socket.get_mut().write_all(response.as_bytes()).await.unwrap();
+        request
+    }
+
     fn reply_once(
         listener: TcpListener,
         status: &'static str,
@@ -398,22 +443,7 @@ mod tests {
     ) -> JoinHandle<String> {
         tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
-            let mut socket = BufReader::new(socket);
-            let mut request = String::new();
-            loop {
-                let mut line = String::new();
-                if socket.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
-                    break;
-                }
-                request.push_str(&line);
-            }
-            if !delay.is_zero() {
-                sleep(delay).await;
-            }
-            let response =
-                format!("HTTP/1.1 {status}\r\n{headers}Content-Length: 0\r\nConnection: close\r\n\r\n");
-            socket.get_mut().write_all(response.as_bytes()).await.unwrap();
-            request
+            reply(socket, status, headers, delay).await
         })
     }
 
@@ -453,7 +483,7 @@ mod tests {
         ] {
             let proxy = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
             let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
-            let client = unpinned_client(Some(&proxy_url)).unwrap();
+            let client = unpinned_proxy(Some(&proxy_url)).unwrap();
             let response = reply_once(proxy, status, headers, Duration::ZERO);
             let endpoints = group_endpoints(vec![target(
                 "dav",
@@ -474,10 +504,7 @@ mod tests {
 
     #[tokio::test]
     async fn accepts_origin_redirects_and_auth_errors_without_following_redirects() {
-        let client = HttpProbeClient {
-            client: http_probe_builder().no_proxy().build().unwrap(),
-            proxy: HttpProbeProxy::System(Matcher::builder().build()),
-        };
+        let client = HttpProbeProxy::Direct;
         for (status, headers, is_online) in [
             ("302 Found", "Location: /redirect\r\n", true),
             ("401 Unauthorized", "", true),
@@ -515,10 +542,7 @@ mod tests {
 
     #[tokio::test]
     async fn accepts_delayed_http_response_and_bounds_stalled_response() {
-        let client = HttpProbeClient {
-            client: http_probe_builder().no_proxy().build().unwrap(),
-            proxy: HttpProbeProxy::System(Matcher::builder().build()),
-        };
+        let client = HttpProbeProxy::Direct;
         let delayed = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let stalled = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let delayed_address = delayed.local_addr().unwrap();
@@ -540,7 +564,7 @@ mod tests {
             Some(&[]),
         );
         let online = timeout(
-            HTTP_RESPONSE_TIMEOUT + Duration::from_secs(2),
+            HTTP_RESPONSE_TIMEOUT + Duration::from_millis(900),
             check_endpoints(endpoints, Some(&client)),
         )
         .await
@@ -549,5 +573,85 @@ mod tests {
         stalled_response.abort();
         assert_eq!(online, ["delayed"]);
         assert!(delayed_response.await.unwrap().starts_with("HEAD / HTTP/1.1\r\n"));
+    }
+
+    #[tokio::test]
+    async fn starts_http_response_timeout_after_tls_setup() {
+        const CERTIFICATE: &[u8] = include_bytes!("fixtures/webdav_tls/self-signed-server.der");
+        const KEY: &[u8] = include_bytes!("fixtures/webdav_tls/test-server-key.der");
+        let tls = rustls::ServerConfig::builder_with_provider(
+            Arc::new(rustls::crypto::ring::default_provider()),
+        )
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(CERTIFICATE)],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(KEY)),
+        )
+        .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(tls));
+        let certificate: String = CERTIFICATE.iter().map(|byte| format!("{byte:02x}")).collect();
+
+        let delayed = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let stalled = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let delayed_address = delayed.local_addr().unwrap();
+        let stalled_address = stalled.local_addr().unwrap();
+        let delayed_acceptor = acceptor.clone();
+        let delayed_response = async move {
+            let (socket, _) = timeout(CONNECT_TIMEOUT, delayed.accept())
+                .await
+                .expect("probe did not connect to the delayed TLS fixture")
+                .expect("delayed TLS fixture failed to accept a connection");
+            // Each phase fits its own deadline but together they exceed three seconds.
+            sleep(Duration::from_millis(1100)).await;
+            let socket = delayed_acceptor.accept(socket).await.unwrap();
+            reply(socket, "200 OK", "", Duration::from_millis(2250)).await
+        };
+        let stalled_response = async move {
+            let (socket, _) = timeout(CONNECT_TIMEOUT, stalled.accept())
+                .await
+                .expect("probe did not connect to the stalled TLS fixture")
+                .expect("stalled TLS fixture failed to accept a connection");
+            sleep(CONNECT_TIMEOUT + Duration::from_millis(250)).await;
+            if let Ok(socket) = acceptor.accept(socket).await {
+                Some(reply(socket, "200 OK", "", Duration::ZERO).await)
+            } else {
+                None
+            }
+        };
+
+        let endpoints = HashMap::from([
+            (
+                Endpoint::Http {
+                    url: Url::parse(&format!("https://{delayed_address}/")).unwrap(),
+                    certificate: Some(certificate.clone()),
+                },
+                vec!["delayed".to_owned()],
+            ),
+            (
+                Endpoint::Http {
+                    url: Url::parse(&format!("https://{stalled_address}/")).unwrap(),
+                    certificate: Some(certificate),
+                },
+                vec!["stalled".to_owned()],
+            ),
+        ]);
+        let (online, delayed_request, stalled_request) = timeout(
+            CONNECT_TIMEOUT + HTTP_RESPONSE_TIMEOUT + Duration::from_secs(1),
+            async {
+                tokio::join!(
+                    check_endpoints(endpoints, None),
+                    delayed_response,
+                    stalled_response,
+                )
+            },
+        )
+        .await
+        .expect("TLS probes and fixtures did not finish within the test deadline");
+
+        assert_eq!(online, ["delayed"]);
+        assert!(delayed_request.starts_with("HEAD / HTTP/1.1\r\n"));
+        assert!(stalled_request.is_none(), "stalled TLS fixture completed the handshake");
     }
 }
