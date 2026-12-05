@@ -128,6 +128,9 @@ pub struct SaveNetworkConnectionDto {
     pub base_url: String,
     pub username: String,
     pub password: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub smb_use_explicit_credentials: Option<bool>,
     pub default_path: String,
 }
 

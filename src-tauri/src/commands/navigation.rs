@@ -348,6 +348,8 @@ async fn resolve_direction_plan(
         ).unwrap_or(None).or(adjacent.title);
         (adjacent.playback_key, title, None)
     };
+    let target = state.direct_smb_sources.protect_key(&target)
+        .map_err(|message| CoreErrorDto::NavigationFailed { message })?.into_owned();
     // A cast EOF can still lose to receiver controls while its source is being prepared.
     // Keep navigation anchored at the active item until we are ready to load the receiver.
     if !matches!(trigger, NavigationTrigger::CastEndOfFile)

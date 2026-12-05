@@ -56,7 +56,8 @@ const normalizeHttpUrl = (value: string) => {
 
 const autoLabel = (baseUrl: string) => {
   if (isSmb.value) {
-    const host = form.host.trim();
+    const authority = form.host.trim();
+    const host = authority.slice(authority.lastIndexOf("@") + 1);
     const share = form.share.trim().replace(/^\/+/, "");
     return share ? `${share} @ ${host}` : host;
   }
@@ -77,6 +78,9 @@ const submit = () => {
   const username = isSmb.value && form.group.trim()
     ? `${form.group.trim()};${form.username.trim()}`
     : form.username.trim();
+  const smbUseExplicitCredentials = isSmb.value && (username || form.password || !host.includes("@"))
+    ? true
+    : undefined;
 
   emit("submit", {
     id: `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
@@ -85,6 +89,7 @@ const submit = () => {
     baseUrl,
     username: isDlna.value ? "" : username,
     password: isDlna.value ? "" : form.password,
+    smbUseExplicitCredentials,
     defaultPath: form.defaultPath.trim() || (isDlna.value ? "0" : "/"),
   });
 };

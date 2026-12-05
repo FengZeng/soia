@@ -43,6 +43,7 @@ pub struct AppState {
     pub(crate) playback_service: core::playback_service::PlaybackService,
     pub(crate) casting_service: casting::CastingService,
     pub(crate) playback_load_coordinator: core::playback_loading::PlaybackLoadCoordinator,
+    pub(crate) direct_smb_sources: playback_source::direct_smb::DirectSmbSources,
     pub(crate) track_selection: core::track_selection::TrackSelectionRuntime,
     pub(crate) navigation_service: core::navigation::NavigationService,
     pub(crate) playlist_service: core::playlist_service::PlaylistService,

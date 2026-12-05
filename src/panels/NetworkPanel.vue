@@ -769,17 +769,13 @@ const onCreateConnectionSubmit = async () => {
         const normalizedLabel = label || buildAutoConnectionLabel(baseUrl);
         const shouldRefreshBrowserAfterSave =
             isEditing && viewMode.value === "browser";
-        if (isEditing) {
-            selectedConnection.value = editingConnectionId.value ?? "";
-        } else {
-            onCreateConnection(createForm.protocol);
-        }
-        const connection = selectedConnectionConfig.value as
-            | NetworkConnection
-            | null;
+        const connection = isEditing
+            ? networkConnections.value.find((row) => row.id === editingConnectionId.value)
+            : onCreateConnection(createForm.protocol);
         if (!connection) {
             throw new Error("Connection draft is not ready");
         }
+        if (isEditing) selectedConnection.value = connection.id;
         let username = requiresAuthFields.value ? createForm.username.trim() : "";
         let password = requiresAuthFields.value ? createForm.password : "";
         let smbUseExplicitCredentials = connection.smbUseExplicitCredentials;

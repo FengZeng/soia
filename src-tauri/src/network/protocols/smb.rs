@@ -28,6 +28,7 @@ const DNS_CLASS_IN: u16 = 0x0001;
 const DNS_CLASS_IN_QU: u16 = 0x8001;
 const DNS_CACHE_FLUSH: u16 = 0x8000;
 const MDNS_CACHE_FLUSH_GRACE: Duration = Duration::from_secs(1);
+const MDNS_GOODBYE_GRACE: Duration = Duration::from_secs(1);
 
 const SMB_PATH_ENCODE_SET: &AsciiSet = &CONTROLS
     .add(b' ')
@@ -175,18 +176,91 @@ struct ResolvedSmbTarget {
     display_path: String,
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct SmbService {
     instance_name: String,
-    advertised: bool,
-    target: Option<String>,
-    port: Option<u16>,
+    ptr_expires_at: Option<Instant>,
+    srv_records: Vec<MdnsSrvRecord>,
+}
+
+#[derive(Clone, Debug)]
+struct MdnsSrvEndpoint {
+    priority: u16,
+    weight: u16,
+    port: u16,
+    target: String,
+}
+
+impl MdnsSrvEndpoint {
+    fn same_endpoint(&self, other: &Self) -> bool {
+        self.port == other.port
+            && self.target.trim_end_matches('.').eq_ignore_ascii_case(other.target.trim_end_matches('.'))
+    }
+
+    fn same_record(&self, other: &Self) -> bool {
+        self.same_endpoint(other) && self.priority == other.priority && self.weight == other.weight
+    }
+}
+
+struct MdnsSrvRecord {
+    endpoint: MdnsSrvEndpoint,
+    received_at: Instant,
+    expires_at: Instant,
+    superseded: bool,
+}
+
+impl SmbService {
+    fn record_srv(&mut self, endpoint: &MdnsSrvEndpoint, record: &MdnsRecord, now: Instant) {
+        // Remember superseded bindings for this scan so late repeats cannot reintroduce them.
+        self.srv_records.retain(|entry| entry.superseded || entry.expires_at > now);
+        let existing = self.srv_records.iter_mut().find(|entry| entry.endpoint.same_record(endpoint));
+        if record.ttl == 0 {
+            if let Some(entry) = existing {
+                entry.expires_at = entry.expires_at.min(now + MDNS_GOODBYE_GRACE);
+            }
+            return;
+        }
+
+        let expires_at = now + Duration::from_secs(u64::from(record.ttl));
+        if let Some(entry) = existing {
+            // A late non-flush answer cannot rescue an SRV superseded by a different binding.
+            if !entry.superseded || record.cache_flush {
+                entry.received_at = now;
+                entry.expires_at = expires_at;
+                entry.superseded = false;
+            }
+        } else {
+            self.srv_records.push(MdnsSrvRecord {
+                endpoint: endpoint.clone(),
+                received_at: now,
+                expires_at,
+                superseded: false,
+            });
+        }
+    }
+
+    fn flush_older_srv(&mut self, now: Instant) {
+        for entry in &mut self.srv_records {
+            if now.saturating_duration_since(entry.received_at) > MDNS_CACHE_FLUSH_GRACE {
+                entry.superseded = true;
+            }
+        }
+    }
+
+    fn resolved_srv(&self, now: Instant) -> Option<&MdnsSrvEndpoint> {
+        if self.ptr_expires_at.is_none_or(|time| time <= now) {
+            return None;
+        }
+        let mut candidates = self.srv_records.iter().filter(|entry| entry.expires_at > now && !entry.superseded);
+        let endpoint = &candidates.next()?.endpoint;
+        candidates.all(|entry| entry.endpoint.same_endpoint(endpoint)).then_some(endpoint)
+    }
 }
 
 #[derive(Debug)]
 enum MdnsRecordData {
     Ptr(String),
-    Srv { port: u16, target: String },
+    Srv(MdnsSrvEndpoint),
     A(Ipv4Addr),
     Aaaa,
     Other,
@@ -197,11 +271,13 @@ struct MdnsRecord {
     name: String,
     data: MdnsRecordData,
     cache_flush: bool,
+    ttl: u32,
 }
 
 struct MdnsIpv4Record {
     address: Ipv4Addr,
     received_at: Instant,
+    expires_at: Instant,
     flush_at: Option<Instant>,
     confirmed_at: Option<Instant>,
     standalone_flush_at: Option<Instant>,
@@ -223,9 +299,9 @@ impl MdnsIpv4Cache {
         let smb_targets: HashSet<_> = records
             .iter()
             .filter_map(|record| {
-                let MdnsRecordData::Srv { port, target } = &record.data else { return None };
-                is_smb_srv(&normalize_dns_name(&record.name), *port, target)
-                    .then(|| normalize_dns_name(target))
+                let MdnsRecordData::Srv(endpoint) = &record.data else { return None };
+                (record.ttl != 0 && is_smb_srv(&normalize_dns_name(&record.name), endpoint))
+                    .then(|| normalize_dns_name(&endpoint.target))
             })
             .collect();
         let mut flush_hosts = HashSet::new();
@@ -234,6 +310,15 @@ impl MdnsIpv4Cache {
                 continue;
             };
             let hostname = normalize_dns_name(&record.name);
+            if record.ttl == 0 {
+                if let Some(entry) = self.hosts.get_mut(&hostname).and_then(|addresses| {
+                    addresses.iter_mut().find(|entry| entry.address == address)
+                }) {
+                    entry.expires_at = entry.expires_at.min(received_at + MDNS_GOODBYE_GRACE);
+                }
+                continue;
+            }
+            let expires_at = received_at + Duration::from_secs(u64::from(record.ttl));
             let confirmed = smb_targets.contains(&hostname);
             let confirmed_at = confirmed.then_some(received_at);
             let standalone_flush_at = (record.cache_flush && !confirmed).then_some(received_at);
@@ -241,12 +326,15 @@ impl MdnsIpv4Cache {
                 flush_hosts.insert(hostname.clone());
             }
             let addresses = self.hosts.entry(hostname).or_default();
-            addresses.retain(|entry| entry.flush_at.is_none_or(|time| time > received_at));
+            addresses.retain(|entry| {
+                entry.expires_at > received_at && entry.flush_at.is_none_or(|time| time > received_at)
+            });
             if let Some(entry) = addresses
                 .iter_mut()
                 .find(|entry| entry.address == address && entry.flush_at.is_none())
             {
                 entry.received_at = received_at;
+                entry.expires_at = expires_at;
                 entry.confirmed_at = confirmed_at.or(entry.confirmed_at);
                 entry.standalone_flush_at = standalone_flush_at.or(entry.standalone_flush_at);
             } else {
@@ -254,6 +342,7 @@ impl MdnsIpv4Cache {
                 addresses.push(MdnsIpv4Record {
                     address,
                     received_at,
+                    expires_at,
                     flush_at: None,
                     confirmed_at,
                     standalone_flush_at,
@@ -274,11 +363,11 @@ impl MdnsIpv4Cache {
         }
     }
 
-    fn resolved_address(&self, hostname: &str, phase: MdnsDiscoveryPhase) -> Option<Ipv4Addr> {
+    fn resolved_address(&self, hostname: &str, phase: MdnsDiscoveryPhase, now: Instant) -> Option<Ipv4Addr> {
         let available = self.hosts
             .get(&normalize_dns_name(hostname))?
             .iter()
-            .filter(|entry| entry.flush_at.is_none());
+            .filter(|entry| entry.expires_at > now && entry.flush_at.is_none());
         // A newer standalone cache-flush answer for a different address invalidates
         // older confirmation while both addresses remain in the cache-flush grace period.
         let standalone_flushes = available.clone()
@@ -303,6 +392,83 @@ impl MdnsIpv4Cache {
         let mut addresses = available;
         let address = addresses.next()?.address;
         addresses.next().is_none().then_some(address)
+    }
+}
+
+type MdnsQuestions = Vec<(String, u16)>;
+
+#[derive(Default)]
+struct MdnsDiscoveryCache {
+    services: HashMap<String, SmbService>,
+    host_addresses: MdnsIpv4Cache,
+    queried_services: HashSet<String>,
+    queried_hosts: HashSet<String>,
+}
+
+impl MdnsDiscoveryCache {
+    fn record_response(&mut self, records: &[MdnsRecord], now: Instant) -> (MdnsQuestions, MdnsQuestions) {
+        self.host_addresses.record_response(records, now);
+        let mut service_queries = Vec::new();
+        let mut host_queries = Vec::new();
+        let mut flushed_services = HashSet::new();
+
+        for record in records {
+            match &record.data {
+                MdnsRecordData::Ptr(instance) => {
+                    let key = normalize_dns_name(instance);
+                    if !record.name.eq_ignore_ascii_case(SMB_SERVICE_NAME) || !is_smb_instance(&key) {
+                        continue;
+                    }
+                    if record.ttl == 0 {
+                        if let Some(service) = self.services.get_mut(&key) {
+                            service.ptr_expires_at = service.ptr_expires_at.map(|time| time.min(now + MDNS_GOODBYE_GRACE));
+                        }
+                        continue;
+                    }
+                    let service = self.services.entry(key.clone()).or_insert_with(|| SmbService {
+                        instance_name: instance.clone(),
+                        ..Default::default()
+                    });
+                    service.ptr_expires_at = Some(now + Duration::from_secs(u64::from(record.ttl)));
+                    if self.queried_services.insert(key) {
+                        service_queries.push((instance.clone(), DNS_TYPE_SRV));
+                    }
+                }
+                MdnsRecordData::Srv(endpoint) => {
+                    let key = normalize_dns_name(&record.name);
+                    if !is_smb_srv(&key, endpoint) {
+                        continue;
+                    }
+                    if record.ttl == 0 {
+                        if let Some(service) = self.services.get_mut(&key) {
+                            service.record_srv(endpoint, record, now);
+                        }
+                        continue;
+                    }
+                    let service = self.services.entry(key.clone()).or_insert_with(|| SmbService {
+                        instance_name: record.name.clone(),
+                        ..Default::default()
+                    });
+                    service.record_srv(endpoint, record, now);
+                    if record.cache_flush {
+                        flushed_services.insert(key);
+                    }
+                    if self.queried_hosts.insert(normalize_dns_name(&endpoint.target)) {
+                        host_queries.push((endpoint.target.clone(), DNS_TYPE_A));
+                        host_queries.push((endpoint.target.clone(), DNS_TYPE_AAAA));
+                    }
+                }
+                MdnsRecordData::A(_) | MdnsRecordData::Aaaa | MdnsRecordData::Other => {}
+            }
+        }
+
+        // All members of a cache-flush RRset in this response are refreshed before aging older ones.
+        for key in flushed_services {
+            if let Some(service) = self.services.get_mut(&key) {
+                service.flush_older_srv(now);
+            }
+        }
+        (service_queries, host_queries)
     }
 }
 
@@ -437,10 +603,7 @@ where
     );
 
     let mut buffer = [0u8; 9000];
-    let mut services: HashMap<String, SmbService> = HashMap::new();
-    let mut host_addresses = MdnsIpv4Cache::default();
-    let mut queried_services = HashSet::new();
-    let mut queried_hosts = HashSet::new();
+    let mut cache = MdnsDiscoveryCache::default();
     let mut emitted_instances = HashSet::new();
     let mut packets = 0usize;
     let mut scan_error = None;
@@ -464,45 +627,7 @@ where
                 continue;
             }
         };
-        let mut service_queries = Vec::new();
-        let mut host_queries = Vec::new();
-        host_addresses.record_response(&records, received_at);
-
-        for record in records {
-            match record.data {
-                MdnsRecordData::Ptr(instance) => {
-                    let key = normalize_dns_name(&instance);
-                    if !record.name.eq_ignore_ascii_case(SMB_SERVICE_NAME) || !is_smb_instance(&key) {
-                        continue;
-                    }
-                    let service = services.entry(key.clone()).or_insert_with(|| SmbService {
-                        instance_name: instance.clone(),
-                        ..Default::default()
-                    });
-                    service.advertised = true;
-                    if queried_services.insert(key) {
-                        service_queries.push((instance, DNS_TYPE_SRV));
-                    }
-                }
-                MdnsRecordData::Srv { port, target } => {
-                    let key = normalize_dns_name(&record.name);
-                    if !is_smb_srv(&key, port, &target) {
-                        continue;
-                    }
-                    let service = services.entry(key).or_insert_with(|| SmbService {
-                        instance_name: record.name.clone(),
-                        ..Default::default()
-                    });
-                    service.port = Some(port);
-                    service.target = Some(target.clone());
-                    if queried_hosts.insert(normalize_dns_name(&target)) {
-                        host_queries.push((target.clone(), DNS_TYPE_A));
-                        host_queries.push((target, DNS_TYPE_AAAA));
-                    }
-                }
-                MdnsRecordData::A(_) | MdnsRecordData::Aaaa | MdnsRecordData::Other => {}
-            }
-        }
+        let (service_queries, host_queries) = cache.record_response(&records, received_at);
 
         if !service_queries.is_empty() {
             let queries = service_queries
@@ -542,18 +667,19 @@ where
             }
         }
 
-        for (instance, service) in &services {
+        let report_time = Instant::now();
+        for (instance, service) in &cache.services {
             if emitted_instances.contains(instance) {
                 continue;
             }
-            if let Some(device) = service_to_device(service, &host_addresses, MdnsDiscoveryPhase::Live) {
+            if let Some(device) = service_to_device(service, &cache.host_addresses, MdnsDiscoveryPhase::Live, report_time) {
                 emitted_instances.insert(instance.clone());
                 on_device(device);
             }
         }
     }
 
-    let devices = finish_mdns_discovery(&services, &host_addresses, &emitted_instances, on_device);
+    let devices = finish_mdns_discovery(&cache, &emitted_instances, Instant::now(), on_device);
     log::info!(
         "SMB mDNS scan finished: discovered={}, packets={}",
         devices.len(),
@@ -569,14 +695,14 @@ where
 }
 
 fn finish_mdns_discovery(
-    services: &HashMap<String, SmbService>,
-    host_addresses: &MdnsIpv4Cache,
+    cache: &MdnsDiscoveryCache,
     emitted_instances: &HashSet<String>,
+    now: Instant,
     mut on_device: impl FnMut(SmbDevice),
 ) -> Vec<SmbDevice> {
     let mut devices = Vec::new();
-    for (instance, service) in services {
-        if let Some(device) = service_to_device(service, host_addresses, MdnsDiscoveryPhase::Final) {
+    for (instance, service) in &cache.services {
+        if let Some(device) = service_to_device(service, &cache.host_addresses, MdnsDiscoveryPhase::Final, now) {
             if !emitted_instances.contains(instance) {
                 on_device(device.clone());
             }
@@ -643,42 +769,85 @@ pub(crate) fn playback_open_url(
     } else {
         format!("{};", encode_smb_userinfo(&connection.domain))
     };
+    let username = if connection.username.is_empty() {
+        percent_encode(&default_smb_username(), SMB_USERINFO_ENCODE_SET).to_string()
+    } else {
+        encode_smb_userinfo(&connection.username)
+    };
     Ok(format!(
         "smb://{}{}:{}@{}{}",
         domain,
-        encode_smb_userinfo(&connection.username),
+        username,
         encode_smb_userinfo(&connection.password),
         authority,
         suffix
     ))
 }
 
-pub(crate) fn direct_cast_open_url(source: &str, url: &Url) -> String {
-    let raw_userinfo = source
-        .split_once(':')
-        .and_then(|(_, rest)| rest.strip_prefix("//"))
-        .and_then(|rest| rest.split(['/', '?', '#']).next())
+pub(crate) fn default_smb_username() -> Vec<u8> {
+    // Match libsmb2 initialization. The bundled Windows and Android API 21 builds
+    // use a getlogin_r compatibility stub, which causes libsmb2 to use Guest.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
+    {
+        unsafe extern "C" {
+            fn getlogin_r(buffer: *mut c_char, size: usize) -> c_int;
+        }
+
+        let mut buffer = [0; 1024];
+        if unsafe { getlogin_r(buffer.as_mut_ptr().cast(), buffer.len()) } == 0 {
+            if let Ok(username) = CStr::from_bytes_until_nul(&buffer) {
+                return username.to_bytes().to_vec();
+            }
+        }
+    }
+    b"Guest".to_vec()
+}
+
+pub(crate) fn direct_url_userinfo(source: &str) -> Option<&str> {
+    let (scheme, rest) = source.trim().split_once(':')?;
+    if !scheme.eq_ignore_ascii_case("smb") {
+        return None;
+    }
+    rest.strip_prefix("//")
+        .and_then(|authority_and_path| authority_and_path.split(['/', '?', '#']).next())
         .and_then(|authority| authority.rsplit_once('@'))
-        .map(|(userinfo, _)| userinfo);
-    let Some(raw_userinfo) = raw_userinfo.filter(|userinfo| !userinfo.is_empty()) else {
+        .map(|(userinfo, _)| userinfo)
+}
+
+pub(crate) fn direct_open_url(source: &str, url: &Url) -> String {
+    let Some(raw_userinfo) = direct_url_userinfo(source) else {
         return url.to_string();
     };
     let (raw_username, has_password) = match raw_userinfo.split_once(':') {
         Some((username, _)) => (username, true),
         None => (raw_userinfo, false),
     };
-    // Rust's URL parser normalizes the host and path, and escapes semicolons in userinfo.
-    // Restore only the raw domain separator and the raw password delimiter.
-    let mut userinfo = if let Some((domain, username)) = raw_username.split_once(';') {
-        format!("{};{}", normalize_smb_userinfo(domain), normalize_smb_userinfo(username))
+    // Restore only the raw workgroup separator and explicit password delimiter.
+    // All other userinfo is encoded before reaching the native SMB parser.
+    let (domain, mut username) = if let Some((domain, username)) = raw_username.split_once(';') {
+        (normalize_smb_userinfo(domain), normalize_smb_userinfo(username))
     } else {
-        normalize_smb_userinfo(url.username())
+        (String::new(), normalize_smb_userinfo(url.username()))
     };
+    let password = normalize_smb_userinfo(url.password().unwrap_or_default());
+    let suffix = &url[url::Position::BeforeHost..];
+    if username.is_empty() && password.is_empty() {
+        return format!("smb://{suffix}");
+    }
+    if username.is_empty() {
+        username = percent_encode(&default_smb_username(), SMB_USERINFO_ENCODE_SET).to_string();
+    }
+    let mut userinfo = String::new();
+    if !domain.is_empty() {
+        userinfo.push_str(&domain);
+        userinfo.push(';');
+    }
+    userinfo.push_str(&username);
     if has_password {
         userinfo.push(':');
-        userinfo.push_str(&normalize_smb_userinfo(url.password().unwrap_or_default()));
+        userinfo.push_str(&password);
     }
-    format!("smb://{userinfo}@{}", &url[url::Position::BeforeHost..])
+    format!("smb://{userinfo}@{suffix}")
 }
 
 fn normalize_smb_userinfo(value: &str) -> String {
@@ -1252,22 +1421,32 @@ fn parse_mdns_records(packet: &[u8]) -> Result<Vec<MdnsRecord>, String> {
         let data_offset = offset;
         let data_end = offset + data_len;
         offset = data_end;
-        if class & !DNS_CACHE_FLUSH != DNS_CLASS_IN || ttl == 0 {
+        if class & !DNS_CACHE_FLUSH != DNS_CLASS_IN {
             continue;
         }
 
         let data = match record_type {
             DNS_TYPE_PTR => {
-                let (value, _) = read_dns_name(packet, data_offset)?;
+                let (value, end) = read_dns_name(packet, data_offset)?;
+                if end != data_end {
+                    continue;
+                }
                 MdnsRecordData::Ptr(value)
             }
             DNS_TYPE_SRV => {
-                if data_offset + 6 > data_end {
+                if data_len < 7 {
                     MdnsRecordData::Other
                 } else {
-                    let port = read_u16(packet, data_offset + 4)?;
-                    let (target, _) = read_dns_name(packet, data_offset + 6)?;
-                    MdnsRecordData::Srv { port, target }
+                    let (target, end) = read_dns_name(packet, data_offset + 6)?;
+                    if end != data_end {
+                        continue;
+                    }
+                    MdnsRecordData::Srv(MdnsSrvEndpoint {
+                        priority: read_u16(packet, data_offset)?,
+                        weight: read_u16(packet, data_offset + 2)?,
+                        port: read_u16(packet, data_offset + 4)?,
+                        target,
+                    })
                 }
             }
             DNS_TYPE_A => {
@@ -1285,7 +1464,7 @@ fn parse_mdns_records(packet: &[u8]) -> Result<Vec<MdnsRecord>, String> {
             DNS_TYPE_AAAA => MdnsRecordData::Aaaa,
             _ => MdnsRecordData::Other,
         };
-        records.push(MdnsRecord { name, data, cache_flush: class & DNS_CACHE_FLUSH != 0 });
+        records.push(MdnsRecord { name, data, cache_flush: class & DNS_CACHE_FLUSH != 0, ttl });
     }
 
     Ok(records)
@@ -1294,25 +1473,25 @@ fn parse_mdns_records(packet: &[u8]) -> Result<Vec<MdnsRecord>, String> {
 fn is_smb_instance(normalized_name: &str) -> bool {
     normalized_name
         .strip_suffix(SMB_SERVICE_NAME)
-        .is_some_and(|prefix| prefix.len() > 1 && prefix.ends_with('.'))
+        .is_some_and(|prefix| prefix.len() > 1 && prefix.ends_with('.') && dns_labels(prefix).len() == 1)
 }
 
-fn is_smb_srv(normalized_name: &str, port: u16, target: &str) -> bool {
-    is_smb_instance(normalized_name) && port != 0 && !target.is_empty()
-        && target.trim_end_matches('.').parse::<std::net::IpAddr>().is_err()
+fn is_smb_srv(normalized_name: &str, endpoint: &MdnsSrvEndpoint) -> bool {
+    let target = endpoint.target.trim_end_matches('.');
+    is_smb_instance(normalized_name) && endpoint.port != 0 && !target.is_empty()
+        && !target.contains('\\') && target.parse::<std::net::IpAddr>().is_err()
 }
 
 fn service_to_device(
     service: &SmbService,
     host_addresses: &MdnsIpv4Cache,
     phase: MdnsDiscoveryPhase,
+    now: Instant,
 ) -> Option<SmbDevice> {
-    if !service.advertised {
-        return None;
-    }
-    let target = trim_trailing_dot(service.target.as_deref()?);
-    let port = service.port?;
-    let address = host_addresses.resolved_address(&target, phase);
+    let endpoint = service.resolved_srv(now)?;
+    let target = trim_trailing_dot(&endpoint.target);
+    let port = endpoint.port;
+    let address = host_addresses.resolved_address(&target, phase, now);
     let host = if let Some(address) = address {
         address.to_string()
     } else if phase == MdnsDiscoveryPhase::Final {
@@ -1346,26 +1525,33 @@ fn service_to_device(
 }
 
 fn service_label(instance_name: &str) -> Option<String> {
-    let lower = instance_name.to_ascii_lowercase();
-    let suffix = format!(".{}", SMB_SERVICE_NAME);
-    let value = if lower.ends_with(&suffix) {
-        &instance_name[..instance_name.len().saturating_sub(suffix.len())]
-    } else {
-        instance_name
-    };
-    let label = trim_trailing_dot(value).trim().to_string();
-    if label.is_empty() {
-        None
-    } else {
-        Some(label)
+    let label = dns_labels(instance_name).into_iter().next()?;
+    let label = label.trim();
+    (!label.is_empty()).then(|| label.to_string())
+}
+
+fn dns_labels(name: &str) -> Vec<String> {
+    let mut labels = Vec::new();
+    let mut label = String::new();
+    let mut characters = name.chars();
+    while let Some(character) = characters.next() {
+        match character {
+            '\\' => label.push(characters.next().unwrap_or('\\')),
+            '.' => labels.push(std::mem::take(&mut label)),
+            _ => label.push(character),
+        }
     }
+    if !label.is_empty() {
+        labels.push(label);
+    }
+    labels
 }
 
 fn encode_dns_name(name: &str, packet: &mut Vec<u8>) -> Result<(), String> {
-    for label in name.trim_end_matches('.').split('.') {
+    for label in dns_labels(name) {
         let bytes = label.as_bytes();
-        if bytes.len() > 63 {
-            return Err(format!("mDNS label is too long: {}", label));
+        if bytes.is_empty() || bytes.len() > 63 {
+            return Err(format!("Invalid mDNS label length: {}", bytes.len()));
         }
         packet.push(bytes.len() as u8);
         packet.extend_from_slice(bytes);
@@ -1406,10 +1592,17 @@ fn read_dns_name(packet: &[u8], offset: usize) -> Result<(String, usize), String
         }
         cursor += 1;
         let end = cursor + len as usize;
-        if end > packet.len() {
+        if len > 63 || end > packet.len() {
             return Err("Malformed mDNS packet: truncated label".to_string());
         }
-        labels.push(String::from_utf8_lossy(&packet[cursor..end]).to_string());
+        let mut label = String::new();
+        for character in String::from_utf8_lossy(&packet[cursor..end]).chars() {
+            if matches!(character, '.' | '\\') {
+                label.push('\\');
+            }
+            label.push(character);
+        }
+        labels.push(label);
         cursor = end;
     }
 }
@@ -1493,6 +1686,11 @@ mod tests {
         assert_eq!(playback_open_url(&connection, &url).unwrap(), url);
         let parsed = parse_smb_connection(&connection).unwrap();
         assert!(browse_password(&parsed.username, &parsed.password).unwrap().is_none());
+
+        connection.password = "password-only@".into();
+        let open_url = Url::parse(&playback_open_url(&connection, &url).unwrap()).unwrap();
+        assert_eq!(percent_decode_str(open_url.username()).collect::<Vec<_>>(), default_smb_username());
+        assert_eq!(open_url.password(), Some("password-only%40"));
     }
 
     fn discovered_device(name: &str, location: &str, service_type: &str) -> SmbDevice {
@@ -1507,7 +1705,26 @@ mod tests {
     }
 
     fn mdns_address(host: &str, address: Ipv4Addr, cache_flush: bool) -> MdnsRecord {
-        MdnsRecord { name: host.into(), data: MdnsRecordData::A(address), cache_flush }
+        MdnsRecord { name: host.into(), data: MdnsRecordData::A(address), cache_flush, ttl: 120 }
+    }
+
+    fn mdns_ptr(instance: &str) -> MdnsRecord {
+        MdnsRecord {
+            name: SMB_SERVICE_NAME.into(), data: MdnsRecordData::Ptr(instance.into()),
+            cache_flush: false, ttl: 120,
+        }
+    }
+
+    fn mdns_srv(instance: &str, target: &str, port: u16, cache_flush: bool) -> MdnsRecord {
+        MdnsRecord {
+            name: instance.into(),
+            data: MdnsRecordData::Srv(MdnsSrvEndpoint { priority: 0, weight: 0, port, target: target.into() }),
+            cache_flush, ttl: 120,
+        }
+    }
+
+    fn mdns_snapshot(cache: &MdnsDiscoveryCache, now: Instant) -> Vec<SmbDevice> {
+        finish_mdns_discovery(cache, &HashSet::new(), now, |_| {})
     }
 
     #[test]
@@ -1564,49 +1781,74 @@ mod tests {
     #[test]
     fn mdns_uses_only_advertised_smb_instances_and_retains_early_addresses() {
         assert!(is_smb_instance("cat._smb._tcp.local"));
+        assert!(!is_smb_instance("cat.invalid._smb._tcp.local"));
         assert!(!is_smb_instance("cat._device-info._tcp.local"));
         assert!(!is_smb_instance("_smb._tcp.local"));
 
-        let mut service = SmbService {
-            instance_name: "CAT._smb._tcp.local".into(),
-            target: Some("CAT.local.".into()),
-            port: Some(445),
-            ..Default::default()
-        };
-        let mut host_addresses = MdnsIpv4Cache::default();
-        host_addresses.record_response(
-            &[mdns_address("cat.local", Ipv4Addr::new(192, 0, 2, 29), false)],
-            Instant::now(),
-        );
-        let empty_addresses = MdnsIpv4Cache::default();
-        assert!(service_to_device(&service, &host_addresses, MdnsDiscoveryPhase::Final).is_none());
-        service.advertised = true;
-        assert!(service_to_device(&service, &host_addresses, MdnsDiscoveryPhase::Live).is_none());
-        let resolved = service_to_device(&service, &host_addresses, MdnsDiscoveryPhase::Final).unwrap();
+        let now = Instant::now();
+        let instance = "CAT._smb._tcp.local";
+        let mut cache = MdnsDiscoveryCache::default();
+        cache.record_response(&[mdns_address("cat.local", Ipv4Addr::new(192, 0, 2, 29), false)], now);
+        cache.record_response(&[mdns_srv(instance, "CAT.local.", 445, true)], now);
+        assert!(mdns_snapshot(&cache, now).is_empty());
+
+        cache.record_response(&[mdns_ptr(instance)], now);
+        let service = &cache.services["cat._smb._tcp.local"];
+        assert!(service_to_device(service, &cache.host_addresses, MdnsDiscoveryPhase::Live, now).is_none());
+        let resolved = mdns_snapshot(&cache, now).pop().unwrap();
         assert_eq!(resolved.location, "smb://192.0.2.29/");
         assert_eq!(resolved.smb_aliases, [DiscoveredSmbAlias {
-            hostname: "cat.local".into(),
-            usn: "cat._smb._tcp.local".into(),
+            hostname: "cat.local".into(), usn: "cat._smb._tcp.local".into(),
         }]);
-        let sparse = service_to_device(&service, &empty_addresses, MdnsDiscoveryPhase::Final).unwrap();
+
+        let empty_addresses = MdnsIpv4Cache::default();
+        let sparse = service_to_device(service, &empty_addresses, MdnsDiscoveryPhase::Final, now).unwrap();
         assert_eq!(sparse.location, "smb://CAT.local/");
         assert_eq!(sparse.server.as_deref(), Some("CAT.local"));
         assert!(sparse.smb_aliases.is_empty());
 
-        let ptr_only = SmbService { instance_name: service.instance_name, advertised: true, ..Default::default() };
-        assert!(service_to_device(&ptr_only, &host_addresses, MdnsDiscoveryPhase::Final).is_none());
+        let mut ptr_only = MdnsDiscoveryCache::default();
+        ptr_only.record_response(&[mdns_ptr(instance)], now);
+        assert!(mdns_snapshot(&ptr_only, now).is_empty());
     }
 
     #[test]
-    fn mdns_parser_preserves_the_address_cache_flush_bit() {
+    fn mdns_ptr_queries_preserve_literal_dots_in_instance_labels() {
+        let owner = b"\x0aOffice.NAS\x04_smb\x04_tcp\x05local\0";
+        let mut packet = vec![0; 12];
+        packet[2] = 0x84;
+        packet[7] = 1;
+        encode_dns_name(SMB_SERVICE_NAME, &mut packet).unwrap();
+        packet.extend_from_slice(&DNS_TYPE_PTR.to_be_bytes());
+        packet.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+        packet.extend_from_slice(&120u32.to_be_bytes());
+        packet.extend_from_slice(&(owner.len() as u16).to_be_bytes());
+        packet.extend_from_slice(owner);
+
+        let mut cache = MdnsDiscoveryCache::default();
+        let records = parse_mdns_records(&packet).unwrap();
+        let (questions, _) = cache.record_response(&records, Instant::now());
+        assert_eq!(questions, [(r"Office\.NAS._smb._tcp.local".into(), DNS_TYPE_SRV)]);
+        let mut encoded_owner = Vec::new();
+        encode_dns_name(&questions[0].0, &mut encoded_owner).unwrap();
+        assert_eq!(encoded_owner, owner);
+        assert_eq!(service_label(&questions[0].0).as_deref(), Some("Office.NAS"));
+    }
+
+    #[test]
+    fn mdns_parser_preserves_ttl_and_cache_flush_bit() {
         let mut packet = vec![0; 12];
         packet[2] = 0x84;
         packet[7] = 3;
-        for (class, last_octet) in [(DNS_CLASS_IN, 29), (DNS_CLASS_IN | DNS_CACHE_FLUSH, 30), (3 | DNS_CACHE_FLUSH, 31)] {
+        for (class, ttl, last_octet) in [
+            (DNS_CLASS_IN, 120u32, 29),
+            (DNS_CLASS_IN | DNS_CACHE_FLUSH, 0, 30),
+            (3 | DNS_CACHE_FLUSH, 120, 31),
+        ] {
             encode_dns_name("cat.local", &mut packet).unwrap();
             packet.extend_from_slice(&DNS_TYPE_A.to_be_bytes());
             packet.extend_from_slice(&class.to_be_bytes());
-            packet.extend_from_slice(&120u32.to_be_bytes());
+            packet.extend_from_slice(&ttl.to_be_bytes());
             packet.extend_from_slice(&4u16.to_be_bytes());
             packet.extend_from_slice(&[192, 0, 2, last_octet]);
         }
@@ -1614,8 +1856,10 @@ mod tests {
         let records = parse_mdns_records(&packet).unwrap();
         assert_eq!(records.len(), 2);
         assert!(!records[0].cache_flush);
+        assert_eq!(records[0].ttl, 120);
         assert!(matches!(records[0].data, MdnsRecordData::A(ip) if ip == Ipv4Addr::new(192, 0, 2, 29)));
         assert!(records[1].cache_flush);
+        assert_eq!(records[1].ttl, 0);
         assert!(matches!(records[1].data, MdnsRecordData::A(ip) if ip == Ipv4Addr::new(192, 0, 2, 30)));
     }
 
@@ -1629,12 +1873,13 @@ mod tests {
         let refresh = now + Duration::from_millis(1100);
         let mut cache = MdnsIpv4Cache::default();
         cache.record_response(&[mdns_address(host, old, false)], now);
-        assert_eq!(cache.resolved_address(host, MdnsDiscoveryPhase::Final), Some(old));
+        assert_eq!(cache.resolved_address(host, MdnsDiscoveryPhase::Final, now), Some(old));
 
         cache.record_response(&[mdns_address(host, primary, true)], refresh);
-        assert_eq!(cache.resolved_address(host, MdnsDiscoveryPhase::Final), Some(primary));
-        cache.record_response(&[mdns_address(host, secondary, true)], refresh + Duration::from_millis(100));
-        assert_eq!(cache.resolved_address(host, MdnsDiscoveryPhase::Final), None);
+        assert_eq!(cache.resolved_address(host, MdnsDiscoveryPhase::Final, refresh), Some(primary));
+        let next = refresh + Duration::from_millis(100);
+        cache.record_response(&[mdns_address(host, secondary, true)], next);
+        assert_eq!(cache.resolved_address(host, MdnsDiscoveryPhase::Final, next), None);
         assert_eq!(cache.hosts[host].iter().filter(|entry| entry.flush_at.is_none()).count(), 2);
 
         let later = refresh + Duration::from_millis(1200);
@@ -1643,11 +1888,11 @@ mod tests {
             mdns_address(host, primary, true),
         ], later);
         assert_eq!(cache.hosts[host].len(), 2);
-        assert_eq!(cache.resolved_address(host, MdnsDiscoveryPhase::Final), None);
+        assert_eq!(cache.resolved_address(host, MdnsDiscoveryPhase::Final, later), None);
 
         cache.record_response(&[mdns_address(host, old, false)], later);
         cache.record_response(&[mdns_address(host, secondary, false)], later);
-        assert_eq!(cache.resolved_address("CAT.local.", MdnsDiscoveryPhase::Final), None);
+        assert_eq!(cache.resolved_address("CAT.local.", MdnsDiscoveryPhase::Final, later), None);
     }
 
     #[test]
@@ -1657,68 +1902,54 @@ mod tests {
         let old = Ipv4Addr::new(192, 0, 2, 29);
         let current = Ipv4Addr::new(192, 0, 2, 30);
         let now = Instant::now();
-        let mut cache = MdnsIpv4Cache::default();
+        let mut cache = MdnsDiscoveryCache::default();
         cache.record_response(&[mdns_address(host, old, true)], now);
-        assert_eq!(cache.resolved_address(host, MdnsDiscoveryPhase::Final), Some(old));
+        assert_eq!(cache.host_addresses.resolved_address(host, MdnsDiscoveryPhase::Final, now), Some(old));
 
+        let confirmed = now + Duration::from_millis(100);
         cache.record_response(&[
             mdns_address(host, current, true),
-            MdnsRecord {
-                name: SMB_SERVICE_NAME.into(),
-                data: MdnsRecordData::Ptr(instance.into()),
-                cache_flush: false,
-            },
-            MdnsRecord {
-                name: instance.into(),
-                data: MdnsRecordData::Srv { port: 445, target: "CAT.local.".into() },
-                cache_flush: true,
-            },
-        ], now + Duration::from_millis(100));
-        assert_eq!(cache.hosts[host].iter().filter(|entry| entry.flush_at.is_none()).count(), 2);
-        assert_eq!(cache.resolved_address(host, MdnsDiscoveryPhase::Live), Some(current));
+            mdns_ptr(instance),
+            mdns_srv(instance, "CAT.local.", 445, true),
+        ], confirmed);
+        assert_eq!(cache.host_addresses.hosts[host].iter().filter(|entry| entry.flush_at.is_none()).count(), 2);
+        assert_eq!(cache.host_addresses.resolved_address(host, MdnsDiscoveryPhase::Live, confirmed), Some(current));
 
-        cache.record_response(&[mdns_address(host, old, false)], now + Duration::from_millis(200));
-        let service = SmbService {
-            instance_name: instance.into(),
-            advertised: true,
-            target: Some(host.into()),
-            port: Some(445),
-            ..Default::default()
-        };
-        let live = service_to_device(&service, &cache, MdnsDiscoveryPhase::Live).unwrap();
+        let repeated = now + Duration::from_millis(200);
+        cache.record_response(&[mdns_address(host, old, false)], repeated);
+        let service = &cache.services["cat._smb._tcp.local"];
+        let live = service_to_device(service, &cache.host_addresses, MdnsDiscoveryPhase::Live, repeated).unwrap();
         assert_eq!(live.location, "smb://192.0.2.30/");
     }
 
     #[test]
     fn mdns_split_address_update_with_equal_evidence_uses_hostname_until_resolved() {
         let host = "cat.local";
-        let service = SmbService {
-            instance_name: "CAT._smb._tcp.local".into(),
-            advertised: true,
-            target: Some(host.into()),
-            port: Some(1445),
-        };
+        let instance = "CAT._smb._tcp.local";
         let old = Ipv4Addr::new(192, 0, 2, 29);
         let current = Ipv4Addr::new(192, 0, 2, 30);
         let now = Instant::now();
-        let mut cache = MdnsIpv4Cache::default();
-        cache.record_response(&[mdns_address(host, old, true)], now);
-        cache.record_response(&[MdnsRecord {
-            name: service.instance_name.clone(),
-            data: MdnsRecordData::Srv { port: 1445, target: host.into() },
-            cache_flush: true,
-        }], now + Duration::from_millis(50));
-        assert!(service_to_device(&service, &cache, MdnsDiscoveryPhase::Live).is_none());
+        let mut cache = MdnsDiscoveryCache::default();
+        cache.record_response(&[mdns_ptr(instance), mdns_address(host, old, true)], now);
 
-        cache.record_response(&[mdns_address(host, current, true)], now + Duration::from_millis(100));
-        assert!(service_to_device(&service, &cache, MdnsDiscoveryPhase::Live).is_none());
-        let sparse = service_to_device(&service, &cache, MdnsDiscoveryPhase::Final).unwrap();
+        let announced = now + Duration::from_millis(50);
+        cache.record_response(&[mdns_srv(instance, host, 1445, true)], announced);
+        let service = &cache.services["cat._smb._tcp.local"];
+        assert!(service_to_device(service, &cache.host_addresses, MdnsDiscoveryPhase::Live, announced).is_none());
+
+        let updated = now + Duration::from_millis(100);
+        cache.record_response(&[mdns_address(host, current, true)], updated);
+        let service = &cache.services["cat._smb._tcp.local"];
+        assert!(service_to_device(service, &cache.host_addresses, MdnsDiscoveryPhase::Live, updated).is_none());
+        let sparse = mdns_snapshot(&cache, updated).pop().unwrap();
         assert_eq!(sparse.location, "smb://cat.local:1445/");
         assert!(sparse.smb_aliases.is_empty());
 
-        cache.record_response(&[mdns_address(host, current, true)], now + Duration::from_millis(1100));
-        assert!(service_to_device(&service, &cache, MdnsDiscoveryPhase::Live).is_none());
-        let resolved = service_to_device(&service, &cache, MdnsDiscoveryPhase::Final).unwrap();
+        let confirmed = now + Duration::from_millis(1100);
+        cache.record_response(&[mdns_address(host, current, true)], confirmed);
+        let service = &cache.services["cat._smb._tcp.local"];
+        assert!(service_to_device(service, &cache.host_addresses, MdnsDiscoveryPhase::Live, confirmed).is_none());
+        let resolved = mdns_snapshot(&cache, confirmed).pop().unwrap();
         assert_eq!(resolved.location, "smb://192.0.2.30:1445/");
         assert_eq!(resolved.smb_aliases.len(), 1);
     }
@@ -1730,72 +1961,141 @@ mod tests {
         let old = Ipv4Addr::new(192, 0, 2, 29);
         let current = Ipv4Addr::new(192, 0, 2, 30);
         let now = Instant::now();
-        let service = SmbService {
-            instance_name: instance.into(),
-            advertised: true,
-            target: Some(host.into()),
-            port: Some(445),
-        };
-        let srv = || MdnsRecord {
-            name: instance.into(),
-            data: MdnsRecordData::Srv { port: 445, target: host.into() },
-            cache_flush: true,
-        };
-        let mut cache = MdnsIpv4Cache::default();
-        cache.record_response(&[srv(), mdns_address(host, old, true)], now);
-        cache.record_response(&[mdns_address(host, old, true)], now + Duration::from_millis(50));
-        assert_eq!(cache.resolved_address(host, MdnsDiscoveryPhase::Live), Some(old));
+        let srv = || mdns_srv(instance, host, 445, true);
+        let mut cache = MdnsDiscoveryCache::default();
+        cache.record_response(&[mdns_ptr(instance), srv(), mdns_address(host, old, true)], now);
 
-        cache.record_response(&[mdns_address(host, current, true)], now + Duration::from_millis(100));
-        assert!(service_to_device(&service, &cache, MdnsDiscoveryPhase::Live).is_none());
-        let fallback = service_to_device(&service, &cache, MdnsDiscoveryPhase::Final).unwrap();
+        let repeated = now + Duration::from_millis(50);
+        cache.record_response(&[mdns_address(host, old, true)], repeated);
+        assert_eq!(cache.host_addresses.resolved_address(host, MdnsDiscoveryPhase::Live, repeated), Some(old));
+
+        let conflicting = now + Duration::from_millis(100);
+        cache.record_response(&[mdns_address(host, current, true)], conflicting);
+        assert!(cache.host_addresses.resolved_address(host, MdnsDiscoveryPhase::Live, conflicting).is_none());
+        let fallback = mdns_snapshot(&cache, conflicting).pop().unwrap();
         assert_eq!(fallback.location, "smb://cat.local/");
         assert!(fallback.smb_aliases.is_empty());
 
-        cache.record_response(&[mdns_address(host, old, false)], now + Duration::from_millis(150));
-        assert_eq!(cache.resolved_address(host, MdnsDiscoveryPhase::Final), None);
+        let repeated = now + Duration::from_millis(150);
+        cache.record_response(&[mdns_address(host, old, false)], repeated);
+        assert_eq!(cache.host_addresses.resolved_address(host, MdnsDiscoveryPhase::Final, repeated), None);
         cache.record_response(&[srv(), mdns_address(host, current, true)], now + Duration::from_millis(200));
-        cache.record_response(&[mdns_address(host, old, false)], now + Duration::from_millis(250));
-        assert_eq!(cache.hosts[host].iter().filter(|entry| entry.flush_at.is_none()).count(), 2);
-        let resolved = service_to_device(&service, &cache, MdnsDiscoveryPhase::Final).unwrap();
+        let end = now + Duration::from_millis(250);
+        cache.record_response(&[mdns_address(host, old, false)], end);
+        assert_eq!(cache.host_addresses.hosts[host].iter().filter(|entry| entry.flush_at.is_none()).count(), 2);
+        let resolved = mdns_snapshot(&cache, end).pop().unwrap();
         assert_eq!(resolved.location, "smb://192.0.2.30/");
         assert_eq!(resolved.smb_aliases.len(), 1);
     }
 
     #[test]
-    fn mdns_final_snapshot_uses_srv_updates_after_live_emission() {
-        let instance = "cat._smb._tcp.local".to_string();
-        let mut service = SmbService {
-            instance_name: "CAT._smb._tcp.local".into(),
-            advertised: true,
-            target: Some("old.local".into()),
-            port: Some(445),
-            ..Default::default()
-        };
-        let mut host_addresses = MdnsIpv4Cache::default();
-        host_addresses.record_response(&[
-            mdns_address("old.local", Ipv4Addr::new(192, 0, 2, 29), false),
-            MdnsRecord {
-                name: service.instance_name.clone(),
-                data: MdnsRecordData::Srv { port: 445, target: "old.local".into() },
-                cache_flush: true,
-            },
-            mdns_address("new.local", Ipv4Addr::new(192, 0, 2, 30), false),
-        ], Instant::now());
-        let live = service_to_device(&service, &host_addresses, MdnsDiscoveryPhase::Live).unwrap();
+    fn mdns_final_snapshot_keeps_new_flush_srv_after_delayed_nonflush_answer() {
+        let instance = "CAT._smb._tcp.local";
+        let instance_key = "cat._smb._tcp.local";
+        let old = Ipv4Addr::new(192, 0, 2, 29);
+        let current = Ipv4Addr::new(192, 0, 2, 30);
+        let now = Instant::now();
+        let mut cache = MdnsDiscoveryCache::default();
+        cache.record_response(&[
+            mdns_ptr(instance), mdns_srv(instance, "old.local", 445, true), mdns_address("old.local", old, true),
+        ], now);
+        let service = &cache.services[instance_key];
+        let live = service_to_device(service, &cache.host_addresses, MdnsDiscoveryPhase::Live, now).unwrap();
         assert_eq!(live.location, "smb://192.0.2.29/");
 
-        service.target = Some("new.local".into());
-        service.port = Some(1445);
-        let emitted_instances = HashSet::from([instance.clone()]);
-        let services = HashMap::from([(instance, service)]);
-        let devices = finish_mdns_discovery(&services, &host_addresses, &emitted_instances, |_| {
+        cache.record_response(&[
+            mdns_srv(instance, "new.local", 1445, true), mdns_address("new.local", current, true),
+        ], now + Duration::from_millis(1100));
+        cache.record_response(&[mdns_srv(instance, "old.local", 445, false)], now + Duration::from_millis(1200));
+        let end = now + Duration::from_millis(2200);
+        cache.record_response(&[mdns_srv(instance, "old.local", 445, false)], end);
+
+        let emitted_instances = HashSet::from([instance_key.to_string()]);
+        let devices = finish_mdns_discovery(&cache, &emitted_instances, end, |_| {
             panic!("already emitted instances should not emit another live event");
         });
-
         assert_eq!(devices.len(), 1);
         assert_eq!(devices[0].instance_name, live.instance_name);
         assert_eq!(devices[0].location, "smb://192.0.2.30:1445/");
-        assert_eq!(devices[0].server.as_deref(), Some("new.local"));
+        assert_eq!(devices[0].smb_aliases[0].hostname, "new.local");
+
+        let mut merged = HashMap::new();
+        merge_discovered_device(&mut merged, discovered_device("CAT", "smb://192.0.2.29/", "netbios"));
+        merge_discovered_device(&mut merged, devices.into_iter().next().unwrap());
+        assert_eq!(merged.len(), 2);
+        let netbios = &merged[&("192.0.2.29".to_string(), 445)];
+        assert_eq!(netbios.service_type, "netbios");
+        assert!(netbios.smb_aliases.is_empty());
+    }
+
+    #[test]
+    fn mdns_conflicting_srv_records_produce_no_endpoint() {
+        let instance = "CAT._smb._tcp.local";
+        let now = Instant::now();
+        let conflicting = now + Duration::from_millis(200);
+        for cache_flush in [false, true] {
+            let mut cache = MdnsDiscoveryCache::default();
+            cache.record_response(&[
+                mdns_ptr(instance), mdns_srv(instance, "cat.local", 445, true),
+                mdns_address("cat.local", Ipv4Addr::new(192, 0, 2, 29), true),
+            ], now);
+            cache.record_response(&[mdns_srv(instance, "cat.local", 1445, cache_flush)], conflicting);
+            let service = &cache.services["cat._smb._tcp.local"];
+            assert!(service_to_device(service, &cache.host_addresses, MdnsDiscoveryPhase::Live, conflicting).is_none());
+            assert!(mdns_snapshot(&cache, conflicting).is_empty());
+        }
+    }
+
+    #[test]
+    fn mdns_goodbyes_expire_matching_records_after_one_second_and_allow_rescue() {
+        let instance = "CAT._smb._tcp.local";
+        let host = "cat.local";
+        let ip = Ipv4Addr::new(192, 0, 2, 29);
+        let initial_records = || [mdns_ptr(instance), mdns_srv(instance, host, 445, true), mdns_address(host, ip, true)];
+        let now = Instant::now();
+        let withdrawn = now + Duration::from_millis(200);
+        let end = withdrawn + MDNS_GOODBYE_GRACE;
+        let netbios = discovered_device("CAT", "smb://192.0.2.29/", "netbios");
+
+        for index in 0..3 {
+            for rescue in [false, true] {
+                let mut cache = MdnsDiscoveryCache::default();
+                cache.record_response(&initial_records(), now);
+
+                let mut goodbye = initial_records().into_iter().nth(index).unwrap();
+                goodbye.ttl = 0;
+                let withdrew_address = matches!(goodbye.data, MdnsRecordData::A(_));
+                cache.record_response(&[goodbye], withdrawn);
+                let just_before_expiry = end - Duration::from_millis(1);
+                let during_grace = mdns_snapshot(&cache, just_before_expiry).pop().unwrap();
+                assert_eq!(during_grace.location, "smb://192.0.2.29/");
+
+                if rescue {
+                    let positive = initial_records().into_iter().nth(index).unwrap();
+                    cache.record_response(&[positive], just_before_expiry);
+                    let rescued = mdns_snapshot(&cache, end).pop().unwrap();
+                    assert_eq!(rescued.location, "smb://192.0.2.29/");
+                    assert_eq!(rescued.smb_aliases.len(), 1);
+                    continue;
+                }
+
+                let devices = mdns_snapshot(&cache, end);
+                if withdrew_address {
+                    assert_eq!(devices.len(), 1);
+                    assert_eq!(devices[0].location, "smb://cat.local/");
+                    assert!(devices[0].smb_aliases.is_empty());
+                } else {
+                    assert!(devices.is_empty());
+                }
+                let mut merged = HashMap::new();
+                merge_discovered_device(&mut merged, netbios.clone());
+                for device in devices {
+                    merge_discovered_device(&mut merged, device);
+                }
+                let independent = &merged[&("192.0.2.29".to_string(), 445)];
+                assert_eq!(independent.service_type, "netbios");
+                assert!(independent.smb_aliases.is_empty());
+            }
+        }
     }
 }

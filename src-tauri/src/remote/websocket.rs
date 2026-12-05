@@ -218,7 +218,7 @@ async fn handle_websocket_text(
                 base_url: request.base_url,
                 username: request.username,
                 password: request.password,
-                smb_use_explicit_credentials: None,
+                smb_use_explicit_credentials: request.smb_use_explicit_credentials,
                 default_path: request.default_path,
                 tls_certificate_der: None,
             };
@@ -577,9 +577,35 @@ mod tests {
                 assert_eq!(id.as_deref(), Some("request-1"));
                 assert_eq!(request.id, "webdav-1");
                 assert_eq!(request.base_url, "http://nas.local/dav");
+                assert_eq!(request.smb_use_explicit_credentials, None);
                 assert_eq!(request.default_path, "/Movies");
             }
             _ => panic!("unexpected websocket message"),
         }
+    }
+
+    #[test]
+    fn save_network_connection_message_can_mark_smb_credentials_explicit() {
+        let message = serde_json::from_value::<WebSocketClientMessage>(serde_json::json!({
+            "type": "saveNetworkConnection",
+            "request": {
+                "id": "smb-1",
+                "label": "NAS",
+                "protocol": "smb",
+                "baseUrl": "smb://fixture:legacy@nas.test/share/",
+                "username": "",
+                "password": "",
+                "smbUseExplicitCredentials": true,
+                "defaultPath": "/"
+            }
+        }))
+        .expect("explicit SMB save should deserialize");
+
+        let WebSocketClientMessage::SaveNetworkConnection { request, .. } = message else {
+            panic!("unexpected websocket message");
+        };
+        assert_eq!(request.smb_use_explicit_credentials, Some(true));
+        assert!(request.username.is_empty());
+        assert!(request.password.is_empty());
     }
 }

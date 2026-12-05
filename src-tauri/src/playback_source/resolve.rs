@@ -1,18 +1,15 @@
 use serde::Serialize;
+use tauri::Manager;
+use url::Url;
 
+use super::direct_smb::{parse_direct_url, public_url, DirectSmbSources};
 use super::display::{display_path_for_smb, display_path_for_webdav};
 use super::key::{
     create_dlna_playback_key, create_smb_playback_key, create_webdav_playback_key,
     decode_url_component, parse_playback_source, PlaybackSource,
 };
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct SmbPlaybackSourceResult {
-    connection_id: String,
-    file_path: String,
-    playback_key: String,
-}
+use crate::store::network_connection_store::{list_network_connections, NetworkConnectionRecord};
 
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
@@ -45,6 +42,8 @@ pub(crate) enum ResolvedPlaybackSourceResult {
         playback_key: String,
         display_path: String,
         resource_url: String,
+        #[serde(skip)]
+        open_url: String,
     },
 }
 
@@ -89,20 +88,12 @@ fn normalized_path_from_segments(segments: &[String]) -> String {
     }
 }
 
-async fn resolve_matching_smb_playback_source(
-    app: &tauri::AppHandle,
-    url: &str,
-) -> Result<Option<SmbPlaybackSourceResult>, String> {
-    let parsed = match url::Url::parse(url.trim()) {
-        Ok(value) if value.scheme().eq_ignore_ascii_case("smb") => value,
-        _ => return Ok(None),
-    };
-    let Some(url_host) = url_host_key(&parsed) else {
-        return Ok(None);
-    };
-    let url_segments = decoded_url_path_segments(&parsed);
-
-    let connections = crate::store::network_connection_store::list_network_connections(&app)?;
+fn resolve_matching_smb_playback_source(
+    url: &Url,
+    connections: Vec<NetworkConnectionRecord>,
+) -> Option<ResolvedPlaybackSourceResult> {
+    let url_host = url_host_key(url)?;
+    let url_segments = decoded_url_path_segments(url);
     let mut best_match: Option<(String, String, usize)> = None;
     for connection in connections {
         if !is_smb_protocol(&connection.protocol) {
@@ -138,14 +129,40 @@ async fn resolve_matching_smb_playback_source(
         }
     }
 
-    Ok(best_match.map(|(connection_id, file_path, _)| {
+    best_match.map(|(connection_id, file_path, _)| {
         let playback_key = create_smb_playback_key(&connection_id, &file_path);
-        SmbPlaybackSourceResult {
+        ResolvedPlaybackSourceResult::Smb {
+            display_path: display_path_for_smb(Some(&connection_id), Some(&file_path)),
             connection_id,
             file_path,
             playback_key,
         }
-    }))
+    })
+}
+
+fn resolve_direct_smb(
+    direct_sources: &DirectSmbSources,
+    raw: &str,
+    load_saved: impl FnOnce() -> Result<Vec<NetworkConnectionRecord>, String>,
+) -> Result<ResolvedPlaybackSourceResult, String> {
+    let playback_key = direct_sources.protect_key(raw)?.into_owned();
+    let url = parse_direct_url(&playback_key)?;
+    let open_url = match direct_sources.lookup(&url)? {
+        Some(open_url) => open_url,
+        None => {
+            if let Some(source) = resolve_matching_smb_playback_source(&url, load_saved()?) {
+                return Ok(source);
+            }
+            url.to_string()
+        }
+    };
+    let resource_url = public_url(url);
+    Ok(ResolvedPlaybackSourceResult::DirectSmb {
+        playback_key,
+        display_path: resource_url.clone(),
+        resource_url,
+        open_url,
+    })
 }
 
 pub(crate) async fn resolve(
@@ -203,22 +220,8 @@ pub(crate) async fn resolve(
             })
         }
         PlaybackSource::DirectSmbUrl => {
-            if let Some(source) = resolve_matching_smb_playback_source(app, trimmed).await? {
-                return Ok(ResolvedPlaybackSourceResult::Smb {
-                    playback_key: source.playback_key,
-                    display_path: display_path_for_smb(
-                        Some(&source.connection_id),
-                        Some(&source.file_path),
-                    ),
-                    connection_id: source.connection_id,
-                    file_path: source.file_path,
-                });
-            }
-            Ok(ResolvedPlaybackSourceResult::DirectSmb {
-                playback_key: trimmed.to_string(),
-                display_path: trimmed.to_string(),
-                resource_url: trimmed.to_string(),
-            })
+            let state = app.state::<crate::AppState>();
+            resolve_direct_smb(&state.direct_smb_sources, trimmed, || list_network_connections(app))
         }
         PlaybackSource::Smb { .. } => Err("Invalid SMB playback source".to_string()),
     }
@@ -230,4 +233,45 @@ pub(crate) async fn resolve_playback_source(
     key_or_url: String,
 ) -> Result<ResolvedPlaybackSourceResult, String> {
     resolve(&app, &key_or_url).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_smb_respects_explicit_authentication_and_keeps_saved_matching_for_bare_urls() {
+        let direct_sources = DirectSmbSources::default();
+        let bare = "smb://nas.test/share/file.mkv";
+        let load_saved = || Ok(vec![NetworkConnectionRecord {
+            id: "smb-saved".to_string(),
+            label: "Saved connection".to_string(),
+            protocol: "samba".to_string(),
+            base_url: "smb://nas.test/share/".to_string(),
+            username: "saved".to_string(),
+            password: "saved-password".to_string(),
+            smb_use_explicit_credentials: None,
+            default_path: "/".to_string(),
+            tls_certificate_der: None,
+        }]);
+        assert!(matches!(resolve_direct_smb(&direct_sources, bare, load_saved).unwrap(),
+            ResolvedPlaybackSourceResult::Smb { connection_id, .. } if connection_id == "smb-saved"));
+        for (source, expected_open_url) in [
+            ("SMB://WORKGROUP;fixture:p;@%25@nas.test/share/file.mkv", "smb://WORKGROUP;fixture:p%3B%40%25@nas.test/share/file.mkv"),
+            ("smb://:@nas.test/share/file.mkv", bare),
+        ] {
+            let source = resolve_direct_smb(&direct_sources, source, load_saved).unwrap();
+            let ResolvedPlaybackSourceResult::DirectSmb { open_url, .. } = &source else {
+                panic!("an explicit link must keep its own authentication");
+            };
+            assert_eq!(open_url, expected_open_url);
+            let serialized = serde_json::to_value(&source).unwrap();
+            assert_eq!(serialized["displayPath"], bare);
+            assert_eq!(serialized["resourceUrl"], bare);
+            assert!(!serialized.to_string().contains('@'));
+            assert!(serialized.get("openUrl").is_none());
+            assert!(matches!(resolve_direct_smb(&direct_sources, source.playback_key(), load_saved).unwrap(),
+                ResolvedPlaybackSourceResult::DirectSmb { open_url, .. } if open_url == expected_open_url));
+        }
+    }
 }

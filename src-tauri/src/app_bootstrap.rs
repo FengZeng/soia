@@ -136,6 +136,7 @@ fn build_app_state(
             Arc::new(crate::casting::ChromecastAdapter::new()),
         ]),
         playback_load_coordinator: crate::core::playback_loading::PlaybackLoadCoordinator::new(),
+        direct_smb_sources: crate::playback_source::direct_smb::DirectSmbSources::default(),
         track_selection: crate::core::track_selection::TrackSelectionRuntime::default(),
         navigation_service: crate::core::navigation::NavigationService::new(),
         playlist_service: crate::core::playlist_service::PlaylistService::new(),

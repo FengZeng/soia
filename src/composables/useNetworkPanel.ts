@@ -227,8 +227,8 @@ export const useNetworkPanel = () => {
     };
 
     const onCreateConnection = (protocol = "webdav") => {
-        createConnection(protocol);
         viewMode.value = "connections";
+        return createConnection(protocol);
     };
 
     const onDeleteConnection = async () => {

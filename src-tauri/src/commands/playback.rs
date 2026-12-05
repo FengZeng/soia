@@ -339,7 +339,7 @@ pub(crate) async fn prepare_playlist_source_operation(
     if client_id.is_empty() {
         return Err("playlist source clientId is required".to_string());
     }
-    let sources = normalize_playlist_sources(request.sources);
+    let sources = normalize_playlist_sources(request.sources, &state.direct_smb_sources)?;
     if sources.is_empty() {
         return Err("playlist source selection is empty".to_string());
     }
@@ -568,13 +568,19 @@ pub(crate) async fn continue_playlist_source_operation(
     Ok(result)
 }
 
-fn normalize_playlist_sources(sources: Vec<String>) -> Vec<String> {
+fn normalize_playlist_sources(
+    sources: Vec<String>,
+    direct_smb_sources: &crate::playback_source::direct_smb::DirectSmbSources,
+) -> Result<Vec<String>, String> {
     let mut unique = std::collections::HashSet::new();
-    sources
-        .into_iter()
-        .map(|source| source.trim().to_string())
-        .filter(|source| !source.is_empty() && unique.insert(source.clone()))
-        .collect()
+    let mut normalized = Vec::new();
+    for source in &sources {
+        let key = direct_smb_sources.protect_key(source.trim())?;
+        if !key.is_empty() && unique.insert(key.to_string()) {
+            normalized.push(key.into_owned());
+        }
+    }
+    Ok(normalized)
 }
 
 fn unique_prepared_entry_count(prepared_playlist: &crate::core::playlist_service::PreparedPlaylist) -> usize {
@@ -676,7 +682,7 @@ async fn prepare_playlist_source_operation_data(
     }
     let parse_app = app.clone();
     let parse_source = source.clone();
-    let parsed = match tokio::task::spawn_blocking(move || {
+    let mut parsed = match tokio::task::spawn_blocking(move || {
         parse_playlist_source_inner(&parse_app, &parse_source)
     })
     .await
@@ -708,6 +714,11 @@ async fn prepare_playlist_source_operation_data(
             Some(is_live_hls_playlist(&parsed.metadata)),
             None,
         ));
+    }
+    for entry in &mut parsed.entries {
+        if let std::borrow::Cow::Owned(key) = state.direct_smb_sources.protect_key(&entry.path)? {
+            entry.path = key;
+        }
     }
     let Some(first_entry) = parsed.entries.first() else {
         return Ok(direct_playlist_source_playback(
@@ -914,10 +925,13 @@ pub(crate) fn publish_source_load_cancelled(app: &tauri::AppHandle, cancelled: c
 pub(crate) async fn load_source(
     app: &tauri::AppHandle,
     state: &AppState,
-    payload: LoadPlaybackSourcePayload,
+    mut payload: LoadPlaybackSourcePayload,
 ) -> Result<LoadPlaybackSourceResult, String> {
     if payload.key_or_url.trim().is_empty() {
         return Err("playback source cannot be empty".to_string());
+    }
+    if let std::borrow::Cow::Owned(key) = state.direct_smb_sources.protect_key(&payload.key_or_url)? {
+        payload.key_or_url = key;
     }
     let Some(generation) = admit_source_load_request(app, state, &payload.key_or_url, payload.request_id.clone()).await else {
         return Ok(superseded_load_result());
@@ -970,7 +984,7 @@ async fn prepare_source_load_inner(
     generation: u64,
     publish_preparation: bool,
 ) -> Result<Option<PreparedSourceLoad>, String> {
-    let request_key = payload.key_or_url.trim().to_string();
+    let request_key = state.direct_smb_sources.protect_key(payload.key_or_url.trim())?.into_owned();
     let request_id = payload.request_id.clone();
     let preferred_title = payload.preferred_title.and_then(|t| {
         let trimmed = t.trim().to_string();

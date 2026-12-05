@@ -293,8 +293,8 @@ pub(crate) async fn prepare(
         ResolvedPlaybackSourceResult::Dlna { resource_url, .. } => {
             prepare_direct_source(app, resource_url, resolution_error).await
         }
-        ResolvedPlaybackSourceResult::DirectSmb { resource_url, .. } => {
-            prepare_smb_source(&resource_url, None, resolution_error).await
+        ResolvedPlaybackSourceResult::DirectSmb { open_url, .. } => {
+            prepare_smb_source(&open_url, None, resolution_error).await
         }
         ResolvedPlaybackSourceResult::Smb {
             connection_id,

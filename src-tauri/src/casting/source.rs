@@ -249,7 +249,7 @@ fn from_resolved(
     match source {
         ResolvedPlaybackSourceResult::Local { file_path, .. } => classify_direct_source(&file_path),
         ResolvedPlaybackSourceResult::Dlna { resource_url, .. } => classify_direct_source(&resource_url),
-        ResolvedPlaybackSourceResult::DirectSmb { resource_url, .. } => classify_direct_source(&resource_url),
+        ResolvedPlaybackSourceResult::DirectSmb { open_url, .. } => Ok(CastMediaSource::Smb { open_url }),
         ResolvedPlaybackSourceResult::Webdav {
             connection_id,
             file_path,
@@ -311,7 +311,7 @@ fn classify_direct_source(value: &str) -> Result<CastMediaSource, String> {
                 basic_auth: None,
             }),
             "smb" => Ok(CastMediaSource::Smb {
-                open_url: crate::network::protocols::smb::direct_cast_open_url(trimmed, &url),
+                open_url: crate::network::protocols::smb::direct_open_url(trimmed, &url),
             }),
             "file" => local_file_source(
                 url.to_file_path().map_err(|_| "invalid local file URL".to_string())?,
