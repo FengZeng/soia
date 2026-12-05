@@ -6,6 +6,7 @@ import type {
     NetworkFileRow,
     NetworkConnection,
 } from "../types/network";
+import { filterNetworkFilesForDisplay } from "../utils/networkEntries";
 
 type PathCrumb = {
     label: string;
@@ -267,7 +268,7 @@ export const useNetworkBrowser = (
             if (isDlna) {
                 trackDlnaNavigation(connectionId, directoryPath, result.entries);
             }
-            const entries = result.entries.map(mapBrowseEntry);
+            const entries = filterNetworkFilesForDisplay(result.entries, isDlna).map(mapBrowseEntry);
             applyDirectory(directoryPath, entries);
             writeCache(connectionId, directoryPath, entries);
             return true;

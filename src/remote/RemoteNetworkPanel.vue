@@ -5,6 +5,7 @@ import type { NetworkBrowseResultDto } from "../core-client/generated/NetworkBro
 import type { NetworkConnectionSummaryDto } from "../core-client/generated/NetworkConnectionSummaryDto";
 import type { PlaybackSnapshotDto } from "../core-client/generated/PlaybackSnapshotDto";
 import type { SaveNetworkConnectionDto } from "../core-client/generated/SaveNetworkConnectionDto";
+import { filterNetworkFilesForDisplay } from "../utils/networkEntries";
 import { remoteCoreClient } from "./remoteCoreClient";
 import RemoteNetworkConnectionModal from "./RemoteNetworkConnectionModal.vue";
 
@@ -203,13 +204,14 @@ const load = async (path?: string, departedPath?: string): Promise<boolean> => {
   try {
     const nextResult = await remoteCoreClient.browseNetworkConnection({ connectionId: connection.id, path: path ?? null });
     if (!isCurrentBrowse()) return false;
+    const isDlna = isDlnaConnection.value;
+    const entries = filterNetworkFilesForDisplay(nextResult.entries, isDlna);
 
     if (nextResult.path !== previousPath) {
       clearReturnTarget();
       if (departedPath !== undefined) {
-        const isDlna = isDlnaConnection.value;
         const target = isDlna ? departedPath : normalizeFilePath(departedPath);
-        const entry = nextResult.entries.find((item) =>
+        const entry = entries.find((item) =>
           item.entryType === "dir" && (isDlna ? item.path : normalizeFilePath(item.path)) === target,
         );
         if (entry) {
@@ -218,10 +220,10 @@ const load = async (path?: string, departedPath?: string): Promise<boolean> => {
         }
       }
     }
-    result.value = nextResult;
-    if (isDlnaConnection.value) {
+    result.value = { ...nextResult, entries };
+    if (isDlna) {
       const currentPath = normalizeDlnaObjectId(nextResult.path);
-      for (const entry of nextResult.entries) {
+      for (const entry of entries) {
         dlnaParentById.set(normalizeDlnaObjectId(entry.path), currentPath);
       }
     }
