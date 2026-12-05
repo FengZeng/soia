@@ -22,6 +22,7 @@ import { settingsLocale, translateSettingsText } from "../i18n";
 const props = defineProps<{
     history: HistoryEntry[];
     currentUrl: string;
+    isFileLoaded: boolean;
     isVisible: boolean;
 }>();
 
@@ -36,6 +37,8 @@ const {
     setNetworkSort,
     pathCrumbs,
     parentPath,
+    returnTargetPath,
+    clearReturnTarget,
     selectedConnection,
     selectedConnectionConfig,
     networkPath,
@@ -80,6 +83,13 @@ const currentResolvedSource = ref<ResolvedPlaybackSource | null>(null);
 let resolveCurrentSourceSequence = 0;
 
 watch(
+    () => props.isFileLoaded,
+    (isFileLoaded) => {
+        if (isFileLoaded) clearReturnTarget();
+    },
+);
+
+watch(
     () => props.isVisible,
     (isVisible, wasVisible) => {
         if (!isVisible || wasVisible) return;
@@ -91,20 +101,16 @@ watch(
     () => props.currentUrl,
     async (currentUrl) => {
         const sequence = ++resolveCurrentSourceSequence;
+        currentResolvedSource.value = null;
         const trimmed = currentUrl.trim();
-        if (!trimmed) {
-            currentResolvedSource.value = null;
-            return;
-        }
+        if (!trimmed) return;
         try {
             const source = await resolvePlaybackSource(trimmed);
             if (sequence === resolveCurrentSourceSequence) {
                 currentResolvedSource.value = source;
             }
         } catch {
-            if (sequence === resolveCurrentSourceSequence) {
-                currentResolvedSource.value = null;
-            }
+            // Entry highlighting can fall back to the current URL.
         }
     },
     { immediate: true },
@@ -319,7 +325,9 @@ const closeDeleteModal = (force = false) => {
 const onEntryClick = async (entry: NetworkFileRow) => {
     if (entry.type === "FILE") {
         try {
-            emit("play-network", buildPlayRequest(entry));
+            const request = buildPlayRequest(entry);
+            clearReturnTarget();
+            emit("play-network", request);
         } catch (error) {
             maybeOpenSmbCredentialsEditor(error);
         }
@@ -899,7 +907,7 @@ const deleteConfirmMessage = computed(
                             <svg
                                 xmlns="http://www.w3.org/2000/svg"
                                 viewBox="0 -960 960 960"
-                                fill="#e3e3e3"
+                                fill="currentColor"
                             >
                                 <path
                                     d="M240-200h120v-240h240v240h120v-360L480-740 240-560v360Zm-80 80v-480l320-240 320 240v480H520v-240h-80v240H160Zm320-350Z"
@@ -948,7 +956,7 @@ const deleteConfirmMessage = computed(
                         <svg
                             xmlns="http://www.w3.org/2000/svg"
                             viewBox="0 -960 960 960"
-                            fill="#e3e3e3"
+                            fill="currentColor"
                         >
                             <path
                                 d="m313-440 224 224-57 56-320-320 320-320 57 56-224 224h487v80H313Z"
@@ -1192,8 +1200,11 @@ const deleteConfirmMessage = computed(
             <NetworkBrowserView
                 v-else
                 key="browser"
-                :is-loading="isLoading"
+                :is-visible="props.isVisible"
+                :is-loading="isLoading || isSwitchingView"
                 :network-path="networkPath"
+                :return-target-path="returnTargetPath"
+                :current-url="props.currentUrl"
                 :entries="visibleNetworkEntries"
                 :has-files="hasFiles"
                 @entry-click="onEntryClick"

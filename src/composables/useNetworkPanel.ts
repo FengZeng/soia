@@ -174,6 +174,7 @@ export const useNetworkPanel = (isVisible: () => boolean) => {
     const resetBrowserToRootWhenVisible = async () => {
         if (!shouldStartAtRoot.value) return;
         if (viewMode.value !== "browser") return;
+        browser.clearReturnTarget();
         const rootPath = getRootPathForSelectedConnection();
         if (!hasConnected.value) {
             browser.networkPath.value = rootPath;
@@ -262,14 +263,17 @@ export const useNetworkPanel = (isVisible: () => boolean) => {
     };
 
     const onBrowsePath = async (path: string) => {
-        await openDirectory(path);
+        await openDirectory(path, { revealDepartedFolder: true });
     };
 
     const openDirectory = async (
         path: string,
-        { rememberPath = true }: { rememberPath?: boolean } = {},
+        { rememberPath = true, revealDepartedFolder = false }: {
+            rememberPath?: boolean;
+            revealDepartedFolder?: boolean;
+        } = {},
     ) => {
-        await browser.openDirectory(path);
+        await browser.openDirectory(path, { revealDepartedFolder });
         if (!rememberPath) return;
         const connection = selectedConnection.value;
         if (connection) {
@@ -349,6 +353,8 @@ export const useNetworkPanel = (isVisible: () => boolean) => {
         setNetworkSort,
         pathCrumbs: browser.pathCrumbs,
         parentPath: browser.parentPath,
+        returnTargetPath: browser.returnTargetPath,
+        clearReturnTarget: browser.clearReturnTarget,
         networkPath: browser.networkPath,
         isLoading: browser.isLoading,
         connectionStatus,

@@ -27,9 +27,10 @@ pub(crate) async fn discover_network_connections(
 
 #[tauri::command]
 pub(crate) async fn check_network_connections(
+    app: tauri::AppHandle,
     targets: Vec<NetworkConnectionTarget>,
 ) -> Vec<String> {
-    crate::network::reachability::check_connections(targets).await
+    crate::network::reachability::check_connections(&app, targets).await
 }
 
 #[tauri::command]

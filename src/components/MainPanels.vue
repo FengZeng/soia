@@ -30,7 +30,10 @@ const showPanels = () => !props.isFileLoaded;
 </script>
 
 <template>
-    <div class="main-panels ui-surface">
+    <div
+        class="main-panels ui-surface"
+        :class="{ 'main-panels--network': props.mode === 'network' }"
+    >
         <div
             :class="[
                 'main-panels__content',
@@ -68,6 +71,7 @@ const showPanels = () => !props.isFileLoaded;
                 v-show="showPanels() && props.mode === 'network'"
                 :history="props.history"
                 :current-url="props.currentUrl"
+                :is-file-loaded="props.isFileLoaded"
                 :is-visible="showPanels() && props.mode === 'network'"
                 @play-network="emit('play-network', $event)"
             />
@@ -98,6 +102,12 @@ const showPanels = () => !props.isFileLoaded;
     box-shadow: none;
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
+}
+
+.main-panels--network {
+  --network-panel-gutter: calc((100vw - 320px) / 2);
+  left: clamp(80px, var(--network-panel-gutter), var(--side-actions-space));
+  right: clamp(16px, var(--network-panel-gutter), var(--side-actions-space));
 }
 
 .main-panels__content {

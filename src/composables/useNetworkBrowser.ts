@@ -17,6 +17,14 @@ type DlnaNavigationState = {
     nameById: Map<string, string>;
 };
 
+type DirectoryReturnTarget = {
+    connectionId: string;
+    parentPath: string;
+    childPath: string;
+};
+
+const DLNA_ROOT_ID = "0";
+
 export type NetworkSortField = "name" | "added";
 export type NetworkSortDirection = "asc" | "desc";
 
@@ -39,7 +47,21 @@ const getParentPath = (path: string) => {
 
 const normalizeObjectId = (value: string) => {
     const trimmed = value.trim();
-    return (trimmed.replace(/^\/+/, "") || "0");
+    return trimmed.replace(/^\/+/, "") || DLNA_ROOT_ID;
+};
+
+const getDlnaAncestorIds = (currentId: string, parentById: ReadonlyMap<string, string>) => {
+    const ancestors: string[] = [];
+    const visited = new Set([currentId]);
+    let cursor = currentId;
+    while (cursor !== DLNA_ROOT_ID) {
+        const parent = parentById.get(cursor);
+        if (!parent || visited.has(parent)) break;
+        ancestors.push(parent);
+        visited.add(parent);
+        cursor = parent;
+    }
+    return ancestors;
 };
 
 const formatSize = (bytes: number | null) => {
@@ -79,6 +101,30 @@ export const useNetworkBrowser = (
     const sortDirection = ref<NetworkSortDirection>("asc");
     const browseCache = new Map<string, Map<string, NetworkFileRow[]>>();
     const dlnaNavigationByConnection = new Map<string, DlnaNavigationState>();
+    const returnTarget = ref<DirectoryReturnTarget | null>(null);
+    const isDlnaConnection = computed(() => {
+        const protocol = selectedConnection.value?.protocol?.toLowerCase();
+        return protocol === "http-dlna" || protocol === "dlna";
+    });
+
+    const returnTargetPath = computed(() => {
+        const target = returnTarget.value;
+        if (
+            !target ||
+            target.connectionId !== selectedConnectionId.value ||
+            target.parentPath !== networkPath.value
+        ) {
+            return null;
+        }
+        const normalize = isDlnaConnection.value ? normalizeObjectId : normalizePath;
+        return currentFiles.value.find(
+            (entry) => entry.type === "DIR" && normalize(entry.path) === target.childPath,
+        )?.path ?? null;
+    });
+
+    const clearReturnTarget = () => {
+        returnTarget.value = null;
+    };
 
     const getConnectionCache = (connectionId: string) => {
         let cache = browseCache.get(connectionId);
@@ -105,7 +151,7 @@ export const useNetworkBrowser = (
         if (!state) {
             state = {
                 parentById: new Map(),
-                nameById: new Map([["0", "Root"]]),
+                nameById: new Map([[DLNA_ROOT_ID, "Root"]]),
             };
             dlnaNavigationByConnection.set(connectionId, state);
         }
@@ -119,10 +165,17 @@ export const useNetworkBrowser = (
     ) => {
         const state = getDlnaNavigation(connectionId);
         if (!state.nameById.has(currentId)) {
-            state.nameById.set(currentId, currentId === "0" ? "Root" : currentId);
+            state.nameById.set(currentId, currentId);
         }
+        const ancestorIds = new Set([
+            DLNA_ROOT_ID,
+            currentId,
+            ...getDlnaAncestorIds(currentId, state.parentById),
+        ]);
         for (const entry of entries) {
             const childId = normalizeObjectId(entry.path);
+            // A link back to an ancestor must keep the existing parent chain.
+            if (ancestorIds.has(childId)) continue;
             state.parentById.set(childId, currentId);
             state.nameById.set(childId, entry.name);
         }
@@ -131,24 +184,41 @@ export const useNetworkBrowser = (
     const browse = async (
         path: string,
         mode: "connect" | "browse",
-        options: { allowCache?: boolean } = {},
+        options: { allowCache?: boolean; revealDepartedFolder?: boolean } = {},
     ) => {
         const connectionId = selectedConnectionId.value;
         if (!connectionId) return;
         const protocol = selectedConnection.value?.protocol?.toLowerCase() ?? "webdav";
-        const isDlna = protocol === "http-dlna" || protocol === "dlna";
-        const targetPath = isDlna ? normalizeObjectId(path) : normalizePath(path);
-        const allowCache = Boolean(options.allowCache);
-        if (allowCache) {
+        const isDlna = isDlnaConnection.value;
+        const normalize = isDlna ? normalizeObjectId : normalizePath;
+        const targetPath = normalize(path);
+        const previousPath = networkPath.value;
+        if (mode === "connect") clearReturnTarget();
+
+        const pathTrail = options.revealDepartedFolder && targetPath !== previousPath
+            ? [previousPath, ...getAncestorPaths(previousPath)]
+            : [];
+        const targetIndex = pathTrail.indexOf(targetPath);
+        const childPath = targetIndex > 0 ? pathTrail[targetIndex - 1] : null;
+
+        const applyDirectory = (directoryPath: string, entries: NetworkFileRow[]) => {
+            networkPath.value = directoryPath;
+            currentFiles.value = entries;
+            if (directoryPath !== previousPath) {
+                returnTarget.value = childPath !== null && directoryPath === targetPath
+                    ? { connectionId, parentPath: directoryPath, childPath }
+                    : null;
+            }
+        };
+
+        if (options.allowCache) {
             const cached = readCache(connectionId, targetPath);
             if (cached) {
-                networkPath.value = targetPath;
-                currentFiles.value = cached.map((entry) => ({ ...entry }));
+                applyDirectory(targetPath, cached.map((entry) => ({ ...entry })));
                 errorMessage.value = "";
                 return;
             }
         }
-        const previousPath = networkPath.value;
         const previousFiles = [...currentFiles.value];
         const isDirectoryBrowse = mode === "browse";
         const isConnect = mode === "connect";
@@ -172,14 +242,13 @@ export const useNetworkBrowser = (
                     path: targetPath,
                 },
             });
-            networkPath.value = isDlna
-                ? normalizeObjectId(result.path)
-                : normalizePath(result.path);
+            const directoryPath = normalize(result.path);
             if (isDlna) {
-                trackDlnaNavigation(connectionId, networkPath.value, result.entries);
+                trackDlnaNavigation(connectionId, directoryPath, result.entries);
             }
-            currentFiles.value = result.entries.map(mapBrowseEntry);
-            writeCache(connectionId, networkPath.value, currentFiles.value);
+            const entries = result.entries.map(mapBrowseEntry);
+            applyDirectory(directoryPath, entries);
+            writeCache(connectionId, directoryPath, entries);
         } catch (error) {
             const message =
                 error instanceof Error
@@ -204,17 +273,15 @@ export const useNetworkBrowser = (
 
     const refresh = async () => browse(networkPath.value, "browse");
 
-    const openDirectory = async (path: string) => {
-        await browse(path, "browse", { allowCache: true });
+    const openDirectory = async (path: string, options?: { revealDepartedFolder?: boolean }) => {
+        await browse(path, "browse", { allowCache: true, ...options });
     };
 
     const getAncestorPaths = (path: string) => {
         const connectionId = selectedConnectionId.value;
         if (!connectionId) return [] as string[];
-        const protocol = selectedConnection.value?.protocol?.toLowerCase() ?? "webdav";
-        const isDlna = protocol === "http-dlna" || protocol === "dlna";
 
-        if (!isDlna) {
+        if (!isDlnaConnection.value) {
             const ancestors: string[] = [];
             let cursor = getParentPath(path);
             while (cursor) {
@@ -224,34 +291,26 @@ export const useNetworkBrowser = (
             return ancestors;
         }
 
-        const state = getDlnaNavigation(connectionId);
-        const ancestors: string[] = [];
-        let cursor = state.parentById.get(normalizeObjectId(path));
-        while (cursor) {
-            ancestors.push(cursor);
-            cursor = state.parentById.get(cursor);
-        }
-        return ancestors;
+        const { parentById } = getDlnaNavigation(connectionId);
+        return getDlnaAncestorIds(normalizeObjectId(path), parentById);
     };
 
     const parentPath = computed(() => {
         const connectionId = selectedConnectionId.value;
         if (!connectionId) return null;
-        const protocol = selectedConnection.value?.protocol?.toLowerCase() ?? "webdav";
-        const isDlna = protocol === "http-dlna" || protocol === "dlna";
-        if (!isDlna) {
+        if (!isDlnaConnection.value) {
             return getParentPath(networkPath.value);
         }
+        const currentId = normalizeObjectId(networkPath.value);
+        if (currentId === DLNA_ROOT_ID) return null;
         const state = getDlnaNavigation(connectionId);
-        return state.parentById.get(normalizeObjectId(networkPath.value)) ?? null;
+        return state.parentById.get(currentId) ?? null;
     });
 
     const pathCrumbs = computed<PathCrumb[]>(() => {
         const connectionId = selectedConnectionId.value;
         if (!connectionId) return [];
-        const protocol = selectedConnection.value?.protocol?.toLowerCase() ?? "webdav";
-        const isDlna = protocol === "http-dlna" || protocol === "dlna";
-        if (!isDlna) {
+        if (!isDlnaConnection.value) {
             const normalized = networkPath.value || "/";
             if (normalized === "/") return [];
             const segments = normalized.split("/").filter(Boolean);
@@ -266,18 +325,13 @@ export const useNetworkBrowser = (
 
         const state = getDlnaNavigation(connectionId);
         const currentId = normalizeObjectId(networkPath.value);
-        if (currentId === "0") return [];
-        const chain: string[] = [];
-        let cursor: string | undefined = currentId;
-        while (cursor && cursor !== "0") {
-            chain.push(cursor);
-            cursor = state.parentById.get(cursor);
-        }
-        chain.reverse();
-        return chain.map((id) => ({
-            label: state.nameById.get(id) ?? id,
-            path: id,
-        }));
+        return [currentId, ...getDlnaAncestorIds(currentId, state.parentById)]
+            .filter((id) => id !== DLNA_ROOT_ID)
+            .reverse()
+            .map((id) => ({
+                label: state.nameById.get(id) ?? id,
+                path: id,
+            }));
     });
 
     const sortedEntries = computed(() => {
@@ -342,6 +396,8 @@ export const useNetworkBrowser = (
         networkEntries,
         pathCrumbs,
         parentPath,
+        returnTargetPath,
+        clearReturnTarget,
         isLoading,
         errorMessage,
         sortField,

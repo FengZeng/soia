@@ -23,6 +23,7 @@ export const useNetworkReachability = (
       ? previous
       : current;
   });
+  // Keep the last completed check available while the list is hidden or refreshing.
   const reachableTargets = shallowRef<ReadonlySet<Target>>(new Set());
   const onlineConnectionIds = computed(() => new Set(
     targets.value
@@ -47,10 +48,11 @@ export const useNetworkReachability = (
     checking = true;
     const generation = visibilityGeneration;
     const checkedTargets = targets.value;
-    const onlineIds = new Set(await invoke<string[]>("check_network_connections", {
+    const result = await invoke<string[]>("check_network_connections", {
       targets: checkedTargets,
-    }).catch(() => []));
-    if (active && generation === visibilityGeneration) {
+    }).catch(() => null);
+    if (result !== null && active && generation === visibilityGeneration) {
+      const onlineIds = new Set(result);
       reachableTargets.value = new Set(
         checkedTargets.filter((target) => onlineIds.has(target.id)),
       );
@@ -70,7 +72,6 @@ export const useNetworkReachability = (
     checkQueued = false;
     visibilityGeneration += 1;
     clearTimeout(timer);
-    reachableTargets.value = new Set();
   };
 
   watch([isVisible, targets], ([visible]) => {
