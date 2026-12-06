@@ -255,7 +255,7 @@ fn with_now_playing_mut<R>(
 }
 
 fn mpv_command_checked(mpv: &MpvHandle, args: &[&str]) -> AppResult<()> {
-    let rewritten_args = rewrite_mpv_command_urls(args);
+    let rewritten_args = rewrite_mpv_command_urls(args)?;
     let command_args: Vec<&str> = rewritten_args
         .as_ref()
         .map(|args| args.iter().map(String::as_str).collect())
@@ -371,13 +371,13 @@ fn redact_url(raw: &str) -> String {
     url.to_string()
 }
 
-fn rewrite_mpv_command_urls(args: &[&str]) -> Option<Vec<String>> {
+fn rewrite_mpv_command_urls(args: &[&str]) -> AppResult<Option<Vec<String>>> {
     if args.len() < 2 || args.first().copied() != Some("loadfile") {
-        return None;
+        return Ok(None);
     }
 
     if crate::media_gateway::is_loopback_media_url(args[1]) {
-        return Some(args.iter().map(|arg| (*arg).to_string()).collect());
+        return Ok(Some(args.iter().map(|arg| (*arg).to_string()).collect()));
     }
 
     // Remote protocol credentials, headers, cookies, and connection state belong in media_gateway
@@ -386,10 +386,16 @@ fn rewrite_mpv_command_urls(args: &[&str]) -> Option<Vec<String>> {
     let rewritten_url = crate::media_gateway::create_loopback_http_media_url(args[1])
         .or_else(|| crate::media_gateway::create_loopback_https_media_url(args[1]))
         .or_else(|| crate::media_gateway::create_loopback_smb_media_url(args[1]))
-        .or_else(|| crate::mpv::rewrite_https_callback_url(args[1]))?;
+        .or_else(|| crate::mpv::rewrite_https_callback_url(args[1]));
+    let Some(rewritten_url) = rewritten_url else {
+        if url::Url::parse(args[1]).is_ok_and(|url| matches!(url.scheme(), "https" | "soia-https")) {
+            return Err("Could not prepare the HTTPS source for playback.".to_string());
+        }
+        return Ok(None);
+    };
     let mut rewritten: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
     rewritten[1] = rewritten_url;
-    Some(rewritten)
+    Ok(Some(rewritten))
 }
 
 fn mpv_set_option_string_checked(mpv: &MpvHandle, name: &str, value: &str) -> AppResult<()> {

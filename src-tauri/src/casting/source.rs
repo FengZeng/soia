@@ -1,6 +1,6 @@
 use log::{info, warn};
 
-use crate::media_gateway::ProgressiveRemuxFormat;
+use crate::media_gateway::{HttpSourceOptions, ProgressiveRemuxFormat};
 use crate::ytdlp::ResolvedCastStreams;
 use crate::playback_source::resolve::ResolvedPlaybackSourceResult;
 use super::CastMediaDescriptor;
@@ -16,7 +16,7 @@ pub(crate) enum CastMediaSource {
     },
     Http {
         url: String,
-        basic_auth: Option<(String, String)>,
+        options: HttpSourceOptions,
     },
     Smb {
         open_url: String,
@@ -69,20 +69,16 @@ impl CastMediaSource {
                     Some(crate::media_gateway::infer_media_mime(&path).to_string()),
                 )
             }
-            Self::Http { url, basic_auth } => {
-                if let Some((username, password)) = basic_auth {
-                    crate::media_gateway::register_basic_auth(&url, &username, &password);
-                }
-                (
-                    crate::media_gateway::create_cast_http_media_url(
-                        app,
-                        cast_session_id,
-                        receiver_ip,
-                        &url,
-                    )?,
-                    infer_http_mime(&url),
-                )
-            }
+            Self::Http { url, options } => (
+                crate::media_gateway::create_cast_http_media_url(
+                    app,
+                    cast_session_id,
+                    receiver_ip,
+                    &url,
+                    options,
+                )?,
+                infer_http_mime(&url),
+            ),
             Self::Smb { open_url } => (
                 crate::media_gateway::create_cast_smb_media_url(
                     app,
@@ -158,8 +154,11 @@ pub(crate) async fn resolve(
     let media_source = from_resolved(app, source)?;
     let CastMediaSource::Http {
         url,
-        basic_auth: None,
-        ..
+        options: HttpSourceOptions {
+            basic_auth: None,
+            tls_certificate: None,
+            ..
+        },
     } = &media_source else {
         return Ok(media_source);
     };
@@ -204,13 +203,10 @@ fn needs_ytdlp_resolution(url: &str) -> bool {
 fn cast_source_from_streams(resolved: ResolvedCastStreams) -> CastMediaSource {
     match resolved {
         ResolvedCastStreams::Single { url, headers } => {
-            if !headers.is_empty() {
-                crate::media_gateway::register_headers(&url, &headers);
-            }
             info!("casting: serving a single muxed yt-dlp stream");
             CastMediaSource::Http {
                 url,
-                basic_auth: None,
+                options: HttpSourceOptions { headers, ..HttpSourceOptions::default() },
             }
         }
         ResolvedCastStreams::VideoAudio {
@@ -277,13 +273,15 @@ fn resolve_network_source(
     )?;
     match protocol {
         "webdav" => {
-            crate::media_gateway::register_tls_certificate(
-                &url,
-                connection.tls_certificate_der.as_deref(),
-            );
-            let basic_auth = (!connection.username.trim().is_empty())
-                .then(|| (connection.username.trim().to_string(), connection.password));
-            Ok(CastMediaSource::Http { url, basic_auth })
+            let username = connection.username.trim();
+            Ok(CastMediaSource::Http {
+                url,
+                options: HttpSourceOptions {
+                    basic_auth: (!username.is_empty()).then(|| (username.to_owned(), connection.password)),
+                    tls_certificate: connection.tls_certificate_der,
+                    ..HttpSourceOptions::default()
+                },
+            })
         }
         "smb" => Ok(CastMediaSource::Smb {
             open_url: crate::network::protocols::smb::playback_open_url(&connection, &url)?,
@@ -308,7 +306,7 @@ fn classify_direct_source(value: &str) -> Result<CastMediaSource, String> {
         return match url.scheme() {
             "http" | "https" => Ok(CastMediaSource::Http {
                 url: url.to_string(),
-                basic_auth: None,
+                options: HttpSourceOptions::default(),
             }),
             "smb" => Ok(CastMediaSource::Smb {
                 open_url: crate::network::protocols::smb::direct_open_url(trimmed, &url),
@@ -388,7 +386,8 @@ mod tests {
         ));
         assert!(matches!(
             classify_direct_source("https://media.example.test/video.mp4").unwrap(),
-            CastMediaSource::Http { basic_auth: None, .. }
+            CastMediaSource::Http { options, .. }
+                if options.basic_auth.is_none() && options.tls_certificate.is_none() && options.headers.is_empty()
         ));
         assert!(matches!(
             classify_direct_source("smb://nas.example.test/media/video.mkv").unwrap(),

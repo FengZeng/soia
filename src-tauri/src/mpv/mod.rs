@@ -12,37 +12,24 @@ pub(crate) use disc_image::{disc_image_protocol, remote_disc_image_protocol};
 #[cfg(target_os = "macos")]
 pub(crate) use ffi::SoiaUtils;
 pub(crate) use handle::MpvHandle;
+pub(crate) use stream_https::is_https_callback_token;
 pub(crate) use ytdlp::{try_resolve as try_resolve_with_ytdlp, ResolvedMpvMedia};
+
+use crate::media_gateway::HttpSourceOptions;
 
 pub(crate) const USE_WEBDAV_STREAM_PROXY: bool = true;
 
-pub(crate) fn register_stream_basic_auth(playback_url: &str, username: &str, password: &str) {
-    crate::media_gateway::register_basic_auth(playback_url, username, password);
-    stream_https::register_basic_auth(playback_url, username, password);
-}
-
-pub(crate) fn register_webdav_stream_credentials(
-    url: &str,
-    username: &str,
-    password: &str,
-    tls_certificate_der: Option<&str>,
-) {
-    crate::media_gateway::register_tls_certificate(url, tls_certificate_der);
-    register_stream_basic_auth(url, username, password);
+pub(crate) fn rewrite_webdav_stream_url(url: &str, options: HttpSourceOptions) -> Option<String> {
+    if !USE_WEBDAV_STREAM_PROXY && options.tls_certificate.is_none() && url.starts_with("https://") {
+        return stream_https::rewrite_https_callback_url_with_options(url, options);
+    }
+    crate::media_gateway::create_loopback_http_media_url_with_options(url, options)
 }
 
 pub(crate) fn rewrite_network_stream_url(protocol: &str, url: &str) -> Option<String> {
     let protocol = protocol.trim().to_ascii_lowercase();
     match protocol.as_str() {
-        "webdav" => {
-            if USE_WEBDAV_STREAM_PROXY {
-                crate::media_gateway::create_loopback_http_media_url(url)
-                    .or_else(|| crate::media_gateway::create_loopback_https_media_url(url))
-            } else {
-                rewrite_https_callback_url(url)
-                    .or_else(|| crate::media_gateway::create_loopback_http_media_url(url))
-            }
-        }
+        "webdav" => rewrite_webdav_stream_url(url, HttpSourceOptions::default()),
         "smb" | "samba" => crate::media_gateway::create_loopback_smb_media_url(url),
         _ => crate::media_gateway::create_loopback_http_media_url(url)
             .or_else(|| crate::media_gateway::create_loopback_https_media_url(url))

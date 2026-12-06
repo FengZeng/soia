@@ -1,5 +1,6 @@
 use super::resolve::ResolvedPlaybackSourceResult;
 use crate::core::playback_loading::LoadCommandMode;
+use crate::media_gateway::HttpSourceOptions;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
@@ -129,8 +130,8 @@ fn network_iso_source(source: &str) -> Option<(&'static str, String)> {
     Path::new(&name).extension()?.eq_ignore_ascii_case("iso").then_some((protocol, name))
 }
 
-async fn prepare_network_iso(url: &str, protocol: &str) -> Result<String, String> {
-    let loopback_url = crate::mpv::rewrite_network_stream_url(protocol, url)
+async fn prepare_network_iso(loopback_url: Option<String>) -> Result<String, String> {
+    let loopback_url = loopback_url
         .ok_or_else(|| "Could not open the network ISO through the Soia media gateway.".to_owned())?;
     prepare_loopback_iso(loopback_url).await
 }
@@ -170,7 +171,8 @@ async fn prepare_direct_source(
     resolution_error: Option<String>,
 ) -> Result<PreparedPlaybackSource, String> {
     if let Some((protocol, name)) = network_iso_source(&url) {
-        let playback_url = prepare_network_iso(&url, protocol).await?;
+        let stream_url = crate::mpv::rewrite_network_stream_url(protocol, &url);
+        let playback_url = prepare_network_iso(stream_url).await?;
         let mut prepared = prepare_direct_source_result(playback_url, Ok(None));
         prepared.command_mode = LoadCommandMode::Direct;
         prepared.title = Some(name);
@@ -246,16 +248,17 @@ async fn prepare_network_source(
         return prepare_smb_source(&open_url, title, None).await;
     }
 
-    crate::mpv::register_webdav_stream_credentials(
-        &playback_url,
-        &connection.username,
-        &connection.password,
-        connection.tls_certificate_der.as_deref(),
-    );
+    let username = connection.username.trim();
+    let options = HttpSourceOptions {
+        basic_auth: (!username.is_empty()).then(|| (username.to_owned(), connection.password)),
+        tls_certificate: connection.tls_certificate_der,
+        ..HttpSourceOptions::default()
+    };
+    let stream_url = crate::mpv::rewrite_webdav_stream_url(&playback_url, options);
     let playback_url = if network_iso_source(&playback_url).is_some() {
-        prepare_network_iso(&playback_url, protocol).await?
+        prepare_network_iso(stream_url).await?
     } else {
-        crate::mpv::rewrite_network_stream_url(protocol, &playback_url).unwrap_or(playback_url)
+        stream_url.ok_or_else(|| "Could not open the WebDAV source through the Soia media gateway.".to_owned())?
     };
     Ok(PreparedPlaybackSource {
         playback_url,

@@ -176,19 +176,6 @@ pub(crate) fn configure_pinned_client_builder(
     }
 }
 
-pub(crate) fn configure_pinned_blocking_client_builder(
-    builder: reqwest::blocking::ClientBuilder,
-    certificate_hex: Option<&str>,
-) -> Result<reqwest::blocking::ClientBuilder, String> {
-    match certificate_hex.map(str::trim).filter(|value| !value.is_empty()) {
-        Some(certificate_hex) => Ok(builder
-            .use_preconfigured_tls(pinned_tls_config(certificate_hex)?)
-            .redirect(pinned_redirects())
-            .no_proxy()),
-        None => Ok(builder),
-    }
-}
-
 fn is_local_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => ip.is_private() || ip.is_loopback() || ip.is_link_local(),

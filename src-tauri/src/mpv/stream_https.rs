@@ -1,16 +1,19 @@
 use super::ffi::{soia_utils_register_stream_protocol, SoiaStreamCbInfo, SoiaUtils};
+use crate::media_gateway::{send_blocking_http_request, HttpSourceOptions, HttpUpstream};
 use log::{info, warn};
-use percent_encoding::percent_decode_str;
-use reqwest::blocking::{Client, RequestBuilder, Response};
-use reqwest::header::{HeaderMap, ACCEPT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, RANGE, USER_AGENT};
-use reqwest::StatusCode;
+use reqwest::blocking::{Client, Response};
+use reqwest::header::{HeaderMap, CONTENT_LENGTH, CONTENT_RANGE};
+use reqwest::{Method, StatusCode};
+use std::collections::VecDeque;
 use std::ffi::{c_void, CStr, CString};
 use std::io::Read;
 use std::os::raw::{c_char, c_int};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tauri::AppHandle;
+use url::Url;
+use uuid::Uuid;
 
 const MPV_ERROR_LOADING_FAILED: c_int = -13;
 const MPV_ERROR_UNSUPPORTED: i64 = -18;
@@ -18,22 +21,32 @@ const MPV_ERROR_GENERIC: i64 = -20;
 const MPV_ERROR_NOMEM: c_int = -2;
 const MPV_ERROR_INVALID_PARAMETER: c_int = -4;
 const READ_CAP: u64 = 1024 * 1024;
-const HTTP_USER_AGENT: &str = "Lavf/61.7.100";
+const STREAM_TIMEOUT: Duration = Duration::from_secs(30);
+const HTTPS_CALLBACK_TOKEN_PREFIX: &str = "soia-https://stream.soia.invalid/";
+const MAX_CALLBACK_SOURCES: usize = 512;
 
-type BasicAuth = (String, String);
-
-static HTTPS_BASIC_AUTH: OnceLock<Mutex<std::collections::HashMap<String, BasicAuth>>> =
+static HTTPS_CALLBACK_SOURCES: OnceLock<Mutex<VecDeque<(Uuid, Arc<HttpsCallbackSource>)>>> =
     OnceLock::new();
 
 pub(crate) struct HttpsStreamRegistry {
     app_handle: AppHandle,
 }
 
+struct HttpsCallbackSource {
+    upstream: HttpUpstream,
+    log_origin: String,
+}
+
+impl HttpsCallbackSource {
+    fn new(url: Url, options: HttpSourceOptions) -> Self {
+        let log_origin = url.origin().ascii_serialization();
+        Self { upstream: HttpUpstream::new(url, options), log_origin }
+    }
+}
+
 struct HttpsStream {
     client: Client,
-    url: String,
-    log_url: String,
-    basic_auth: Option<(String, String)>,
+    source: Arc<HttpsCallbackSource>,
     position: u64,
     size: Option<u64>,
     response: Option<Response>,
@@ -41,32 +54,53 @@ struct HttpsStream {
     canceled: AtomicBool,
 }
 
-// Legacy callback path kept for the old soia-https stream protocol. New remote playback should
-// register credentials with media_gateway and expose only localhost token URLs to mpv.
-#[allow(dead_code)]
-pub(crate) fn register_basic_auth(playback_url: &str, username: &str, password: &str) {
-    let username = username.trim();
-    if username.is_empty() {
-        return;
-    }
-    let auth = (username.to_string(), password.to_string());
-    if let Ok(mut auth_map) = HTTPS_BASIC_AUTH
-        .get_or_init(|| Mutex::new(std::collections::HashMap::new()))
-        .lock()
-    {
-        auth_map.insert(playback_url.to_string(), auth);
-        if let Some(suffix) = playback_url.strip_prefix("soia-https://") {
-            auth_map.insert(
-                format!("https://{suffix}"),
-                (username.to_string(), password.to_string()),
-            );
-        }
-    }
+fn callback_token(url: &str) -> Option<Uuid> {
+    Uuid::parse_str(url.strip_prefix(HTTPS_CALLBACK_TOKEN_PREFIX)?).ok()
+}
+
+pub(crate) fn is_https_callback_token(url: &str) -> bool {
+    callback_token(url).is_some()
 }
 
 pub(crate) fn rewrite_https_callback_url(url: &str) -> Option<String> {
-    url.strip_prefix("https://")
-        .map(|suffix| format!("soia-https://{suffix}"))
+    if is_https_callback_token(url) {
+        return Some(url.to_string());
+    }
+    rewrite_https_callback_url_with_options(url, HttpSourceOptions::default())
+}
+
+pub(crate) fn rewrite_https_callback_url_with_options(url: &str, options: HttpSourceOptions) -> Option<String> {
+    let source = Arc::new(HttpsCallbackSource::new(parse_https_source_url(url)?, options));
+    let mut sources = HTTPS_CALLBACK_SOURCES.get_or_init(Mutex::default).lock().ok()?;
+    let token = Uuid::new_v4();
+    if sources.len() == MAX_CALLBACK_SOURCES {
+        sources.pop_front();
+    }
+    sources.push_back((token, source));
+    Some(format!("{HTTPS_CALLBACK_TOKEN_PREFIX}{token}"))
+}
+
+fn parse_https_source_url(raw: &str) -> Option<Url> {
+    let url = match raw.strip_prefix("soia-https://") {
+        Some(suffix) => Url::parse(&format!("https://{suffix}")),
+        None => Url::parse(raw),
+    }.ok()?;
+    (url.scheme() == "https").then_some(url)
+}
+
+fn resolve_https_callback_source(url: &str) -> Option<Arc<HttpsCallbackSource>> {
+    if url.starts_with(HTTPS_CALLBACK_TOKEN_PREFIX) {
+        let token = callback_token(url)?;
+        let mut sources = HTTPS_CALLBACK_SOURCES.get()?.lock().ok()?;
+        let index = sources.iter().position(|(key, _)| *key == token)?;
+        let entry = sources.remove(index)?;
+        let source = entry.1.clone();
+        sources.push_back(entry);
+        return Some(source);
+    }
+    // Open URLs in the original callback form as well as newly issued tokens.
+    let url = parse_https_source_url(url)?;
+    Some(Arc::new(HttpsCallbackSource::new(url, HttpSourceOptions::default())))
 }
 
 impl HttpsStreamRegistry {
@@ -109,12 +143,15 @@ fn register_protocol(
 
 fn build_client(app_handle: &AppHandle) -> Result<Client, String> {
     let builder = Client::builder()
-        .timeout(Duration::from_secs(30))
+        .timeout(STREAM_TIMEOUT)
         .connect_timeout(Duration::from_secs(15))
-        .pool_idle_timeout(Duration::from_secs(30));
-    crate::network::proxy::configure_blocking_client_builder(app_handle, builder)?
+        .pool_idle_timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
+        .referer(false);
+    crate::network::proxy::configure_blocking_client_builder(app_handle, builder)
+        .map_err(|_| "Could not configure HTTPS stream proxy".to_string())?
         .build()
-        .map_err(|error| error.to_string())
+        .map_err(|_| "Could not initialize HTTPS stream client".to_string())
 }
 
 fn parse_content_range_size(value: &str) -> Option<u64> {
@@ -140,93 +177,35 @@ fn content_range_size(headers: &HeaderMap) -> Option<u64> {
         .and_then(parse_content_range_size)
 }
 
-fn redact_url(raw: &str) -> String {
-    let Ok(mut url) = url::Url::parse(raw) else {
-        return raw.to_string();
-    };
-    if !url.username().is_empty() {
-        let _ = url.set_username("<user>");
-        let _ = url.set_password(Some("<redacted>"));
-    }
-    url.to_string()
-}
-
-fn take_registered_basic_auth(raw: &str, request_url: &str) -> Option<BasicAuth> {
-    HTTPS_BASIC_AUTH
-        .get()
-        .and_then(|auth_map| auth_map.lock().ok())
-        .and_then(|mut auth_map| {
-            auth_map
-                .remove(raw)
-                .or_else(|| auth_map.remove(request_url))
-        })
-}
-
-fn extract_basic_auth(raw: &str) -> (String, String, Option<BasicAuth>) {
-    let Ok(mut url) = url::Url::parse(raw) else {
-        return (raw.to_string(), raw.to_string(), None);
-    };
-    let username = percent_decode_str(url.username())
-        .decode_utf8_lossy()
-        .to_string();
-    if username.is_empty() {
-        let log_url = url.to_string();
-        return (log_url.clone(), log_url, None);
-    }
-
-    let password = url
-        .password()
-        .map(|value| percent_decode_str(value).decode_utf8_lossy().to_string())
-        .unwrap_or_default();
-    let _ = url.set_username("");
-    let _ = url.set_password(None);
-    let request_url = url.to_string();
-    (request_url.clone(), request_url, Some((username, password)))
-}
-
-fn apply_basic_auth(request: RequestBuilder, auth: &Option<(String, String)>) -> RequestBuilder {
-    match auth {
-        Some((username, password)) => request.basic_auth(username, Some(password)),
-        None => request,
-    }
-}
-
 impl HttpsStream {
-    fn open(app_handle: &AppHandle, url: String) -> Result<Self, String> {
+    fn open(app_handle: &AppHandle, source: Arc<HttpsCallbackSource>) -> Result<Self, String> {
         let client = build_client(app_handle)?;
-        let raw_url = url;
-        let (url, log_url, embedded_basic_auth) = extract_basic_auth(&raw_url);
-        let basic_auth = embedded_basic_auth.or_else(|| take_registered_basic_auth(&raw_url, &url));
-        info!(
-            "https stream: Rust auth {} url={}",
-            if basic_auth.is_some() { "found" } else { "missing" },
-            log_url
-        );
-        let size = apply_basic_auth(
-            client.head(&url).header(ACCEPT_ENCODING, "identity"),
-            &basic_auth,
-        )
-            .send()
-            .ok()
-            .and_then(|response| {
-                response
-                    .status()
-                    .is_success()
-                    .then(|| content_length(response.headers()))
-                    .flatten()
-            });
+        Ok(Self::open_with_client(client, source))
+    }
 
-        Ok(Self {
+    fn open_with_client(client: Client, source: Arc<HttpsCallbackSource>) -> Self {
+        info!("https stream: Rust open callback origin={}", source.log_origin);
+        let size = send_blocking_http_request(
+            &client,
+            Method::HEAD,
+            &source.upstream,
+            None,
+            None,
+            STREAM_TIMEOUT,
+            || false,
+        ).ok().and_then(|response| {
+            response.status().is_success().then(|| content_length(response.headers())).flatten()
+        });
+
+        Self {
             client,
-            url,
-            log_url,
-            basic_auth,
+            source,
             position: 0,
             size,
             response: None,
             logged_first_read: false,
             canceled: AtomicBool::new(false),
-        })
+        }
     }
 
     fn ensure_response(&mut self) -> Result<(), String> {
@@ -237,25 +216,23 @@ impl HttpsStream {
             return Err("HTTPS stream was canceled".to_string());
         }
 
-        let use_range = self.position > 0;
-        let mut request = self
-            .client
-            .get(&self.url)
-            .header(ACCEPT_ENCODING, "identity")
-            .header(USER_AGENT, HTTP_USER_AGENT);
-        if use_range {
-            request = request.header(RANGE, format!("bytes={}-", self.position));
-        }
-        let response = apply_basic_auth(request, &self.basic_auth)
-            .send()
-            .map_err(|error| error.to_string())?;
+        let range = (self.position > 0).then(|| format!("bytes={}-", self.position));
+        let response = send_blocking_http_request(
+            &self.client,
+            Method::GET,
+            &self.source.upstream,
+            range.as_deref(),
+            None,
+            STREAM_TIMEOUT,
+            || self.canceled.load(Ordering::Acquire),
+        ).map_err(|error| error.message())?;
 
         let status = response.status();
         if status == StatusCode::PARTIAL_CONTENT {
             self.size = self.size.or_else(|| content_range_size(response.headers()));
             info!(
-                "https stream: opened Rust response url={} position={} status={} size={:?}",
-                self.log_url, self.position, status, self.size
+                "https stream: opened Rust response origin={} position={} status={} size={:?}",
+                self.source.log_origin, self.position, status, self.size
             );
             self.response = Some(response);
             return Ok(());
@@ -263,8 +240,8 @@ impl HttpsStream {
         if status == StatusCode::OK && self.position == 0 {
             self.size = self.size.or_else(|| content_length(response.headers()));
             info!(
-                "https stream: opened Rust response url={} position={} status={} size={:?}",
-                self.log_url, self.position, status, self.size
+                "https stream: opened Rust response origin={} position={} status={} size={:?}",
+                self.source.log_origin, self.position, status, self.size
             );
             self.response = Some(response);
             return Ok(());
@@ -272,7 +249,7 @@ impl HttpsStream {
 
         Err(format!(
             "HTTP request failed: status={status} range={} position={}",
-            if use_range { "yes" } else { "no" },
+            if range.is_some() { "yes" } else { "no" },
             self.position
         ))
     }
@@ -288,7 +265,7 @@ impl HttpsStream {
             return MPV_ERROR_GENERIC;
         }
         if let Err(error) = self.ensure_response() {
-            warn!("https stream: read setup failed for {}: {}", self.log_url, error);
+            warn!("https stream: read setup failed for {}: {}", self.source.log_origin, error);
             return MPV_ERROR_GENERIC;
         }
 
@@ -309,8 +286,8 @@ impl HttpsStream {
             Ok(bytes_read) => {
                 if !self.logged_first_read {
                     info!(
-                        "https stream: Rust read active url={} bytes={} position={}",
-                        self.log_url, bytes_read, self.position
+                        "https stream: Rust read active origin={} bytes={} position={}",
+                        self.source.log_origin, bytes_read, self.position
                     );
                     self.logged_first_read = true;
                 }
@@ -318,7 +295,7 @@ impl HttpsStream {
                 bytes_read as i64
             }
             Err(error) => {
-                warn!("https stream: read failed for {}: {}", self.log_url, error);
+                warn!("https stream: read failed for {}: {:?}", self.source.log_origin, error.kind());
                 MPV_ERROR_GENERIC
             }
         }
@@ -331,7 +308,7 @@ impl HttpsStream {
         if self.canceled.load(Ordering::Acquire) {
             return MPV_ERROR_GENERIC;
         }
-        info!("https stream: Rust seek url={} offset={}", self.log_url, offset);
+        info!("https stream: Rust seek origin={} offset={}", self.source.log_origin, offset);
         self.position = offset as u64;
         self.response = None;
         offset
@@ -348,17 +325,10 @@ unsafe extern "C" fn https_stream_open_ro(
     }
 
     let registry = &*(userdata as *mut HttpsStreamRegistry);
-    let url = match CStr::from_ptr(uri).to_str() {
-        Ok(value) if value.starts_with("soia-https://") => {
-            format!("https://{}", &value["soia-https://".len()..])
-        }
-        Ok(value) if value.starts_with("https://") => value.to_string(),
-        Ok(_) => return MPV_ERROR_INVALID_PARAMETER,
-        Err(_) => return MPV_ERROR_INVALID_PARAMETER,
+    let Some(source) = CStr::from_ptr(uri).to_str().ok().and_then(resolve_https_callback_source) else {
+        return MPV_ERROR_INVALID_PARAMETER;
     };
-    info!("https stream: Rust open callback url={}", redact_url(&url));
-
-    let stream = match HttpsStream::open(&registry.app_handle, url) {
+    let stream = match HttpsStream::open(&registry.app_handle, source) {
         Ok(stream) => stream,
         Err(error) => {
             warn!("https stream: open failed: {}", error);
@@ -418,4 +388,106 @@ unsafe extern "C" fn https_stream_cancel(cookie: *mut c_void) {
     }
     let stream = &*(cookie as *mut HttpsStream);
     stream.canceled.store(true, Ordering::Release);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        is_https_callback_token, resolve_https_callback_source, rewrite_https_callback_url, Arc,
+        Client, Duration, HttpSourceOptions, HttpsCallbackSource, HttpsStream, Read, Url,
+    };
+    use std::net::Ipv4Addr;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    async fn read_request(socket: &mut TcpStream) -> String {
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(socket.read_u8().await.unwrap());
+        }
+        String::from_utf8(request).unwrap()
+    }
+
+    fn header_values<'a>(request: &'a str, name: &str) -> Vec<&'a str> {
+        request.lines()
+            .filter_map(|line| line.split_once(':'))
+            .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.trim())
+            .collect()
+    }
+
+    #[test]
+    fn callback_urls_are_opaque_and_reusable() {
+        let input = "soia-https://embedded:ignored@media.example/entry?token=fixture";
+        let callback_url = rewrite_https_callback_url(input).unwrap();
+        assert!(is_https_callback_token(&callback_url));
+        assert_eq!(rewrite_https_callback_url(&callback_url), Some(callback_url.clone()));
+        let first = resolve_https_callback_source(&callback_url).unwrap();
+        let reopened = resolve_https_callback_source(&callback_url).unwrap();
+        assert!(Arc::ptr_eq(&first, &reopened));
+        assert_eq!(first.log_origin, "https://media.example");
+        assert_eq!(resolve_https_callback_source(input).unwrap().log_origin, first.log_origin);
+    }
+
+    #[tokio::test]
+    async fn callback_keeps_head_and_range_but_drops_credentials_on_cross_origin_redirect() {
+        let origin = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let redirected = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let origin_address = origin.local_addr().unwrap();
+        let url = Url::parse(&format!("http://embedded:ignored@{origin_address}/entry?token=fixture")).unwrap();
+        let source = Arc::new(HttpsCallbackSource::new(url, HttpSourceOptions {
+            basic_auth: Some(("fixture".into(), "secret".into())),
+            ..HttpSourceOptions::default()
+        }));
+
+        let location = format!("http://{}/segment", redirected.local_addr().unwrap());
+        let serve_origin = async {
+            let redirect = format!("HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            for (method, range, response) in [
+                ("HEAD", None, "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\n"),
+                ("GET", None, "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nabcdef"),
+                ("GET", Some("bytes=3-"), &redirect),
+            ] {
+                let (mut socket, _) = origin.accept().await.unwrap();
+                let request = read_request(&mut socket).await;
+                assert_eq!(request.lines().next().unwrap(), format!("{method} /entry?token=fixture HTTP/1.1"));
+                assert_eq!(header_values(&request, "authorization"), ["Basic Zml4dHVyZTpzZWNyZXQ="]);
+                assert_eq!(header_values(&request, "range"), range.into_iter().collect::<Vec<_>>());
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        };
+        let serve_redirected = async {
+            let (mut socket, _) = redirected.accept().await.unwrap();
+            let request = read_request(&mut socket).await;
+            assert_eq!(request.lines().next(), Some("GET /segment HTTP/1.1"));
+            assert_eq!(header_values(&request, "range"), ["bytes=3-"]);
+            assert!(header_values(&request, "authorization").is_empty());
+            assert!(header_values(&request, "referer").is_empty());
+            socket.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 3\r\nContent-Range: bytes 3-5/6\r\nConnection: close\r\n\r\ndef").await.unwrap();
+        };
+        let playback = tokio::task::spawn_blocking(move || {
+            let client = Client::builder()
+                .timeout(Duration::from_secs(2))
+                .redirect(reqwest::redirect::Policy::none())
+                .referer(false)
+                .no_proxy()
+                .build().unwrap();
+            let mut stream = HttpsStream::open_with_client(client, source);
+            assert_eq!(stream.source.log_origin, format!("http://{origin_address}"));
+            assert_eq!(stream.size, Some(6));
+            stream.ensure_response().unwrap();
+            let mut body = String::new();
+            stream.response.as_mut().unwrap().read_to_string(&mut body).unwrap();
+            assert_eq!(body, "abcdef");
+            assert_eq!(stream.seek(3), 3);
+            stream.ensure_response().unwrap();
+            body.clear();
+            stream.response.as_mut().unwrap().read_to_string(&mut body).unwrap();
+            assert_eq!(body, "def");
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let ((), (), result) = tokio::join!(serve_origin, serve_redirected, playback);
+            result.unwrap();
+        }).await.unwrap();
+    }
 }

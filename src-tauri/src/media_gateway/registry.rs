@@ -54,12 +54,6 @@ impl MediaSourceRegistry {
         self.entries.remove(token).map(|entry| entry.backend)
     }
 
-    pub(super) fn has_origin(&self, origin: &str) -> bool {
-        self.entries
-            .values()
-            .any(|entry| entry.backend.origin() == origin)
-    }
-
     pub(super) fn find_token_matching(
         &mut self,
         matches: impl Fn(&dyn MediaSourceBackend) -> bool,
