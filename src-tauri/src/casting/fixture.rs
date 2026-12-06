@@ -56,6 +56,7 @@ impl CastProtocolAdapter for FixtureAdapter {
                 seekable: true,
                 ended_naturally: false,
                 media_replaced: false,
+                dlna_media_status: Default::default(),
                 observed_at: None,
             }))
         })
@@ -77,6 +78,7 @@ impl CastProtocolAdapter for FixtureAdapter {
                 seekable: true,
                 ended_naturally: false,
                 media_replaced: false,
+                dlna_media_status: Default::default(),
                 observed_at: None,
             })
         })
@@ -93,6 +95,7 @@ impl CastProtocolAdapter for FixtureAdapter {
                 seekable: true,
                 ended_naturally: false,
                 media_replaced: false,
+                dlna_media_status: Default::default(),
                 observed_at: None,
             })
         })

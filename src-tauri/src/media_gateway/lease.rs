@@ -171,6 +171,13 @@ impl CastMediaLeaseRegistry {
             .collect()
     }
 
+    pub(super) fn active_primary_source(&self, session_id: &str) -> Option<&str> {
+        let now = Instant::now();
+        self.leases.values()
+            .find(|lease| lease.session_id == session_id && !lease.is_expired(now))
+            .map(|lease| lease.source_id.as_str())
+    }
+
     pub(crate) fn resource_source(&self, token: &str, origin: &str) -> Option<String> {
         self.leases
             .get(token)

@@ -14,12 +14,17 @@ struct ReceiverOperations {
 }
 
 #[must_use]
-pub(crate) struct CastDisconnectRequest<'a>(&'a AtomicUsize);
+pub(crate) struct PendingCastRequest<'a>(&'a AtomicUsize);
 
-impl Drop for CastDisconnectRequest<'_> {
+impl Drop for PendingCastRequest<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);
     }
+}
+
+enum SessionCleanup {
+    Disconnect,
+    RollbackLoad,
 }
 
 /// Protocol-neutral Core owner for receiver discovery and one active cast session. Every async
@@ -31,6 +36,7 @@ pub(crate) struct CastingService {
     snapshot_sender: watch::Sender<CastSnapshotDto>,
     receiver_operations: AsyncMutex<ReceiverOperations>,
     playback_control_revision: AtomicU64,
+    pending_playback_controls: AtomicUsize,
     pending_disconnects: AtomicUsize,
     disconnect_request_revision: AtomicU64,
 }
@@ -44,6 +50,7 @@ impl CastingService {
             snapshot_sender,
             receiver_operations: AsyncMutex::new(ReceiverOperations::default()),
             playback_control_revision: AtomicU64::new(0),
+            pending_playback_controls: AtomicUsize::new(0),
             pending_disconnects: AtomicUsize::new(0),
             disconnect_request_revision: AtomicU64::new(0),
         }
@@ -108,12 +115,28 @@ impl CastingService {
             .then(|| self.playback_control_revision.load(Ordering::Acquire))
     }
 
+    /// Registers a validated playback control before it waits for command admission.
+    pub(crate) fn begin_playback_control_request(&self, session_id: &str) -> Option<PendingCastRequest<'_>> {
+        let state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let active = state.active.as_ref()?;
+        if active.session_id != session_id || active.adapter_session.is_none() {
+            return None;
+        }
+        self.pending_playback_controls.fetch_add(1, Ordering::AcqRel);
+        self.playback_control_revision.fetch_add(1, Ordering::AcqRel);
+        Some(PendingCastRequest(&self.pending_playback_controls))
+    }
+
+    pub(crate) fn playback_control_pending(&self) -> bool {
+        self.pending_playback_controls.load(Ordering::Acquire) != 0
+    }
+
     /// Holds the disconnect intent while the caller waits for playback admission and cleanup.
-    pub(crate) fn begin_disconnect_request(&self) -> CastDisconnectRequest<'_> {
+    pub(crate) fn begin_disconnect_request(&self) -> PendingCastRequest<'_> {
         self.pending_disconnects.fetch_add(1, Ordering::AcqRel);
         self.disconnect_request_revision.fetch_add(1, Ordering::AcqRel);
         self.playback_control_revision.fetch_add(1, Ordering::AcqRel);
-        CastDisconnectRequest(&self.pending_disconnects)
+        PendingCastRequest(&self.pending_disconnects)
     }
 
     pub(crate) fn disconnect_pending(&self) -> bool {
@@ -195,7 +218,10 @@ impl CastingService {
         F: FnOnce(&str, &CastDeviceDto) -> Result<CastMediaDescriptor, CastErrorDto>,
     {
         let _control = self.begin_receiver_control().await;
-        if !guard.is_current() || self.disconnect_pending() {
+        if !guard.can_begin_receiver_load()
+            || self.disconnect_pending()
+            || (guard.is_automatic() && self.playback_control_pending())
+        {
             return Ok(None);
         }
         let (old_session_id, device, adapter, adapter_session) = {
@@ -257,7 +283,7 @@ impl CastingService {
         let session_id = uuid::Uuid::new_v4().to_string();
         let replaced_session = self.begin_session(session_id.clone(), device.clone(), adapter.clone());
         if let Some(replaced_session) = replaced_session {
-            if let Err(error) = Self::release_active_session(replaced_session).await {
+            if let Err(error) = Self::release_active_session(replaced_session, SessionCleanup::Disconnect).await {
                 log::debug!("casting: replaced session cleanup failed: {}", error.message);
             }
         }
@@ -404,7 +430,7 @@ impl CastingService {
             active
         };
         if let Some(active) = active {
-            if let Err(error) = Self::release_active_session(active).await {
+            if let Err(error) = Self::release_active_session(active, SessionCleanup::Disconnect).await {
                 log::debug!("casting: receiver cleanup after status failures failed: {}", error.message);
             }
         }
@@ -412,6 +438,14 @@ impl CastingService {
     }
 
     pub(crate) async fn disconnect(&self) -> Result<CastSnapshotDto, CastErrorDto> {
+        self.end_session(SessionCleanup::Disconnect).await
+    }
+
+    pub(crate) async fn rollback_failed_load(&self) -> Result<CastSnapshotDto, CastErrorDto> {
+        self.end_session(SessionCleanup::RollbackLoad).await
+    }
+
+    async fn end_session(&self, cleanup: SessionCleanup) -> Result<CastSnapshotDto, CastErrorDto> {
         let _control = self.begin_receiver_control().await;
         let active = {
             let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -427,7 +461,7 @@ impl CastingService {
         let Some(active) = active else {
             return Ok(self.current_snapshot());
         };
-        Self::release_active_session(active).await?;
+        Self::release_active_session(active, cleanup).await?;
         Ok(self.current_snapshot())
     }
 
@@ -501,10 +535,13 @@ impl CastingService {
         replaced_session
     }
 
-    async fn release_active_session(active: ActiveCastSession) -> Result<(), CastErrorDto> {
+    async fn release_active_session(active: ActiveCastSession, cleanup: SessionCleanup) -> Result<(), CastErrorDto> {
         crate::media_gateway::revoke_cast_media_session(&active.session_id);
         if let Some(adapter_session) = active.adapter_session {
-            active.adapter.disconnect(&adapter_session).await?;
+            match cleanup {
+                SessionCleanup::Disconnect => active.adapter.disconnect(&adapter_session).await?,
+                SessionCleanup::RollbackLoad => active.adapter.rollback_load(&adapter_session).await?,
+            }
         }
         Ok(())
     }
@@ -564,6 +601,7 @@ fn empty_status(phase: CastPhaseDto) -> CastReceiverStatus {
         seekable: false,
         ended_naturally: false,
         media_replaced: false,
+        dlna_media_status: Default::default(),
         observed_at: None,
     }
 }
@@ -610,9 +648,11 @@ mod tests {
     #[derive(Default)]
     struct FakeAdapter {
         disconnects: AtomicUsize,
+        rollbacks: AtomicUsize,
         fail_commands: bool,
         fail_status: bool,
         load_veto: Mutex<Option<CastReceiverStatus>>,
+        deferred_load_confirmation: Mutex<Option<DeferredResponse>>,
         deferred_command: Mutex<Option<DeferredResponse>>,
         deferred_status: Mutex<Option<DeferredResponse>>,
     }
@@ -645,6 +685,7 @@ mod tests {
             seekable: true,
             ended_naturally: false,
             media_replaced: false,
+            dlna_media_status: Default::default(),
             observed_at: None,
         }
     }
@@ -675,7 +716,12 @@ mod tests {
             guard: CastLoadGuard<'a>,
         ) -> BoxFuture<'a, Result<Option<CastReceiverStatus>, CastLoadError>> {
             Box::pin(async move {
-                if !guard.is_current() {
+                let deferred = self.deferred_load_confirmation.lock().unwrap().take();
+                if let Some(deferred) = deferred {
+                    let status = deferred.receive().await?;
+                    return Ok(guard.can_begin_receiver_load().then_some(status));
+                }
+                if !guard.can_begin_receiver_load() {
                     return Ok(None);
                 }
                 if let Some(status) = self.load_veto.lock().unwrap().take() {
@@ -739,6 +785,16 @@ mod tests {
                 Ok(())
             })
         }
+
+        fn rollback_load<'a>(
+            &'a self,
+            _session: &'a CastAdapterSession,
+        ) -> BoxFuture<'a, Result<(), CastErrorDto>> {
+            Box::pin(async move {
+                self.rollbacks.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            })
+        }
     }
 
     fn media() -> CastMediaDescriptor {
@@ -766,6 +822,20 @@ mod tests {
         assert!(paused.revision > loaded.revision);
 
         assert_eq!(service.disconnect().await.unwrap().phase, CastPhaseDto::Idle);
+    }
+
+    #[tokio::test]
+    async fn rollback_retires_the_cast_through_the_adapters_load_cleanup() {
+        let adapter = Arc::new(FakeAdapter::default());
+        let service = CastingService::new(vec![adapter.clone()]);
+        service.discover().await.unwrap();
+        service.connect_and_load("device-a", media()).await.unwrap();
+
+        let snapshot = service.rollback_failed_load().await.unwrap();
+        assert_eq!(snapshot.phase, CastPhaseDto::Idle);
+        assert!(snapshot.session_id.is_none());
+        assert_eq!(adapter.rollbacks.load(Ordering::Relaxed), 1);
+        assert_eq!(adapter.disconnects.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test]
@@ -951,6 +1021,51 @@ mod tests {
         assert!(!service.disconnect_pending());
         assert!(service.disconnect_request_revision().is_some());
         assert_ne!(service.disconnect_request_revision(), queued_navigation);
+    }
+
+    #[tokio::test]
+    async fn queued_pause_and_seek_veto_an_automatic_load_during_receiver_confirmation() {
+        for (command, expected_phase) in [
+            (CastProtocolCommand::Pause, CastPhaseDto::Paused),
+            (CastProtocolCommand::SeekAbsolute { position: 18.0 }, CastPhaseDto::Playing),
+        ] {
+            let adapter = Arc::new(FakeAdapter::default());
+            let service = CastingService::new(vec![adapter.clone()]);
+            service.discover().await.unwrap();
+            let loaded = service.connect_and_load("device-a", media()).await.unwrap();
+            let session_id = loaded.session_id.as_deref().unwrap();
+            let revision = service.playback_control_revision(session_id).unwrap();
+            assert!(service.begin_playback_control_request("previous-session").is_none());
+            assert_eq!(service.playback_control_revision(session_id), Some(revision));
+
+            let admission = AsyncMutex::new(());
+            let (started, wait_for_confirmation) = oneshot::channel();
+            let (confirm, response) = oneshot::channel();
+            *adapter.deferred_load_confirmation.lock().unwrap() = Some(DeferredResponse { started, response });
+
+            let automatic = async {
+                let _admission = admission.lock().await;
+                let current = || service.playback_control_revision(session_id) == Some(revision)
+                    && !service.playback_control_pending();
+                let guard = CastLoadGuard::new(true, &current);
+                service.reload_active_with(guard, |_, _| Ok(media())).await.unwrap()
+            };
+            let manual = async {
+                wait_for_confirmation.await.unwrap();
+                let _request = service.begin_playback_control_request(session_id).unwrap();
+                assert!(service.playback_control_pending());
+                assert_ne!(service.playback_control_revision(session_id), Some(revision));
+                confirm.send(Ok(receiver_status(CastPhaseDto::Playing, 59.0))).unwrap();
+                let _admission = admission.lock().await;
+                service.command(command).await.unwrap()
+            };
+
+            let (next, controlled) = tokio::join!(automatic, manual);
+            assert!(next.is_none());
+            assert_eq!(controlled.session_id.as_deref(), Some(session_id));
+            assert_eq!(controlled.phase, expected_phase);
+            assert!(!service.playback_control_pending());
+        }
     }
 
     #[tokio::test]

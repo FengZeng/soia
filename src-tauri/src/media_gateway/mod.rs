@@ -1,9 +1,15 @@
 mod backends;
 mod disc_image;
 mod lease;
+mod local_file_delivery;
 mod registry;
 
+#[cfg(test)]
+#[path = "tests/local_cast.rs"]
+mod local_cast_tests;
+
 use lease::{CastMediaLease, CastMediaLeaseRegistry, ResourceRegistration};
+use local_file_delivery::{mp4_payload_bounds, LocalFileDelivery, LocalFileGet};
 pub(crate) use backends::ProgressiveRemuxFormat;
 pub(crate) use disc_image::probe_network_disc_image;
 use registry::MediaSourceRegistry;
@@ -452,6 +458,8 @@ pub(crate) trait MediaSourceBackend: Send + Sync {
 
     fn download_speed_meter(&self) -> &DownloadSpeedMeterHandle;
 
+    fn local_file_tail_delivery(&self) -> Option<u64> { None }
+
     fn shutdown(&self) {}
 
     fn handle<'a>(
@@ -751,6 +759,7 @@ struct LocalFileMediaSourceBackend {
     origin_label: String,
     file_size: u64,
     download_speed_meter: DownloadSpeedMeterHandle,
+    delivery: LocalFileDelivery,
 }
 
 impl LocalFileMediaSourceBackend {
@@ -771,6 +780,7 @@ impl LocalFileMediaSourceBackend {
             origin_label,
             file_size: metadata.len(),
             download_speed_meter: Arc::new(Mutex::new(DownloadSpeedMeter::default())),
+            delivery: LocalFileDelivery::default(),
         })
     }
 
@@ -788,6 +798,7 @@ impl LocalFileMediaSourceBackend {
         stream: &mut TcpStream,
         method: &str,
         range: Option<&str>,
+        mut delivery: Option<LocalFileGet<'_>>,
     ) -> Result<(), String> {
         self.validate_file_state()?;
         let (status, reason, start, content_length, content_range) = match range {
@@ -858,6 +869,20 @@ impl LocalFileMediaSourceBackend {
             stream.write_all(&bytes).await.map_err(|error| error.to_string())?;
             remaining = remaining.saturating_sub(bytes.len() as u64);
         }
+        if let Some(delivery) = delivery.as_mut() {
+            let file_size = self.file_size;
+            if start + content_length == file_size
+                && self.path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("mp4"))
+            {
+                let covered_payload = tauri::async_runtime::spawn_blocking(move || {
+                    file.metadata().is_ok_and(|metadata| metadata.len() == file_size)
+                        && mp4_payload_bounds(&mut file, file_size).is_some_and(|payload| start <= payload.start)
+                }).await.unwrap_or(false);
+                if covered_payload {
+                    delivery.mark_tail_complete();
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -869,6 +894,8 @@ impl MediaSourceBackend for LocalFileMediaSourceBackend {
 
     fn download_speed_meter(&self) -> &DownloadSpeedMeterHandle { &self.download_speed_meter }
 
+    fn local_file_tail_delivery(&self) -> Option<u64> { self.delivery.completed_tail() }
+
     fn handle<'a>(
         &'a self,
         _app_handle: Option<&'a AppHandle>,
@@ -876,7 +903,8 @@ impl MediaSourceBackend for LocalFileMediaSourceBackend {
         method: &'a str,
         range: Option<&'a str>,
     ) -> BoxFuture<'a, Result<(), String>> {
-        Box::pin(async move { self.handle_local_file(stream, method, range).await })
+        let delivery = (method == "GET").then(|| self.delivery.begin_get());
+        Box::pin(self.handle_local_file(stream, method, range, delivery))
     }
 }
 
@@ -1945,6 +1973,15 @@ pub(crate) fn revoke_cast_media_session(session_id: &str) {
     release_cast_media_leases(revoked);
 }
 
+/// Observes completed byte delivery for the active lease's primary local MP4 source.
+/// The token changes when a new GET begins and can be checked against later observations.
+pub(crate) fn cast_local_file_tail_delivery(session_id: &str) -> Option<u64> {
+    let leases = cast_media_leases().lock().ok()?;
+    let source_id = leases.active_primary_source(session_id)?;
+    let backend = media_source_registry().lock().ok()?.get(source_id)?;
+    backend.local_file_tail_delivery()
+}
+
 fn parse_http_url(raw: &str) -> Option<Url> {
     let url = Url::parse(raw).ok()?;
     matches!(url.scheme(), "http" | "https").then_some(url)
@@ -2291,8 +2328,6 @@ async fn handle_lan_connection_with_context(
         write_status(&mut stream, 410, "Gone", b"cast media unavailable").await?;
         return Ok(());
     };
-    let token_prefix = route.lease_token.chars().take(8).collect::<String>();
-    debug!("media gateway: dispatch LAN backend={} token_prefix={token_prefix}", backend.label());
     backend
         .handle(app_handle, &mut stream, &method, range.as_deref())
         .await

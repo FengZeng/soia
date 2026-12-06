@@ -1,4 +1,5 @@
 use super::state::PlaybackSnapshot;
+use crate::casting::CastProtocolCommand;
 use crate::protocol::{
     CastPhaseDto, CastSnapshotDto, CommandEnvelopeDto, CommandResultDto, CoreErrorDto,
     PlaybackCommandDto,
@@ -251,6 +252,15 @@ impl PlaybackService {
         } else {
             None
         };
+        // Publish receiver controls before waiting behind a possible automatic cast load.
+        let _cast_control_request = match Self::current_output_target(state) {
+            PlaybackOutputTarget::Cast { session_id }
+                if is_cast_playback_control_request(
+                    &envelope,
+                    state.playback_state.current().playback_session_id.as_deref(),
+                ) => state.casting_service.begin_playback_control_request(&session_id),
+            _ => None,
+        };
         let _admission_lock = state.playback_command_lock.lock().await;
         if let Some(result) = self.cached_result(&envelope.client_id, &envelope.command_id) {
             return result;
@@ -364,56 +374,22 @@ impl PlaybackService {
         state: &AppState,
         envelope: &CommandEnvelopeDto,
     ) -> Result<CommandResultDto, CoreErrorDto> {
-        use crate::casting::CastProtocolCommand;
-
         if matches!(&envelope.command, PlaybackCommandDto::Stop) {
             return self.stop_cast_output(state, &envelope.command_id).await;
         }
-        let command = match &envelope.command {
-            PlaybackCommandDto::SetPaused { paused } => {
-                if *paused {
-                    CastProtocolCommand::Pause
-                } else {
-                    CastProtocolCommand::Play
-                }
-            }
-            PlaybackCommandDto::SeekAbsolute { position } => {
-                if !position.is_finite() || *position < 0.0 {
-                    return Err(CoreErrorDto::InvalidCommand {
-                        message: "seek position must be a non-negative finite number".into(),
-                    });
-                }
-                CastProtocolCommand::SeekAbsolute { position: *position }
-            }
-            PlaybackCommandDto::SeekRelative { seconds } => {
-                if !seconds.is_finite() || !(-600.0..=600.0).contains(seconds) {
-                    return Err(CoreErrorDto::InvalidCommand {
-                        message: "relative seek must be finite and within 600 seconds".into(),
-                    });
-                }
-                CastProtocolCommand::SeekRelative { seconds: *seconds }
-            }
-            PlaybackCommandDto::SetVolume { volume } => {
-                if !volume.is_finite() {
-                    return Err(CoreErrorDto::InvalidCommand {
-                        message: "volume must be finite".into(),
-                    });
-                }
-                CastProtocolCommand::SetVolume { volume: *volume }
-            }
-            PlaybackCommandDto::SetMuted { .. }
-            | PlaybackCommandDto::SetSpeed { .. }
-            | PlaybackCommandDto::SelectAudioTrack { .. }
-            | PlaybackCommandDto::SelectSubtitleTrack { .. }
-            | PlaybackCommandDto::DisableSubtitles => {
+        let command = if let Some(command) = cast_playback_control(&envelope.command)? {
+            command
+        } else if let PlaybackCommandDto::SetVolume { volume } = &envelope.command {
+            if !volume.is_finite() {
                 return Err(CoreErrorDto::InvalidCommand {
-                    message: "this control is not supported by the active cast output".into(),
+                    message: "volume must be finite".into(),
                 });
             }
-            PlaybackCommandDto::Stop
-            | PlaybackCommandDto::Previous
-            | PlaybackCommandDto::Next
-            | PlaybackCommandDto::PlaySource { .. } => unreachable!(),
+            CastProtocolCommand::SetVolume { volume: *volume }
+        } else {
+            return Err(CoreErrorDto::InvalidCommand {
+                message: "this control is not supported by the active cast output".into(),
+            });
         };
         state
             .casting_service
@@ -434,8 +410,6 @@ impl PlaybackService {
         state: &AppState,
         command_id: &str,
     ) -> Result<CommandResultDto, CoreErrorDto> {
-        use crate::casting::CastProtocolCommand;
-
         let last_position = state.playback_state.current().position;
         let _ = state.casting_service.refresh_status().await;
         let (cast, position) = state.casting_service.current_snapshot_with_position();
@@ -479,6 +453,43 @@ impl PlaybackService {
             result,
         });
     }
+}
+
+fn cast_playback_control(command: &PlaybackCommandDto) -> Result<Option<CastProtocolCommand>, CoreErrorDto> {
+    let command = match command {
+        PlaybackCommandDto::SetPaused { paused: true } => CastProtocolCommand::Pause,
+        PlaybackCommandDto::SetPaused { paused: false } => CastProtocolCommand::Play,
+        PlaybackCommandDto::SeekAbsolute { position } => {
+            if !position.is_finite() || *position < 0.0 {
+                return Err(CoreErrorDto::InvalidCommand {
+                    message: "seek position must be a non-negative finite number".into(),
+                });
+            }
+            CastProtocolCommand::SeekAbsolute { position: *position }
+        }
+        PlaybackCommandDto::SeekRelative { seconds } => {
+            if !seconds.is_finite() || !(-600.0..=600.0).contains(seconds) {
+                return Err(CoreErrorDto::InvalidCommand {
+                    message: "relative seek must be finite and within 600 seconds".into(),
+                });
+            }
+            CastProtocolCommand::SeekRelative { seconds: *seconds }
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(command))
+}
+
+fn is_cast_playback_control_request(
+    envelope: &CommandEnvelopeDto,
+    current_playback_session_id: Option<&str>,
+) -> bool {
+    matches!(cast_playback_control(&envelope.command), Ok(Some(_)))
+        && validate_playback_session(
+            &envelope.command,
+            envelope.playback_session_id.as_deref(),
+            current_playback_session_id,
+        ).is_ok()
 }
 
 fn command_requires_playback_session(command: &PlaybackCommandDto) -> bool {
@@ -643,11 +654,12 @@ fn execute_command(
 #[cfg(test)]
 mod playback_session_tests {
     use super::{
-        validate_playback_session, validate_track_selection, PlaybackOutputTarget, PlaybackService,
-        PlaybackSnapshot,
+        cast_playback_control, is_cast_playback_control_request, validate_playback_session,
+        validate_track_selection, PlaybackOutputTarget, PlaybackService, PlaybackSnapshot,
     };
+    use crate::casting::CastProtocolCommand;
     use crate::protocol::{
-        CastPhaseDto, CastSnapshotDto, CoreErrorDto, MediaTrackDto, PlaybackCommandDto,
+        CastPhaseDto, CastSnapshotDto, CommandEnvelopeDto, CoreErrorDto, MediaTrackDto, PlaybackCommandDto,
         PlaybackSnapshotDto,
     };
 
@@ -765,6 +777,55 @@ mod playback_session_tests {
             result,
             Err(CoreErrorDto::StalePlaybackSession { .. })
         ));
+    }
+
+    #[test]
+    fn valid_cast_controls_announce_intent_and_route_to_the_receiver() {
+        for (command, requested_session, current_session, expected) in [
+            (PlaybackCommandDto::SetPaused { paused: true }, None, Some("current"), CastProtocolCommand::Pause),
+            (PlaybackCommandDto::SetPaused { paused: false }, Some("previous"), Some("current"), CastProtocolCommand::Play),
+            (
+                PlaybackCommandDto::SeekAbsolute { position: 42.0 },
+                Some("current"),
+                Some("current"),
+                CastProtocolCommand::SeekAbsolute { position: 42.0 },
+            ),
+            (
+                PlaybackCommandDto::SeekRelative { seconds: -15.0 },
+                None,
+                None,
+                CastProtocolCommand::SeekRelative { seconds: -15.0 },
+            ),
+        ] {
+            let envelope = CommandEnvelopeDto {
+                command_id: "command".to_string(),
+                client_id: "client".to_string(),
+                playback_session_id: requested_session.map(str::to_string),
+                command,
+            };
+            assert!(is_cast_playback_control_request(&envelope, current_session));
+            assert_eq!(cast_playback_control(&envelope.command).unwrap(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn invalid_or_stale_cast_seeks_do_not_announce_intent() {
+        for (command, requested_session, current_session) in [
+            (PlaybackCommandDto::SeekAbsolute { position: 42.0 }, Some("previous"), Some("current")),
+            (PlaybackCommandDto::SeekAbsolute { position: 42.0 }, None, Some("current")),
+            (PlaybackCommandDto::SeekAbsolute { position: -1.0 }, Some("current"), Some("current")),
+            (PlaybackCommandDto::SeekAbsolute { position: f64::NAN }, Some("current"), Some("current")),
+            (PlaybackCommandDto::SeekRelative { seconds: 601.0 }, Some("current"), Some("current")),
+            (PlaybackCommandDto::SetVolume { volume: 50.0 }, Some("current"), Some("current")),
+        ] {
+            let envelope = CommandEnvelopeDto {
+                command_id: "command".to_string(),
+                client_id: "client".to_string(),
+                playback_session_id: requested_session.map(str::to_string),
+                command,
+            };
+            assert!(!is_cast_playback_control_request(&envelope, current_session));
+        }
     }
 
     #[test]

@@ -346,7 +346,7 @@ impl<Stream: AsyncRead + AsyncWrite + Unpin> CastConnection<Stream> {
     }
 
     fn load_still_current(&self, guard: CastLoadGuard<'_>, stop_revision: u64) -> bool {
-        guard.is_current() && (!guard.is_automatic()
+        guard.can_begin_receiver_load() && (!guard.is_automatic()
             || (self.receiver_stopped_media.is_none() && self.receiver_stop_revision == stop_revision))
     }
 
@@ -964,7 +964,7 @@ impl AutoplayMedia {
         }
     }
 }
-fn empty_status(phase: CastPhaseDto) -> CastReceiverStatus { CastReceiverStatus { phase, position: None, duration: None, volume: None, muted: None, seekable: false, ended_naturally: false, observed_at: None, media_replaced: false } }
+fn empty_status(phase: CastPhaseDto) -> CastReceiverStatus { CastReceiverStatus { phase, position: None, duration: None, volume: None, muted: None, seekable: false, ended_naturally: false, observed_at: None, media_replaced: false, dlna_media_status: Default::default() } }
 
 fn receiver_reports_stop(payload: &Value) -> bool {
     matches!(
@@ -1048,7 +1048,7 @@ fn receiver_status_from_media(payload: &Value, fallback: &CastReceiverStatus) ->
     let muted = status.pointer("/volume/muted").and_then(Value::as_bool).or(fallback.muted);
     let ended_naturally = matches!(phase, CastPhaseDto::Stopped)
         && status.get("idleReason").and_then(Value::as_str) == Some("FINISHED");
-    Ok(CastReceiverStatus { phase, position, duration, volume, muted, seekable: duration.is_some(), ended_naturally, observed_at: None, media_replaced: false })
+    Ok(CastReceiverStatus { phase, position, duration, volume, muted, seekable: duration.is_some(), ended_naturally, observed_at: None, media_replaced: false, dlna_media_status: Default::default() })
 }
 fn device_error(code: CastErrorCodeDto, message: &str, device_id: Option<&str>) -> CastErrorDto { CastErrorDto { code, message: message.to_string(), device_id: device_id.map(str::to_string) } }
 fn cast_error(code: CastErrorCodeDto, detail: &str, device_id: &str) -> CastErrorDto { log::warn!("Chromecast adapter error for {device_id}: {detail}"); let message = match code { CastErrorCodeDto::DeviceDisconnected => "Chromecast disconnected", CastErrorCodeDto::LoadFailed => "Chromecast could not load this media", _ => "Chromecast command failed" }; device_error(code, message, Some(device_id)) }
@@ -1643,6 +1643,7 @@ mod tests {
             ended_naturally: false,
             observed_at: None,
             media_replaced: false,
+            dlna_media_status: Default::default(),
         };
         let status = receiver_status_from_media(
             &serde_json::from_str(r#"{"type":"MEDIA_STATUS","status":[]}"#).unwrap(),

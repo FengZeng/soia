@@ -37,6 +37,7 @@ pub(crate) struct CastMediaDescriptor {
 pub(crate) struct CastLoadGuard<'a> {
     automatic: bool,
     is_current: &'a (dyn Fn() -> bool + Sync),
+    pre_write_check: Option<&'a (dyn Fn() -> bool + Sync)>,
     receiver_check: Option<&'a (dyn Fn(&CastReceiverStatus) -> bool + Sync)>,
 }
 
@@ -44,7 +45,7 @@ impl<'a> CastLoadGuard<'a> {
     pub(crate) const UNGUARDED: Self = Self::new(false, &|| true);
 
     pub(crate) const fn new(automatic: bool, is_current: &'a (dyn Fn() -> bool + Sync)) -> Self {
-        Self { automatic, is_current, receiver_check: None }
+        Self { automatic, is_current, pre_write_check: None, receiver_check: None }
     }
 
     pub(crate) fn is_automatic(self) -> bool {
@@ -53,6 +54,17 @@ impl<'a> CastLoadGuard<'a> {
 
     pub(crate) fn is_current(self) -> bool {
         (self.is_current)()
+    }
+
+    /// Old-media evidence is relevant until the receiver can first be mutated. Once a write
+    /// begins, only the playback intent should be checked to allow the accepted handoff to finish.
+    pub(crate) fn can_begin_receiver_load(self) -> bool {
+        self.is_current() && self.pre_write_check.is_none_or(|check| check())
+    }
+
+    pub(crate) fn with_pre_write_check(mut self, check: &'a (dyn Fn() -> bool + Sync)) -> Self {
+        self.pre_write_check = Some(check);
+        self
     }
 
     pub(crate) fn with_receiver_check(mut self, check: &'a (dyn Fn(&CastReceiverStatus) -> bool + Sync)) -> Self {
@@ -72,6 +84,18 @@ pub(crate) struct CastAdapterSession {
     pub device_id: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum DlnaMediaStatus {
+    #[default]
+    Unconfirmed,
+    CurrentMedia,
+    EndOfMedia,
+    UnconfirmedEndOfMedia,
+    MediaIdentityUnavailable,
+    PositionUnavailable,
+    TransportError,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct CastReceiverStatus {
     pub phase: CastPhaseDto,
@@ -84,6 +108,7 @@ pub(crate) struct CastReceiverStatus {
     /// protocol with no explicit reason can safely infer that from a stopped position at duration.
     pub ended_naturally: bool,
     pub media_replaced: bool,
+    pub dlna_media_status: DlnaMediaStatus,
     /// Monotonic time of the playback observation, before optional reads such as volume.
     pub observed_at: Option<Instant>,
 }
@@ -161,6 +186,17 @@ pub(crate) trait CastProtocolAdapter: Send + Sync {
         &'a self,
         session: &'a CastAdapterSession,
     ) -> BoxFuture<'a, Result<(), CastErrorDto>>;
+
+    /// Cleans up an interrupted load whose writes may have reached the receiver.
+    fn rollback_load<'a>(
+        &'a self,
+        session: &'a CastAdapterSession,
+    ) -> BoxFuture<'a, Result<(), CastErrorDto>> {
+        Box::pin(async move {
+            let _ = self.command(session, CastProtocolCommand::Stop).await;
+            self.disconnect(session).await
+        })
+    }
 }
 
 #[cfg(test)]
@@ -184,6 +220,7 @@ mod tests {
                 seekable: true,
                 ended_naturally: false,
                 media_replaced: false,
+                dlna_media_status: Default::default(),
                 observed_at: None,
             }
         }

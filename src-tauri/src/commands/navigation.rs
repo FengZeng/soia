@@ -1,4 +1,4 @@
-use crate::casting::{CastLoadError, CastLoadGuard, CastReceiverStatus};
+use crate::casting::{CastLoadError, CastLoadGuard, CastReceiverStatus, DlnaMediaStatus};
 use crate::core::playback_service::{PlaybackOutputTarget, PlaybackService};
 use crate::protocol::{CastPhaseDto, CommandEnvelopeDto, CommandResultDto, CoreErrorDto, PlaybackCommandDto};
 use crate::AppState;
@@ -94,7 +94,9 @@ pub(crate) struct CastEndOfFile<'a> {
 pub(crate) enum CastEndEvidence {
     Stopped,
     Reported,
+    DlnaEndOfMedia,
     DlnaFinished(f64),
+    DlnaPlayingTail { position: f64, duration: f64, delivery: u64 },
     PlayingEndpoint(f64),
 }
 
@@ -103,12 +105,25 @@ impl CastEndEvidence {
         if cast.media_replaced {
             return matches!(self, Self::Stopped);
         }
+        if matches!(cast.dlna_media_status,
+            DlnaMediaStatus::TransportError | DlnaMediaStatus::UnconfirmedEndOfMedia
+                | DlnaMediaStatus::PositionUnavailable | DlnaMediaStatus::MediaIdentityUnavailable
+        ) && !matches!(self, Self::Stopped)
+        {
+            return false;
+        }
         match self {
             Self::Stopped => cast.phase == CastPhaseDto::Stopped,
             Self::Reported => cast.phase == CastPhaseDto::Stopped && cast.ended_naturally,
+            Self::DlnaEndOfMedia => cast.dlna_media_status == DlnaMediaStatus::EndOfMedia
+                && matches!(cast.phase, CastPhaseDto::Playing | CastPhaseDto::Stopped),
             Self::DlnaFinished(duration) => cast.phase == CastPhaseDto::Stopped
                 && (cast.duration.unwrap_or_default() == 0.0 || cast.duration == Some(duration))
                 && (cast.ended_naturally || cast.position.unwrap_or_default() == 0.0),
+            Self::DlnaPlayingTail { position, duration, .. } => cast.phase == CastPhaseDto::Playing
+                && cast.dlna_media_status == DlnaMediaStatus::CurrentMedia
+                && cast.position == Some(position)
+                && cast.duration == Some(duration),
             Self::PlayingEndpoint(duration) => match cast.phase {
                 CastPhaseDto::Playing => cast.duration == Some(duration)
                     && cast.position.is_some_and(|position| position >= duration),
@@ -117,24 +132,42 @@ impl CastEndEvidence {
             },
         }
     }
+
+    fn matches_delivery(self, current_delivery: impl FnOnce() -> Option<u64>) -> bool {
+        match self {
+            Self::DlnaPlayingTail { delivery, .. } => current_delivery() == Some(delivery),
+            _ => true,
+        }
+    }
 }
 
 pub(crate) enum CastAdvanceOutcome {
     Advanced,
-    Retry,
+    Retry(u64),
     Unable,
 }
 
 impl CastEndOfFile<'_> {
-    pub(crate) fn is_current(&self, state: &AppState) -> bool {
-        let (cast, sample) = state.casting_service.current_receiver_sample();
-        cast.session_id.as_deref() == Some(self.session_id)
-            && state.playback_state.current().playback_session_id.as_deref() == self.playback_session_id
+    pub(crate) fn matches_receiver(&self, sample: &CastReceiverStatus) -> bool {
+        self.evidence.matches(sample) && self.evidence.matches_delivery(|| {
+            crate::media_gateway::cast_local_file_tail_delivery(self.session_id)
+        })
+    }
+
+    pub(crate) fn intent_is_current(&self, state: &AppState) -> bool {
+        state.playback_state.current().playback_session_id.as_deref() == self.playback_session_id
             && state.casting_service.playback_control_revision(self.session_id)
                 == Some(self.control_revision)
             && state.playback_load_coordinator.cancellation_revision() == self.cancellation_revision
-            && sample.is_some_and(|sample| self.evidence.matches(&sample))
             && !state.casting_service.disconnect_pending()
+            && !state.casting_service.playback_control_pending()
+    }
+
+    pub(crate) fn is_current(&self, state: &AppState) -> bool {
+        let (cast, sample) = state.casting_service.current_receiver_sample();
+        cast.session_id.as_deref() == Some(self.session_id)
+            && self.intent_is_current(state)
+            && sample.is_some_and(|sample| self.matches_receiver(&sample))
     }
 }
 
@@ -382,12 +415,19 @@ async fn run_navigation_plan(
     let prepared = crate::commands::playback::prepare_source_load(
         app, state, payload, plan.generation, !casting,
     )
-        .await.map_err(|message| CoreErrorDto::NavigationFailed { message })?;
+    .await;
+    if cast_end.is_some_and(|end| !end.is_current(state)) {
+        return Ok(None);
+    }
+    let prepared = prepared.map_err(|message| CoreErrorDto::NavigationFailed { message })?;
     let Some(prepared) = prepared else { return Ok(None); };
     let cast_source = if casting {
         let Some(source) = state.playback_load_coordinator.run_until_current(plan.generation,
             crate::casting::source::resolve(app, &plan.key),
         ).await else { return Ok(None); };
+        if cast_end.is_some_and(|end| !end.is_current(state)) {
+            return Ok(None);
+        }
         Some(source.map_err(|message| CoreErrorDto::NavigationFailed { message })?)
     } else { None };
     if let Some(end) = cast_end {
@@ -397,7 +437,12 @@ async fn run_navigation_plan(
         // Source resolution may take seconds. Query the receiver again before admitting LOAD
         // so a stop or replay initiated on the receiver can invalidate the old observation.
         match state.casting_service.refresh_status_for(end.session_id).await {
-            Ok(Some(_)) => {}
+            Ok(Some(_)) => {
+                let (_, sample) = state.casting_service.current_receiver_sample();
+                if !sample.is_some_and(|sample| end.matches_receiver(&sample)) {
+                    return Ok(None);
+                }
+            }
             Ok(None) => return Ok(None),
             Err(error) => {
                 log::debug!("casting: could not recheck receiver before automatic LOAD: {}", error.message);
@@ -427,14 +472,15 @@ async fn run_navigation_plan(
         let is_current = || {
             state.playback_load_coordinator.current() == plan.generation
                 && state.casting_service.playback_control_revision(session_id) == Some(control_revision)
-                && cast_end.is_none_or(|end| end.is_current(state))
+                && cast_end.is_none_or(|end| end.intent_is_current(state))
                 && plan.trigger.is_current(state)
                 && !state.casting_service.disconnect_pending()
         };
-        let receiver_check = |sample: &CastReceiverStatus| {
-            cast_end.is_none_or(|end| end.evidence.matches(sample))
-        };
-        let guard = CastLoadGuard::new(cast_end.is_some(), &is_current).with_receiver_check(&receiver_check);
+        let pre_write_check = || cast_end.is_none_or(|end| end.is_current(state));
+        let receiver_check = |sample: &CastReceiverStatus| cast_end.is_none_or(|end| end.matches_receiver(sample));
+        let guard = CastLoadGuard::new(cast_end.is_some(), &is_current)
+            .with_pre_write_check(&pre_write_check)
+            .with_receiver_check(&receiver_check);
         let load = crate::commands::casting::reload_active_cast_source_prepared(
             app, state, source, plan.title.clone(), guard,
         ).await;
@@ -442,8 +488,9 @@ async fn run_navigation_plan(
             Ok(Some(cast)) => cast,
             Ok(None) => return Ok(None),
             Err(error) => {
-                let superseded = !is_current();
-                if matches!(error, CastLoadError::ReceiverMayHaveChanged(_)) {
+                let receiver_changed = matches!(error, CastLoadError::ReceiverMayHaveChanged(_));
+                let superseded = !is_current() || (!receiver_changed && !pre_write_check());
+                if receiver_changed {
                     rollback_cast_navigation(app, state, &previous).await;
                 }
                 if superseded || state.casting_service.disconnect_pending() {
@@ -501,8 +548,7 @@ async fn rollback_cast_navigation(
     state: &AppState,
     previous: &crate::protocol::PlaybackSnapshotDto,
 ) {
-    let _ = state.casting_service.command(crate::casting::CastProtocolCommand::Stop).await;
-    let _ = state.casting_service.disconnect().await;
+    let _ = state.casting_service.rollback_failed_load().await;
     crate::commands::casting::emit_cast_snapshot(app, &state.casting_service.current_snapshot());
     if let Err(error) = state.playback_service.restore_local_after_cast(previous.position.max(0.0)) {
         log::warn!("casting navigation rollback failed: {error:?}");
@@ -533,24 +579,27 @@ pub(crate) async fn advance_cast_after_eof(
     app: &tauri::AppHandle,
     state: &AppState,
     end: &CastEndOfFile<'_>,
+    expected_generation: u64,
 ) -> CastAdvanceOutcome {
     let (generation, epoch) = {
         let _lock = state.playback_command_lock.lock().await;
-        let current_generation = state.playback_load_coordinator.current();
-        if state.playback_state.current().source_loading || !end.is_current(state) {
-            return CastAdvanceOutcome::Retry;
+        if state.playback_load_coordinator.current() != expected_generation
+            || state.playback_state.current().source_loading
+            || !end.is_current(state)
+        {
+            return CastAdvanceOutcome::Retry(expected_generation);
         }
         let Some(key) = state.current_playback_key.lock().ok().and_then(|key| key.clone()) else {
             return CastAdvanceOutcome::Unable;
         };
-        let Some(attempt) = state.playback_load_coordinator.begin_navigation_from_eof(current_generation, &key) else {
-            return CastAdvanceOutcome::Retry;
+        let Some(attempt) = state.playback_load_coordinator.begin_navigation_from_eof(expected_generation, &key) else {
+            return CastAdvanceOutcome::Retry(expected_generation);
         };
         attempt
     };
     match advance_after_eof(app, state, generation, epoch, Some(end)).await {
         Ok(Some(_)) => CastAdvanceOutcome::Advanced,
-        Ok(None) => CastAdvanceOutcome::Retry,
+        Ok(None) => CastAdvanceOutcome::Retry(generation),
         Err(_) => CastAdvanceOutcome::Unable,
     }
 }
@@ -567,7 +616,11 @@ async fn advance_after_eof(
     } else {
         (NavigationTrigger::LocalEndOfFile, PlaybackOutputTarget::LocalMpv)
     };
-    let result = match resolve_direction_plan(app, state, 1, generation, epoch, trigger, &expected_output).await {
+    let plan = resolve_direction_plan(app, state, 1, generation, epoch, trigger, &expected_output).await;
+    if cast_end.is_some_and(|end| !end.is_current(state)) {
+        return Ok(None);
+    }
+    let result = match plan {
         Ok(Some(plan)) => run_navigation_plan(app, state, plan, cast_end).await,
         Ok(None) => Ok(None),
         Err(error) => Err(error),
@@ -589,7 +642,7 @@ pub(crate) fn is_auto_play_enabled(app: &tauri::AppHandle) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{admit_navigation, CastEndEvidence, CastLoadError, CastLoadGuard};
+    use super::{admit_navigation, CastEndEvidence, CastLoadError, CastLoadGuard, DlnaMediaStatus};
     use crate::casting::{CastAdapterSession, CastMediaDescriptor, CastProtocolAdapter, CastProtocolCommand, CastReceiverStatus, CastingService};
     use crate::core::playback_loading::PlaybackLoadCoordinator;
     use futures_util::future::BoxFuture;
@@ -611,6 +664,7 @@ mod tests {
         CastReceiverStatus {
             phase, position: Some(0.0), duration: Some(60.0), volume: Some(25.0),
             muted: Some(false), seekable: true, ended_naturally: false, media_replaced: false, observed_at: None,
+            dlna_media_status: DlnaMediaStatus::Unconfirmed,
         }
     }
 
@@ -844,19 +898,160 @@ mod tests {
 
     #[test]
     fn fresh_cast_status_must_confirm_the_same_end() {
+        let evidence = CastEndEvidence::DlnaFinished(60.0);
         let mut latest = status(CastPhaseDto::Stopped);
-        assert!(CastEndEvidence::DlnaFinished(60.0).matches(&latest));
+        assert!(evidence.matches(&latest));
         assert!(!CastEndEvidence::Reported.matches(&latest));
         latest.ended_naturally = true;
         assert!(CastEndEvidence::Reported.matches(&latest));
         latest.ended_naturally = false;
         latest.position = Some(35.0);
-        assert!(!CastEndEvidence::DlnaFinished(60.0).matches(&latest));
+        assert!(!evidence.matches(&latest));
         latest.position = None;
         latest.duration = Some(42.0);
-        assert!(!CastEndEvidence::DlnaFinished(60.0).matches(&latest));
+        assert!(!evidence.matches(&latest));
         latest.phase = CastPhaseDto::Playing;
         latest.ended_naturally = true;
-        assert!(!CastEndEvidence::DlnaFinished(60.0).matches(&latest));
+        assert!(!evidence.matches(&latest));
+    }
+
+    #[test]
+    fn fresh_dlna_status_rejects_a_retained_position_below_the_endpoint() {
+        let evidence = CastEndEvidence::DlnaFinished(60.0);
+        let mut latest = status(CastPhaseDto::Stopped);
+        latest.position = Some(59.0);
+        assert!(!evidence.matches(&latest));
+
+        latest.duration = None;
+        assert!(!evidence.matches(&latest));
+        latest.position = Some(0.0);
+        assert!(evidence.matches(&latest));
+        latest.position = None;
+        latest.duration = Some(0.0);
+        assert!(evidence.matches(&latest));
+
+        latest.duration = Some(60.0);
+        latest.position = Some(60.0);
+        latest.ended_naturally = true;
+        assert!(evidence.matches(&latest));
+    }
+
+    #[test]
+    fn fresh_dlna_status_vetoes_a_changed_stop_or_replay() {
+        let evidence = CastEndEvidence::DlnaFinished(60.0);
+        let mut latest = status(CastPhaseDto::Stopped);
+        latest.position = Some(58.0);
+        assert!(!evidence.matches(&latest));
+        latest.position = Some(59.5);
+        assert!(!evidence.matches(&latest));
+
+        latest.position = Some(0.0);
+        latest.duration = Some(61.0);
+        assert!(!evidence.matches(&latest));
+        latest.duration = Some(60.0);
+        latest.phase = CastPhaseDto::Playing;
+        assert!(!evidence.matches(&latest));
+        latest.phase = CastPhaseDto::Paused;
+        assert!(!evidence.matches(&latest));
+        latest.phase = CastPhaseDto::Stopped;
+        latest.media_replaced = true;
+        assert!(!evidence.matches(&latest));
+    }
+
+    #[test]
+    fn explicit_dlna_end_accepts_playing_or_stopped_without_position_evidence() {
+        let evidence = CastEndEvidence::DlnaEndOfMedia;
+        let mut latest = status(CastPhaseDto::Playing);
+        latest.duration = None;
+        latest.position = None;
+        latest.dlna_media_status = DlnaMediaStatus::EndOfMedia;
+        assert!(evidence.matches(&latest));
+
+        latest.phase = CastPhaseDto::Stopped;
+        latest.position = Some(0.0);
+        assert!(evidence.matches(&latest));
+        latest.media_replaced = true;
+        assert!(!evidence.matches(&latest));
+        latest.media_replaced = false;
+
+        latest.phase = CastPhaseDto::Paused;
+        assert!(!evidence.matches(&latest));
+        latest.phase = CastPhaseDto::Buffering;
+        assert!(!evidence.matches(&latest));
+        latest.phase = CastPhaseDto::Stopped;
+        for status in [
+            DlnaMediaStatus::Unconfirmed,
+            DlnaMediaStatus::CurrentMedia,
+            DlnaMediaStatus::UnconfirmedEndOfMedia,
+            DlnaMediaStatus::TransportError,
+        ] {
+            latest.dlna_media_status = status;
+            assert!(!evidence.matches(&latest));
+        }
+    }
+
+    #[test]
+    fn dlna_tail_requires_the_same_playing_sample_and_confirmed_media() {
+        let evidence = CastEndEvidence::DlnaPlayingTail { position: 59.0, duration: 60.0, delivery: 7 };
+        let mut latest = status(CastPhaseDto::Playing);
+        latest.position = Some(59.0);
+        latest.dlna_media_status = DlnaMediaStatus::CurrentMedia;
+        assert!(evidence.matches(&latest));
+
+        for position in [None, Some(0.0), Some(58.0), Some(60.0)] {
+            latest.position = position;
+            assert!(!evidence.matches(&latest));
+        }
+        latest.position = Some(59.0);
+        for duration in [None, Some(0.0), Some(61.0)] {
+            latest.duration = duration;
+            assert!(!evidence.matches(&latest));
+        }
+        latest.duration = Some(60.0);
+        for phase in [CastPhaseDto::Paused, CastPhaseDto::Buffering, CastPhaseDto::Stopped] {
+            latest.phase = phase;
+            assert!(!evidence.matches(&latest));
+        }
+        latest.phase = CastPhaseDto::Playing;
+        latest.media_replaced = true;
+        assert!(!evidence.matches(&latest));
+        latest.media_replaced = false;
+        for status in [DlnaMediaStatus::Unconfirmed, DlnaMediaStatus::TransportError, DlnaMediaStatus::EndOfMedia] {
+            latest.dlna_media_status = status;
+            assert!(!evidence.matches(&latest));
+        }
+        assert!(CastEndEvidence::DlnaEndOfMedia.matches(&latest));
+    }
+
+    #[test]
+    fn dlna_tail_requires_the_original_gateway_delivery() {
+        let tail = CastEndEvidence::DlnaPlayingTail { position: 59.0, duration: 60.0, delivery: 7 };
+        assert!(tail.matches_delivery(|| Some(7)));
+        assert!(!tail.matches_delivery(|| Some(8)));
+        assert!(!tail.matches_delivery(|| None));
+        assert!(CastEndEvidence::DlnaEndOfMedia.matches_delivery(|| panic!("explicit end needs no transfer")));
+        assert!(CastEndEvidence::Reported.matches_delivery(|| panic!("Chromecast needs no transfer")));
+    }
+
+    #[test]
+    fn dlna_error_or_unknown_status_vetoes_natural_end_but_allows_local_restore() {
+        for media_status in [
+            DlnaMediaStatus::TransportError, DlnaMediaStatus::UnconfirmedEndOfMedia,
+            DlnaMediaStatus::PositionUnavailable, DlnaMediaStatus::MediaIdentityUnavailable,
+        ] {
+            let mut latest = status(CastPhaseDto::Stopped);
+            latest.ended_naturally = true;
+            latest.dlna_media_status = media_status;
+            let finished = CastEndEvidence::DlnaFinished(60.0);
+            assert!(!finished.matches(&latest));
+            assert!(!CastEndEvidence::DlnaEndOfMedia.matches(&latest));
+            assert!(!CastEndEvidence::PlayingEndpoint(60.0).matches(&latest));
+            assert!(CastEndEvidence::Stopped.matches(&latest));
+
+            latest.phase = CastPhaseDto::Playing;
+            latest.position = Some(60.0);
+            assert!(!CastEndEvidence::PlayingEndpoint(60.0).matches(&latest));
+            assert!(!CastEndEvidence::Stopped.matches(&latest));
+        }
     }
 }
