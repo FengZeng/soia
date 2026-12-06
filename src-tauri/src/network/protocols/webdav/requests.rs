@@ -129,6 +129,7 @@ mod tests {
             smb_use_explicit_credentials: None,
             default_path: "/".into(),
             tls_certificate_der: None,
+            added_order: None,
         }
     }
 

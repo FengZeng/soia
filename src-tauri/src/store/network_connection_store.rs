@@ -1,6 +1,6 @@
-use crate::store::{json_io, storage_paths};
+use crate::store::{json_io, media_db, storage_paths};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 const CONNECTIONS_FILE_NAME: &str = "network_connections.json";
@@ -27,11 +27,32 @@ pub struct NetworkConnectionRecord {
     pub default_path: String,
     #[serde(default)]
     pub tls_certificate_der: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added_order: Option<i64>,
 }
 
 fn connections_file_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     let data_dir = storage_paths::app_data_dir(app)?;
     Ok(data_dir.join(CONNECTIONS_FILE_NAME))
+}
+
+fn read_connections(path: &Path) -> Result<Vec<NetworkConnectionRecord>, String> {
+    let mut connections: Vec<NetworkConnectionRecord> = json_io::read_json_or_default(path)?;
+    // The store appended legacy connections in order of creation.
+    for (index, connection) in connections.iter_mut().enumerate() {
+        connection.added_order.get_or_insert(index as i64);
+    }
+    Ok(connections)
+}
+
+fn next_added_order(connections: &[NetworkConnectionRecord], now: i64) -> Result<i64, String> {
+    let latest_order = connections.iter().filter_map(|connection| connection.added_order).max();
+    match latest_order {
+        Some(order) if order >= now => order
+            .checked_add(1)
+            .ok_or_else(|| "Network connection order is exhausted".to_string()),
+        _ => Ok(now),
+    }
 }
 
 fn normalize_connection(
@@ -106,6 +127,7 @@ fn normalize_connection(
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(ToString::to_string),
+        added_order: connection.added_order,
     })
 }
 
@@ -114,7 +136,7 @@ pub fn list_network_connections(
 ) -> Result<Vec<NetworkConnectionRecord>, String> {
     let _guard = lock_connections()?;
     let path = connections_file_path(app)?;
-    json_io::read_json_or_default(&path)
+    read_connections(&path)
 }
 
 pub fn save_network_connection(
@@ -126,10 +148,11 @@ pub fn save_network_connection(
     let mut normalized = normalize_connection(&connection)?;
     // The certificate is managed by the TLS probe, never by a frontend copy of the record.
     normalized.tls_certificate_der = None;
-    let mut connections: Vec<NetworkConnectionRecord> = json_io::read_json_or_default(&path)?;
+    let mut connections = read_connections(&path)?;
 
     if let Some(index) = connections.iter().position(|item| item.id == normalized.id) {
         let previous = &connections[index];
+        normalized.added_order = previous.added_order;
         if normalized.base_url == previous.base_url {
             normalized.tls_certificate_der = previous.tls_certificate_der.clone();
         }
@@ -143,6 +166,9 @@ pub fn save_network_connection(
         }
         connections[index] = normalized;
     } else {
+        if normalized.added_order.is_none() {
+            normalized.added_order = Some(next_added_order(&connections, media_db::now_millis())?);
+        }
         connections.push(normalized);
     }
 
@@ -158,7 +184,7 @@ pub(crate) fn save_tls_certificate(
 ) -> Result<(), String> {
     let _guard = lock_connections()?;
     let path = connections_file_path(app)?;
-    let mut connections: Vec<NetworkConnectionRecord> = json_io::read_json_or_default(&path)?;
+    let mut connections = read_connections(&path)?;
     let connection = connections
         .iter_mut()
         .find(|connection| connection.id == connection_id)
@@ -184,7 +210,7 @@ pub fn delete_network_connection(
 ) -> Result<Vec<NetworkConnectionRecord>, String> {
     let _guard = lock_connections()?;
     let path = connections_file_path(app)?;
-    let mut connections: Vec<NetworkConnectionRecord> = json_io::read_json_or_default(&path)?;
+    let mut connections = read_connections(&path)?;
     connections.retain(|item| item.id != connection_id);
     json_io::write_json(&path, &connections)?;
     Ok(connections)
@@ -209,7 +235,7 @@ pub fn clear_network_connections(app: &tauri::AppHandle) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_connection, NetworkConnectionRecord};
+    use super::{next_added_order, normalize_connection, NetworkConnectionRecord};
 
     fn record(protocol: &str, base_url: &str) -> NetworkConnectionRecord {
         NetworkConnectionRecord {
@@ -222,7 +248,26 @@ mod tests {
             smb_use_explicit_credentials: None,
             default_path: "/".to_string(),
             tls_certificate_der: None,
+            added_order: None,
         }
+    }
+
+    #[test]
+    fn new_connections_get_a_later_order_when_the_clock_stalls_or_moves_back() {
+        let mut newest = record("webdav", "http://nas/first");
+        newest.added_order = Some(100);
+        let mut older = record("webdav", "http://nas/older");
+        older.added_order = Some(99);
+        let mut connections = vec![newest, older];
+
+        let mut added = record("webdav", "http://nas/next");
+        added.added_order = Some(next_added_order(&connections, 100).unwrap());
+        assert_eq!(added.added_order, Some(101));
+        connections.push(added);
+
+        assert_eq!(next_added_order(&connections, 90).unwrap(), 102);
+        assert_eq!(next_added_order(&connections, 110).unwrap(), 110);
+        assert_eq!(next_added_order(&[], 100).unwrap(), 100);
     }
 
     #[test]

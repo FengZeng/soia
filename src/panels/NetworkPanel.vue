@@ -31,7 +31,10 @@ const {
     viewMode,
     activeConnectionLabel,
     networkConnections,
+    sortedNetworkConnections,
     onlineConnectionIds,
+    connectionSortMode,
+    setConnectionSortMode,
     networkEntries,
     networkSortField,
     networkSortDirection,
@@ -161,6 +164,13 @@ const networkSortOptions = computed(() => [
     { value: "name:desc", label: tr("Alphabetical (Z–A)") },
     { value: "added:desc", label: tr("Date added (newest)") },
     { value: "added:asc", label: tr("Date added (oldest)") },
+]);
+
+const connectionSortOptions = computed(() => [
+    { value: "online", label: tr("Online") },
+    { value: "newest", label: tr("Newest") },
+    { value: "name:asc", label: tr("Alphabetical (A–Z)") },
+    { value: "name:desc", label: tr("Alphabetical (Z–A)") },
 ]);
 
 const createForm = reactive({
@@ -708,7 +718,7 @@ const deleteConfirmMessage = computed(
                     :class="{ 'network-title--browser': viewMode === 'browser' }"
                 >
                     <template v-if="viewMode === 'connections'">
-                        {{ tr("Network connections") }}
+                        {{ tr("Network Connections") }}
                     </template>
                     <template v-else>
                         <button
@@ -759,11 +769,21 @@ const deleteConfirmMessage = computed(
             </div>
             <div class="network-header__actions">
                 <template v-if="viewMode === 'connections'">
+                    <div v-if="networkConnections.length > 1" class="network-sort-control">
+                        <CustomSelect
+                            :model-value="connectionSortMode"
+                            :options="connectionSortOptions"
+                            :aria-label="tr('Sort connections')"
+                            @update:model-value="setConnectionSortMode"
+                        />
+                    </div>
                     <button
                         v-if="canDiscoverConnections"
                         class="network-toolbar-button"
                         :class="{ 'network-toolbar-button--scanning': isDiscovering }"
                         type="button"
+                        :aria-label="tr(isDiscovering ? 'Scanning…' : 'Scan')"
+                        :title="tr(isDiscovering ? 'Scanning…' : 'Scan')"
                         :disabled="isDiscovering"
                         @click="onScanConnectionsClick"
                     >
@@ -779,11 +799,12 @@ const deleteConfirmMessage = computed(
                             <path d="M21 12a9 9 0 1 1-2.64-6.36" />
                             <path d="M21 3v6h-6" />
                         </svg>
-                        {{ tr(isDiscovering ? "Scanning…" : "Scan") }}
                     </button>
                     <button
                         class="network-toolbar-button network-toolbar-button--primary"
                         type="button"
+                        :aria-label="tr('Add connection')"
+                        :title="tr('Add connection')"
                         @click="openCreateModal"
                     >
                         <svg
@@ -798,7 +819,6 @@ const deleteConfirmMessage = computed(
                                 stroke-linecap="round"
                             />
                         </svg>
-                        {{ tr("Add connection") }}
                     </button>
                 </template>
                 <template v-else>
@@ -846,7 +866,7 @@ const deleteConfirmMessage = computed(
             <NetworkConnectionsView
                 v-if="viewMode === 'connections'"
                 key="connections"
-                :network-connections="networkConnections"
+                :network-connections="sortedNetworkConnections"
                 :online-connection-ids="onlineConnectionIds"
                 :selected-connection="selectedConnection"
                 @open-browser="onOpenConnectionBrowser"

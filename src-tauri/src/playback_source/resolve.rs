@@ -253,6 +253,7 @@ mod tests {
             smb_use_explicit_credentials: None,
             default_path: "/".to_string(),
             tls_certificate_der: None,
+            added_order: None,
         }]);
         assert!(matches!(resolve_direct_smb(&direct_sources, bare, load_saved).unwrap(),
             ResolvedPlaybackSourceResult::Smb { connection_id, .. } if connection_id == "smb-saved"));

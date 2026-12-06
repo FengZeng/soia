@@ -264,6 +264,8 @@ pub struct NetworkState {
     pub sort_field: Option<String>,
     #[serde(default)]
     pub sort_direction: Option<String>,
+    #[serde(default)]
+    pub connection_sort_mode: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default)]

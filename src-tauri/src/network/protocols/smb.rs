@@ -1657,6 +1657,7 @@ mod tests {
             smb_use_explicit_credentials: None,
             default_path: "/".into(),
             tls_certificate_der: None,
+            added_order: None,
         };
         let url = build_playback_url(&connection, "/file.mkv").unwrap();
         assert_eq!(url, "smb://nas.test/share/file.mkv");

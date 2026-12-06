@@ -331,6 +331,18 @@ export const useNetworkConnections = () => {
     let editingConnectionId: string | null = null;
     let discoveryEventUnlisten: UnlistenFn | null = null;
     let discoveryEventListenPromise: Promise<void> | null = null;
+    let lastAddedOrder = 0;
+
+    const rememberAddedOrders = (rows: NetworkConnection[]) => {
+        for (const { addedOrder } of rows) {
+            lastAddedOrder = Math.max(lastAddedOrder, addedOrder ?? 0);
+        }
+    };
+
+    const nextAddedOrder = () => {
+        lastAddedOrder = Math.max(Date.now(), lastAddedOrder + 1);
+        return lastAddedOrder;
+    };
 
     const cloneMockConnection = (template: NetworkConnection) => {
         const connection = cloneConnection(template);
@@ -494,6 +506,7 @@ export const useNetworkConnections = () => {
         for (let suffix = 2; usedIds.has(mapped.id); suffix += 1) {
             mapped.id = `${baseId}-${suffix}`;
         }
+        mapped.addedOrder = nextAddedOrder();
         discoveryOrigins.set(mapped, {
             snapshot: cloneConnection(mapped),
             usn: discoveredConnection.usn,
@@ -570,6 +583,7 @@ export const useNetworkConnections = () => {
         const loaded = await invoke<NetworkConnection[]>(
             "list_network_connections",
         );
+        rememberAddedOrders(loaded);
         savedConnectionIds = new Set(loaded.map((connection) => connection.id));
         connections.value =
             loaded.length > 0
@@ -581,6 +595,7 @@ export const useNetworkConnections = () => {
     };
 
     const applySavedConnections = (saved: NetworkConnection[], removedId?: string) => {
+        rememberAddedOrders(saved);
         const savedById = new Map(saved.map((connection) => [connection.id, connection]));
         const retained: NetworkConnection[] = [];
         for (const connection of connections.value) {
@@ -610,8 +625,9 @@ export const useNetworkConnections = () => {
             const sameSavedProtocol = connection && savedConnectionIds.has(connection.id) &&
                 protocolIdPrefix(connection.protocol) === protocolIdPrefix(draft.protocol);
             const id = sameSavedProtocol || savedConnectionIds.has(generatedId) ? draft.id : generatedId;
+            const addedOrder = draft.addedOrder ?? connection?.addedOrder ?? nextAddedOrder();
             let saved = await invoke<NetworkConnection[]>("save_network_connection", {
-                connection: { ...draft, id },
+                connection: { ...draft, id, addedOrder },
             });
             if (connection && connection.id !== id) {
                 saved = await invoke<NetworkConnection[]>("delete_network_connection", {
@@ -662,7 +678,7 @@ export const useNetworkConnections = () => {
                 const key = discoveryConnectionKey(connection);
                 return !existingIds.has(connection.id) && (!key || !existingKeys.has(key));
             })
-            .map(cloneMockConnection);
+            .map((connection) => cloneMockConnection({ ...connection, addedOrder: nextAddedOrder() }));
         if (!discovered.length) return 0;
         connections.value = [...connections.value, ...discovered];
         ensureSelection();

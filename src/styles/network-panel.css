@@ -518,16 +518,13 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
-  min-height: 34px;
-  padding: 5px 10px;
+  width: 34px;
+  height: 34px;
+  padding: 0;
   border: 1px solid var(--network-item-divider);
   border-radius: 9px;
   background: var(--network-item-surface);
   color: var(--network-item-text);
-  font: inherit;
-  font-size: 12px;
-  font-weight: 600;
   cursor: pointer;
 }
 

@@ -163,7 +163,7 @@ const onKeydown = (event: KeyboardEvent) => {
     }
 };
 
-const onDocumentPointerDown = (event: PointerEvent) => {
+const onDocumentInteraction = (event: Event) => {
     if (!isOpen.value) return;
     const target = event.target as Node | null;
     if (
@@ -190,13 +190,15 @@ watch(
 );
 
 onMounted(() => {
-    document.addEventListener("pointerdown", onDocumentPointerDown);
+    document.addEventListener("pointerdown", onDocumentInteraction);
+    document.addEventListener("focusin", onDocumentInteraction);
     document.addEventListener("scroll", updateMenuPosition, true);
     window.addEventListener("resize", updateMenuPosition);
 });
 
 onBeforeUnmount(() => {
-    document.removeEventListener("pointerdown", onDocumentPointerDown);
+    document.removeEventListener("pointerdown", onDocumentInteraction);
+    document.removeEventListener("focusin", onDocumentInteraction);
     document.removeEventListener("scroll", updateMenuPosition, true);
     window.removeEventListener("resize", updateMenuPosition);
 });

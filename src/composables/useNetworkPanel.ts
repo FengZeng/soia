@@ -16,11 +16,15 @@ import {
     loadUiState as loadUiStateStore,
 } from "./useUiStateStore";
 
+const connectionSortModes = ["newest", "online", "name:asc", "name:desc"] as const;
+type ConnectionSortMode = (typeof connectionSortModes)[number];
+
 type StoredNetworkState = {
     selectedConnection?: string;
     path?: string;
     sortField?: NetworkSortField;
     sortDirection?: NetworkSortDirection;
+    connectionSortMode?: ConnectionSortMode | "default";
 };
 
 type StoredSettingGroups = Array<{
@@ -70,6 +74,36 @@ export const useNetworkPanel = (isVisible: () => boolean) => {
         discoveryRevision,
         () => isVisible() && viewMode.value === "connections",
     );
+    const connectionSortPreference = ref<ConnectionSortMode>();
+    const connectionSortMode = computed(() => connectionSortPreference.value ?? "online");
+    const setConnectionSortMode = (value: string) => {
+        const storedMode = value === "default" ? "newest" : value;
+        const mode = connectionSortModes.find((option) => option === storedMode);
+        if (mode) connectionSortPreference.value = mode;
+    };
+    const sortedNetworkConnections = computed(() => {
+        const mode = connectionSortMode.value;
+        const sorted = [...connections.value];
+        if (mode === "newest") {
+            return sorted.reverse().sort((left, right) => {
+                if (left.addedOrder == null || right.addedOrder == null) {
+                    return Number(left.addedOrder == null) - Number(right.addedOrder == null);
+                }
+                return right.addedOrder - left.addedOrder || left.id.localeCompare(right.id);
+            });
+        }
+        if (mode === "online") {
+            const onlineIds = onlineConnectionIds.value;
+            return sorted.sort((left, right) =>
+                Number(onlineIds.has(right.id)) - Number(onlineIds.has(left.id)),
+            );
+        }
+
+        const direction = mode === "name:asc" ? 1 : -1;
+        return sorted.sort((left, right) => direction * left.label.localeCompare(
+            right.label, undefined, { sensitivity: "base", numeric: true },
+        ));
+    });
     const hasConnected = ref(false);
     let browserVisit = 0;
     const shouldStartAtRoot = ref(false);
@@ -85,6 +119,7 @@ export const useNetworkPanel = (isVisible: () => boolean) => {
     );
 
     const uiStateSaver = createDebouncedUiStateSaver(300);
+    let hasRestoredUiState = false;
 
     const toErrorMessage = (error: unknown, fallback: string) => {
         if (error instanceof Error && error.message) return error.message;
@@ -93,6 +128,7 @@ export const useNetworkPanel = (isVisible: () => boolean) => {
     };
 
     const saveUiState = () => {
+        if (!hasRestoredUiState) return;
         const protocol = selectedConnection.value?.protocol?.toLowerCase() ?? "webdav";
         const isDlna = protocol === "http-dlna" || protocol === "dlna";
         uiStateSaver.saveDebounced({
@@ -101,6 +137,7 @@ export const useNetworkPanel = (isVisible: () => boolean) => {
                 path: isDlna ? "0" : browser.networkPath.value,
                 sortField: browser.sortField.value,
                 sortDirection: browser.sortDirection.value,
+                connectionSortMode: connectionSortPreference.value,
             },
         });
     };
@@ -123,6 +160,9 @@ export const useNetworkPanel = (isVisible: () => boolean) => {
         >();
         applySettingsGroups(stored?.settings?.groups);
         const network = stored?.network;
+        if (connectionSortPreference.value === undefined && network?.connectionSortMode) {
+            setConnectionSortMode(network.connectionSortMode);
+        }
         if (network?.selectedConnection) {
             selectedConnectionId.value = network.selectedConnection;
         }
@@ -305,7 +345,7 @@ export const useNetworkPanel = (isVisible: () => boolean) => {
     };
 
     watch(
-        [selectedConnectionId, browser.networkPath, browser.sortField, browser.sortDirection],
+        [selectedConnectionId, browser.networkPath, browser.sortField, browser.sortDirection, connectionSortPreference],
         saveUiState,
     );
 
@@ -332,8 +372,14 @@ export const useNetworkPanel = (isVisible: () => boolean) => {
         if (typeof window !== "undefined") {
             window.addEventListener(SETTINGS_UPDATED_EVENT, onSettingsUpdated);
         }
-        await loadConnections();
+        try {
+            await loadConnections();
+        } catch {
+            // Preferences and device discovery are available without saved connections.
+        }
         await loadStoredUiState();
+        hasRestoredUiState = true;
+        saveUiState();
         try {
             await onDiscoverConnections();
         } catch {
@@ -353,7 +399,10 @@ export const useNetworkPanel = (isVisible: () => boolean) => {
         viewMode,
         activeConnectionLabel,
         networkConnections: connections,
+        sortedNetworkConnections,
         onlineConnectionIds,
+        connectionSortMode,
+        setConnectionSortMode,
         selectedConnection: selectedConnectionId,
         selectedConnectionConfig: selectedConnection,
         setEditingConnectionId,

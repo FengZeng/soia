@@ -376,6 +376,7 @@ mod tests {
             smb_use_explicit_credentials: None,
             default_path: "/".into(),
             tls_certificate_der: Some("1234".into()),
+            added_order: None,
         }];
         for (id, origin, certificate) in [
             ("dav", "https://nas.local/", Some("1234")),

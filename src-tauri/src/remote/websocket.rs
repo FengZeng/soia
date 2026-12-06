@@ -221,6 +221,7 @@ async fn handle_websocket_text(
                 smb_use_explicit_credentials: request.smb_use_explicit_credentials,
                 default_path: request.default_path,
                 tls_certificate_der: None,
+                added_order: None,
             };
             match crate::store::network_connection_store::save_network_connection(&state.app_handle, connection) {
                 Ok(connections) => WebSocketServerMessage::NetworkConnections { id, connections: connections.into_iter().map(|item| NetworkConnectionSummaryDto { id: item.id, label: item.label, protocol: item.protocol }).collect() },
