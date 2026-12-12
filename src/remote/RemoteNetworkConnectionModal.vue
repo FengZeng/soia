@@ -103,18 +103,90 @@ const submit = () => {
       <button type="button" aria-label="Close" :disabled="saving" @click="emit('close')">×</button>
     </div>
     <label><span>Protocol</span><select v-model="form.protocol"><option value="webdav">WebDAV</option><option value="smb">SMB</option><option value="http-dlna">HTTP DLNA</option></select></label>
-    <label><span>Name <small>optional</small></span><input v-model="form.label" type="text" placeholder="Auto-filled from server" /></label>
+    <label>
+      <span>Name <small>optional</small></span>
+      <input
+        v-model="form.label"
+        type="text"
+        autocapitalize="none"
+        autocorrect="off"
+        spellcheck="false"
+        placeholder="Auto-filled from server"
+      />
+    </label>
     <template v-if="isSmb">
-      <label><span>Host</span><input v-model="form.host" type="text" required placeholder="192.168.1.20" /></label>
-      <label><span>Share <small>optional</small></span><input v-model="form.share" type="text" placeholder="media" /></label>
+      <label>
+        <span>Host</span>
+        <input
+          v-model="form.host"
+          type="text"
+          autocapitalize="none"
+          autocorrect="off"
+          spellcheck="false"
+          required
+          placeholder="192.168.1.20"
+        />
+      </label>
+      <label>
+        <span>Share <small>optional</small></span>
+        <input
+          v-model="form.share"
+          type="text"
+          autocapitalize="none"
+          autocorrect="off"
+          spellcheck="false"
+          placeholder="media"
+        />
+      </label>
     </template>
-    <label v-else><span>{{ isDlna ? 'Device URL' : 'Server URL' }}</span><input v-model="form.baseUrl" type="text" required :placeholder="isDlna ? 'http://192.168.1.20:8200/MediaServer' : 'http://192.168.1.20:5244/dav'" /></label>
+    <label v-else>
+      <span>{{ isDlna ? 'Device URL' : 'Server URL' }}</span>
+      <input
+        v-model="form.baseUrl"
+        type="text"
+        autocapitalize="none"
+        autocorrect="off"
+        spellcheck="false"
+        required
+        :placeholder="isDlna ? 'http://192.168.1.20:8200/MediaServer' : 'http://192.168.1.20:5244/dav'"
+      />
+    </label>
     <template v-if="!isDlna">
-      <label><span>Username <small>optional</small></span><input v-model="form.username" type="text" autocomplete="username" /></label>
+      <label>
+        <span>Username <small>optional</small></span>
+        <input
+          v-model="form.username"
+          type="text"
+          autocomplete="username"
+          autocapitalize="none"
+          autocorrect="off"
+          spellcheck="false"
+        />
+      </label>
       <label><span>Password <small>optional</small></span><input v-model="form.password" type="password" autocomplete="current-password" /></label>
-      <label v-if="isSmb"><span>Workgroup <small>optional</small></span><input v-model="form.group" type="text" placeholder="WORKGROUP" /></label>
+      <label v-if="isSmb">
+        <span>Workgroup <small>optional</small></span>
+        <input
+          v-model="form.group"
+          type="text"
+          autocapitalize="none"
+          autocorrect="off"
+          spellcheck="false"
+          placeholder="WORKGROUP"
+        />
+      </label>
     </template>
-    <label><span>{{ isDlna ? 'Content ID' : 'Default path' }}</span><input v-model="form.defaultPath" type="text" :placeholder="isDlna ? '0' : '/'" /></label>
+    <label>
+      <span>{{ isDlna ? 'Content ID' : 'Default path' }}</span>
+      <input
+        v-model="form.defaultPath"
+        type="text"
+        autocapitalize="none"
+        autocorrect="off"
+        spellcheck="false"
+        :placeholder="isDlna ? '0' : '/'"
+      />
+    </label>
     <p v-if="error" class="remote-network-modal__error">{{ error }}</p>
     <div class="remote-network-modal__actions"><button type="button" :disabled="saving" @click="emit('close')">Cancel</button><button type="submit" :disabled="saving">{{ saving ? 'Saving…' : 'Add connection' }}</button></div>
   </form>

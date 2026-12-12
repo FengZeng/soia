@@ -102,6 +102,16 @@ const itemOptions = (item: Extract<SettingItem, { type: "select" }>) =>
         label: translateSettingOption(settingsLocale.value, option),
     }));
 
+const literalInputAttributes = {
+    autocapitalize: "none",
+    autocorrect: "off",
+    spellcheck: "false",
+};
+
+const isSubtitleApiKey = (item: SettingItem): boolean =>
+    item.label === OPENSUBTITLES_API_KEY_SETTING_LABEL ||
+    item.label === SUBSOURCE_API_KEY_SETTING_LABEL;
+
 const onNumberSettingChange = (
     item: Extract<SettingItem, { type: "number" }>,
     event: Event,
@@ -555,6 +565,7 @@ onBeforeUnmount(() => {
                                                 class="panel__input panel__input--path"
                                                 :class="{ 'panel__input--invalid': item.validationMessage }"
                                                 type="text"
+                                                v-bind="literalInputAttributes"
                                                 :placeholder="itemPlaceholder(item)"
                                                 :aria-invalid="Boolean(item.validationMessage)"
                                             />
@@ -613,6 +624,7 @@ onBeforeUnmount(() => {
                                         class="panel__input panel__input--path"
                                         :class="{ 'panel__input--invalid': item.validationMessage }"
                                         type="text"
+                                        v-bind="isSubtitleApiKey(item) ? literalInputAttributes : undefined"
                                         :placeholder="itemPlaceholder(item)"
                                         :aria-invalid="Boolean(item.validationMessage)"
                                     />

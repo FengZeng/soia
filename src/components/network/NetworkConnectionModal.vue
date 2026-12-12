@@ -320,6 +320,9 @@ onBeforeUnmount(() => {
                     v-model="props.createForm.label"
                     class="panel__input panel__input--path network-modal__input"
                     type="text"
+                    autocapitalize="none"
+                    autocorrect="off"
+                    spellcheck="false"
                     :placeholder="tr('Optional (auto fill)')"
                 />
             </label>
@@ -331,6 +334,9 @@ onBeforeUnmount(() => {
                         v-model="props.createForm.host"
                         class="panel__input panel__input--path network-modal__input"
                         type="text"
+                        autocapitalize="none"
+                        autocorrect="off"
+                        spellcheck="false"
                         placeholder="192.168.31.33"
                     />
                 </label>
@@ -340,6 +346,9 @@ onBeforeUnmount(() => {
                         v-model="props.createForm.share"
                         class="panel__input panel__input--path network-modal__input"
                         type="text"
+                        autocapitalize="none"
+                        autocorrect="off"
+                        spellcheck="false"
                         :placeholder="tr('Leave empty to browse shares')"
                     />
                 </label>
@@ -352,6 +361,9 @@ onBeforeUnmount(() => {
                         v-model="props.createForm.host"
                         class="panel__input panel__input--path network-modal__input"
                         type="text"
+                        autocapitalize="none"
+                        autocorrect="off"
+                        spellcheck="false"
                         placeholder="192.168.31.50"
                     />
                 </label>
@@ -374,6 +386,9 @@ onBeforeUnmount(() => {
                         v-model="props.createForm.baseUrl"
                         class="panel__input panel__input--path network-modal__input"
                         type="text"
+                        autocapitalize="none"
+                        autocorrect="off"
+                        spellcheck="false"
                         :placeholder="props.serverFieldPlaceholder"
                     />
                 </label>
@@ -386,6 +401,9 @@ onBeforeUnmount(() => {
                         v-model="props.createForm.username"
                         class="panel__input panel__input--path network-modal__input"
                         type="text"
+                        autocapitalize="none"
+                        autocorrect="off"
+                        spellcheck="false"
                         :placeholder="tr('Optional')"
                     />
                 </label>
@@ -407,6 +425,9 @@ onBeforeUnmount(() => {
                         v-model="props.createForm.group"
                         class="panel__input panel__input--path network-modal__input"
                         type="text"
+                        autocapitalize="none"
+                        autocorrect="off"
+                        spellcheck="false"
                         :placeholder="tr('Optional')"
                     />
                 </label>
@@ -417,6 +438,9 @@ onBeforeUnmount(() => {
                     v-model="props.createForm.defaultPath"
                     class="panel__input panel__input--path network-modal__input"
                     type="text"
+                    autocapitalize="none"
+                    autocorrect="off"
+                    spellcheck="false"
                     placeholder="/"
                 />
             </label>
