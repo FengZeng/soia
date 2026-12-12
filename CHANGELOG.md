@@ -1,5 +1,31 @@
 # Changelog
 
+## [0.2.15] - 2026-12-12
+
+### Features
+
+- Added direct streaming of Blu-ray and DVD ISO images from SMB and WebDAV. Soia detects the disc type and plays its longest title. WebDAV playback requires HTTP byte-range support.
+- Added Dolby Vision rendering on Linux (Wayland).
+- Redesigned the desktop Network Connections view with online indicators. The list defaults to online sources first and remembers the choice of online status, newest first, or alphabetical order in either direction.
+
+### Improvements
+
+- Desktop network browsing now shows the connection shortcut and folder breadcrumbs on separate rows. Hidden path segments stay accessible in an overflow menu on narrow windows. Back at the root returns to Network Connections.
+- Large network directories render only the rows in and around the viewport in the desktop app and browser-based Remote Controller. Both hide SMB and WebDAV entries whose names start with a dot.
+- SMB discovery uses NetBIOS alongside mDNS and matches rediscovered hosts to existing saved connections.
+- Updated the default desktop mpv runtime to v0.41.0-r24 on macOS, Windows, and Linux. Linux runtime setup now also supports `.tar.xz` archives.
+
+### Fixes
+
+- Preserve the current directory when navigation fails, ignore results from superseded requests, and avoid duplicate connection status checks.
+- Keep guest and authenticated SMB playback sessions separate and use the correct credentials when playing or casting a direct SMB URL.
+- Detect more remote Blu-ray images by checking backup UDF anchors when the primary anchor cannot identify the disc.
+- Resolve HLS segment and key URLs relative to the redirected playlist during playback and casting. Keep credentials and certificate pins scoped to their origin.
+- Recover DLNA autoplay when a receiver stalls near the end of a completed local-file transfer and Soia can confirm the receiver is still playing that file.
+- Restore the window when stopping fullscreen playback on Windows and Linux. The Esc shortcut now explicitly exits fullscreen.
+- Disable automatic capitalization, autocorrect, and spellcheck in the playback address field, network connection forms, and selected settings fields.
+- Deduplicate runtime libraries in Linux `.deb` packages.
+
 ## [0.2.14] - 2026-11-28
 
 ### Features

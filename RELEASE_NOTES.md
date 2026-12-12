@@ -19,24 +19,27 @@ You can also go to System Settings > Privacy & Security and click "Open Anyway" 
 
 The app is open-source and its code is publicly available for anyone to inspect.
 
-## [0.2.14] - 2026-11-28
+## [0.2.15] - 2026-12-12
 
 ### Highlights
 
-* **Play local Blu-ray and DVD ISO images**
-  Open or drop an ISO image into Soia to detect the disc type and play its longest title.
+* **Stream Blu-ray and DVD ISO images from your network**
+  Open a supported ISO from an SMB share or WebDAV server and Soia plays the longest title without downloading the entire image first. WebDAV servers must support HTTP byte-range requests.
 
-* **Tune your audio with presets and custom effects**
-  Choose a Movies, Music, or Gaming preset, or adjust Surround, Ambience, Clarity, Bass Boost, and Dynamic Boost in the Audio Effects panel. Use the Global switch to save your settings for all media. Audio effects require decoded PCM output.
+* **Dolby Vision on Linux**
+  Soia now supports Dolby Vision rendering in Linux Wayland sessions.
 
-* **Keep your playback preferences**
-  Soia restores the audio and subtitle tracks you selected for each video. You can also set the audio and subtitle delay slider range and choose a preferred video codec for yt-dlp.
+* **Find and sort network connections on the desktop**
+  Connection cards show which sources are online. Soia remembers whether you sort by online status, newest first, or name. SMB discovery now also uses NetBIOS to find more devices.
 
-* **Get clearer playback errors**
-  The desktop player and browser-based Remote Controller offer more specific messages when media fails to open. When Retry is available, you can try opening the media again from the desktop error message.
+* **Browse large network folders more smoothly**
+  The desktop app and browser-based Remote Controller render directory entries as you scroll. Both hide dotfiles in SMB and WebDAV folders. On desktop, breadcrumbs fit narrow windows and Back from a connection's root returns to the connection list.
 
-* **Cast with more reliable autoplay**
-  Chromecast and DLNA sessions advance more reliably when a video ends and respect manual stops on the receiver.
+* **Get more reliable streaming and casting**
+  HLS playback and casting follow redirected playlists and resolve their segment and key URLs correctly. DLNA autoplay can advance when certain receivers get stuck near the end of a local file.
 
-* **Browse playlists and network sources faster**
-  Playlists load entries as needed, DLNA and SMB devices are discovered in parallel, and WebDAV directory browsing reuses connections. Interrupted HTTP streams can resume when the server supports it.
+* **Return to your window after fullscreen playback**
+  On Windows and Linux, stopping fullscreen playback restores the desktop window.
+
+* **Updated desktop playback runtime**
+  macOS, Windows, and Linux builds use mpv v0.41.0-r24. Linux `.deb` packages avoid bundling duplicate copies of runtime libraries.

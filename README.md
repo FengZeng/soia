@@ -23,9 +23,9 @@ English · [简体中文](README.zh-CN.md)
 
 ## Why Soia?
 
-### 1. Dolby Vision on macOS and Windows
+### 1. Dolby Vision rendering on macOS, Windows, and Linux (Wayland)
 
-<sub style="padding-left: 2em;">*Dolby Vision is not currently supported on Linux.*</sub>
+Soia uses tone mapping to adapt Dolby Vision video to the brightness range of the display.
 
 ### 2. Enhanced online video support (YouTube, Bilibili, and more)
 
@@ -36,6 +36,8 @@ English · [简体中文](README.zh-CN.md)
 ### 3. Stream from your network library
 
 Browse and play video streams from DLNA, SMB/Samba, and WebDAV sources without first downloading them to your computer.
+
+In the desktop Network panel, an online indicator marks reachable connections. Sort connections by online status, date added, or name. Soia remembers your choice. Click a folder in the path bar to jump back to it.
 
 ### 4. Cast what you are watching
 
@@ -64,8 +66,7 @@ The desktop app and web remote are two independent clients of the same playback 
 
 ## More playback tools
 
-- Automatic playback of the longest title in supported local Blu-ray and DVD ISO images
-- Audio effects with Movies, Music, and Gaming presets and custom controls (requires decoded PCM output)
+- Automatic playback of the longest title in supported Blu-ray and DVD ISO images
 - Picture in Picture (PiP) on macOS and Windows
 - Dual subtitles for bilingual viewing
 - Fuzzy subtitle matching
@@ -80,7 +81,7 @@ The desktop app and web remote are two independent clients of the same playback 
 
 ## Install
 
-Download from the [release page](https://github.com/FengZeng/soia/releases).
+Download from the [release page](https://github.com/FengZeng/soia/releases). See the [release notes](RELEASE_NOTES.md) and [changelog](CHANGELOG.md) for version details.
 
 On macOS, you can install it with Homebrew:
 
@@ -199,7 +200,7 @@ sudo apt install -y \
     libwebkit2gtk-4.1-dev
 ```
 
-- Linux runtime note: the current build supports Wayland only and has been tested on Ubuntu and Fedora Wayland sessions; launching under pure `X11` is not supported.
+- If Soia fails to launch on Linux, check that your desktop session uses Wayland.
 
 - If build fails with `Cannot find libmpv`, run:
 
@@ -207,10 +208,7 @@ sudo apt install -y \
 pnpm setup:libs
 ```
 
-- If `pnpm setup:libs` fails, check that you can access the default mpv release for your platform. The release tags are set in the [mpv runtime configuration](scripts/runtime_libs_release_config.env).
-
-  - macOS uses [v0.41.0-r22](https://github.com/FengZeng/mpv/releases/tag/v0.41.0-r22).
-  - Linux and Windows use [v0.41.0-r20](https://github.com/FengZeng/mpv/releases/tag/v0.41.0-r20).
+- If `pnpm setup:libs` fails, check that you can access the [default mpv release, v0.41.0-r24](https://github.com/FengZeng/mpv/releases/tag/v0.41.0-r24), used on macOS, Linux, and Windows. The tags are set in the [mpv runtime configuration](scripts/runtime_libs_release_config.env).
 
   To override automatic asset selection, set `MPV_RELEASE_ASSET_URL` to the direct download URL for your platform and architecture, then rerun `pnpm setup:libs`.
 

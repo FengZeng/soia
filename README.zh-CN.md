@@ -23,9 +23,9 @@
 
 ## 为什么选择 Soia？
 
-### 1. 支持 Dolby Vision 播放（macOS 和 Windows 平台）
+### 1. macOS、Windows 和 Linux（Wayland）支持 Dolby Vision 渲染
 
-<sub style="padding-left: 2em;">*Linux 目前不支持 Dolby Vision。*</sub>
+Soia 通过色调映射（tone mapping），将 Dolby Vision 视频的亮度调整到显示器可呈现的范围。
 
 ### 2. 更强的在线视频支持（YouTube、 哔哩哔哩等）
 
@@ -36,6 +36,8 @@
 ### 3. 播放网络媒体库中的内容
 
 无需先将视频下载到电脑，即可浏览并播放来自 DLNA、SMB/Samba 和 WebDAV 的视频流。
+
+桌面端的“网络”面板会为可访问的连接显示在线标记。可以按在线状态、添加时间或名称排序，Soia 会记住你的选择。点击路径栏中的文件夹即可返回该层目录。
 
 ### 4. 投屏当前正在观看的内容
 
@@ -64,8 +66,7 @@
 
 ## 更多播放功能
 
-- 自动识别本地蓝光和 DVD ISO 镜像并播放时长最长的标题
-- 音频效果支持电影、音乐和游戏预设，也可自定义调节（需使用解码后的 PCM 音频输出）
+- 自动播放受支持的蓝光和 DVD ISO 镜像中时长最长的标题
 - macOS 和 Windows 上的画中画（PiP）
 - 双字幕，方便双语观看
 - 字幕模糊匹配
@@ -80,7 +81,7 @@
 
 ## 安装
 
-请从[发布页面](https://github.com/FengZeng/soia/releases)下载。
+请从[发布页面](https://github.com/FengZeng/soia/releases)下载。版本详情请参阅[发布说明](RELEASE_NOTES.md)和[变更日志](CHANGELOG.md)。
 
 在 macOS 上，可以使用 Homebrew 安装：
 
@@ -199,7 +200,7 @@ sudo apt install -y \
     libwebkit2gtk-4.1-dev
 ```
 
-- Linux 运行时提示：当前构建版本仅面向 Ubuntu Wayland 会话；不支持在纯 `X11` 环境下启动。
+- 如果 Soia 在 Linux 上无法启动，请确认当前桌面会话使用 Wayland。
 
 - 如果构建因找不到 `libmpv` 而失败，请运行：
 
@@ -207,10 +208,7 @@ sudo apt install -y \
 pnpm setup:libs
 ```
 
-- 如果 `pnpm setup:libs` 失败，请确认能访问对应平台的默认 mpv 发布页面。各平台的版本标签见 [mpv 运行时配置](scripts/runtime_libs_release_config.env)。
-
-  - macOS 使用 [v0.41.0-r22](https://github.com/FengZeng/mpv/releases/tag/v0.41.0-r22)。
-  - Linux 和 Windows 使用 [v0.41.0-r20](https://github.com/FengZeng/mpv/releases/tag/v0.41.0-r20)。
+- 如果 `pnpm setup:libs` 失败，请确认能访问 macOS、Linux 和 Windows 共用的[默认 mpv 发布版本 v0.41.0-r24](https://github.com/FengZeng/mpv/releases/tag/v0.41.0-r24)。版本标签见 [mpv 运行时配置](scripts/runtime_libs_release_config.env)。
 
   如需手动指定下载包，请将 `MPV_RELEASE_ASSET_URL` 设为对应平台和架构的直接下载地址，再运行 `pnpm setup:libs`。
 
