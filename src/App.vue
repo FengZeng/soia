@@ -73,6 +73,7 @@ const {
     triggerFullscreenTransition,
     resetFullscreenTransition,
     onToggleFullscreen,
+    exitPlaybackFullscreen,
     playerHeaderRef,
     nowPlaying,
     ui,
@@ -114,6 +115,10 @@ const playbackFlow = usePlaybackFlow({
         await persistCurrentManualWindow();
         clearNavSelectionDuringLoad.value = true;
     },
+    restoreWindowAfterStop: async (isCurrentStop) => {
+        await exitPlaybackFullscreen(isCurrentStop);
+        if (isCurrentStop()) await restorePersistedManualWindow(isCurrentStop);
+    },
     requestPlaylistCreation: playlistCreationPrompt.requestPlaylistCreation,
     onPlaylistCreated: async (playlistId) => {
         await playlistState.openPlaylist(playlistId);
@@ -146,11 +151,6 @@ const {
     wallpaperModeEnabled,
     subtitlesDisabled,
 } = playbackFlow;
-
-const onStopPlaybackWithWindowRestore = async () => {
-    await onStopPlayback();
-    await restorePersistedManualWindow();
-};
 
 const playbackNavigation = usePlaybackNavigation({
     coreClient: tauriCoreClient,
@@ -272,7 +272,7 @@ const {
     playlist,
     hideAllMenus,
     schedulePointerRefresh,
-    onStopPlayback: onStopPlaybackWithWindowRestore,
+    onStopPlayback,
     playPath,
     playPreviousTrack: playbackNavigation.playPreviousTrack,
     playNextTrack: playbackNavigation.playNextTrack,
@@ -324,6 +324,7 @@ const { onKeydown, onDoubleClick: onPlaybackAreaDoubleClick } = usePlaybackShort
         setVolume: setVolumeWhenAvailable,
     },
     onToggleFullscreen,
+    player.exitFullscreen,
     toggleInfo,
     showSeekOverlay,
     (volume) => {
@@ -774,7 +775,7 @@ useAppStartupBindings({
             @seek="onSeek"
             @prev-track="onPrevTrack"
             @toggle-play-pause="player.togglePlayPause"
-            @stop-playback="onStopPlaybackWithWindowRestore"
+            @stop-playback="onStopPlayback"
             @next-track="onNextTrack"
             @toggle-menu="toggleMenu"
             @toggle-loop-one="toggleLoopOne"

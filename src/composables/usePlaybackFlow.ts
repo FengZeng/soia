@@ -71,6 +71,7 @@ type UsePlaybackFlowOptions = {
     isInfoOpen: Ref<boolean>;
     loadingState?: PlaybackLoadingState;
     onPlaybackIntent?: () => void | Promise<void>;
+    restoreWindowAfterStop?: (isCurrentStop: () => boolean) => Promise<void>;
     requestPlaylistCreation?: (request: {
         defaultName: string;
         itemCount: number;
@@ -147,6 +148,7 @@ export const usePlaybackFlow = ({
     isInfoOpen,
     loadingState,
     onPlaybackIntent,
+    restoreWindowAfterStop,
     requestPlaylistCreation,
     onPlaylistCreated,
 }: UsePlaybackFlowOptions) => {
@@ -806,6 +808,7 @@ export const usePlaybackFlow = ({
         const { currentTime, duration } = player.state.playback;
         rememberCancelledSources(url, currentLoadGeneration);
         const stopRequestId = ++loadRequestId;
+        const isCurrentStop = () => stopRequestId === loadRequestId;
         pendingLoadRequest = null;
         currentLoadContextId = null;
         currentLoadGeneration = null;
@@ -819,11 +822,20 @@ export const usePlaybackFlow = ({
         finishLoading();
         nowPlaying.clearNowPlaying();
         await player.stopPlayback();
-        const saveHistory = history.recordStop(url, currentTime, duration, title, isLivePlayback);
-        if (stopRequestId !== loadRequestId) {
-            await saveHistory;
-            return;
+        void history.recordStop(url, currentTime, duration, title, isLivePlayback).catch((error) => {
+            console.warn("Failed to save playback history on stop", error);
+        });
+        if (!isCurrentStop()) return false;
+
+        if (restoreWindowAfterStop) {
+            try {
+                await restoreWindowAfterStop(isCurrentStop);
+            } catch (error) {
+                console.warn("Failed to restore window after playback", error);
+            }
+            if (!isCurrentStop()) return false;
         }
+
         hideHistory.value = false;
         player.state.media.isFileLoaded = false;
         player.state.media.isLivePlayback = false;
@@ -839,7 +851,7 @@ export const usePlaybackFlow = ({
         tracks.resetTracks();
         hideAllMenus();
         isInfoOpen.value = false;
-        await saveHistory;
+        return true;
     };
 
     const onRetryFailedLoad = async () => {

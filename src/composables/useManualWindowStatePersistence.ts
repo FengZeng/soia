@@ -120,33 +120,33 @@ export const useManualWindowStatePersistence = ({
         });
     };
 
-    const restorePersistedManualWindow = async () => {
+    const restorePersistedManualWindow = async (isCurrent = () => true) => {
         const currentWindow = getCurrentWindow();
         const stored = await loadUiState<StoredWindowUiState>();
         const persisted = normalizePersistedWindowState(stored?.windowState);
-        if (!persisted) return;
+        if (!persisted || !isCurrent()) return;
 
         const isFullscreen = await currentWindow.isFullscreen().catch(() => false);
-        if (isFullscreen) return;
+        if (isFullscreen || !isCurrent()) return;
 
         const isMaximized = await currentWindow.isMaximized().catch(() => false);
-        if (isMaximized && !persisted.isMaximized) {
+        if (isMaximized && !persisted.isMaximized && isCurrent()) {
             await currentWindow.unmaximize().catch(() => {});
         }
 
-        if (persisted.width !== undefined && persisted.height !== undefined) {
+        if (persisted.width !== undefined && persisted.height !== undefined && isCurrent()) {
             await currentWindow.setSize(
                 new LogicalSize(persisted.width, persisted.height),
             );
         }
 
-        if (persisted.x !== undefined && persisted.y !== undefined) {
+        if (persisted.x !== undefined && persisted.y !== undefined && isCurrent()) {
             await currentWindow.setPosition(
                 new PhysicalPosition(persisted.x, persisted.y),
             );
         }
 
-        if (persisted.isMaximized) {
+        if (persisted.isMaximized && isCurrent()) {
             await currentWindow.maximize().catch(() => {});
         }
     };

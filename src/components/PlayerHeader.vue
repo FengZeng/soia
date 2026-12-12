@@ -100,6 +100,10 @@ const refreshWindowMaximizedState = async () => {
     }
 };
 
+watch(showDesktopCompactControls, (visible) => {
+    if (visible) void refreshWindowMaximizedState();
+});
+
 const onWindowMinimize = async () => {
     try {
         await getCurrentWindow().minimize();

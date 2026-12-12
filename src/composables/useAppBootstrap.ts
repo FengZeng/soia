@@ -25,9 +25,16 @@ const detectNativePipPlatform = () =>
     typeof navigator !== "undefined" &&
     /\b(mac|darwin|windows)\b/i.test(navigator.userAgent);
 
+const detectDesktopWindowControlsPlatform = () => {
+    const userAgent = typeof navigator === "undefined" ? "" : navigator.userAgent;
+    return /\bwindows\b/i.test(userAgent) ||
+        (/\blinux\b/i.test(userAgent) && !/\bandroid\b/i.test(userAgent));
+};
+
 export const useAppBootstrap = (coreClient: CoreClient) => {
     const isMacOS = detectMacOS();
     const isNativePipPlatform = detectNativePipPlatform();
+    const isDesktopWindowControlsPlatform = detectDesktopWindowControlsPlatform();
     const player = usePlaybackController(coreClient);
     const history = usePlaybackHistory();
     const tracks = useMediaTracks(coreClient, () => player.state.media.url, history);
@@ -83,6 +90,17 @@ export const useAppBootstrap = (coreClient: CoreClient) => {
         resetFullscreenTransition,
         onToggleFullscreen,
     } = useFullscreenTransition(player.toggleFullscreen);
+
+    const exitPlaybackFullscreen = async (isCurrentStop: () => boolean) => {
+        if (!isDesktopWindowControlsPlatform) return;
+        try {
+            await player.exitFullscreen(isCurrentStop);
+        } catch (error) {
+            console.warn("Failed to exit fullscreen after playback", error);
+        } finally {
+            if (isCurrentStop()) resetFullscreenTransition();
+        }
+    };
 
     const playerHeaderRef = ref<{ $el?: HTMLElement } | null>(null);
 
@@ -184,6 +202,7 @@ export const useAppBootstrap = (coreClient: CoreClient) => {
         triggerFullscreenTransition,
         resetFullscreenTransition,
         onToggleFullscreen,
+        exitPlaybackFullscreen,
         playerHeaderRef,
         nowPlaying,
         ui,

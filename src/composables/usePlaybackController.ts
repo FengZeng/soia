@@ -48,6 +48,7 @@ export type PlayerApi = {
   pickFiles: () => Promise<string[]>;
   togglePlayPause: () => Promise<void>;
   toggleFullscreen: () => Promise<void>;
+  exitFullscreen: (isCurrent?: () => boolean) => Promise<void>;
   stopPlayback: () => Promise<void>;
   syncFullscreen: () => Promise<void>;
   syncMpvRenderTarget: () => Promise<void>;

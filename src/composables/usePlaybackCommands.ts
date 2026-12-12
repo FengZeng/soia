@@ -38,6 +38,7 @@ export const usePlaybackCommands = (
   let lastAudibleVolume = 100;
   let volumeApplyQueue: Promise<void> = Promise.resolve();
   let volumeRequestId = 0;
+  let fullscreenQueue: Promise<void> = Promise.resolve();
   let restoreMaximizedAfterFullscreen = false;
 
   const MEDIA_FILES_FILTER = [
@@ -87,9 +88,11 @@ export const usePlaybackCommands = (
     });
   };
 
-  const toggleFullscreen = async (): Promise<void> => {
+  const changeFullscreen = async (exitOnly: boolean, isCurrent = () => true): Promise<void> => {
+    if (!isCurrent()) return;
     const isFull = await currentWindow.isFullscreen();
-    if (isFull) {
+    if (!isCurrent()) return;
+    if (isFull || (exitOnly && state.window.isFullscreen)) {
       const shouldRestoreMaximized = restoreMaximizedAfterFullscreen;
       restoreMaximizedAfterFullscreen = false;
       try {
@@ -99,11 +102,12 @@ export const usePlaybackCommands = (
         throw error;
       }
       state.window.isFullscreen = false;
-      if (shouldRestoreMaximized) {
+      if (shouldRestoreMaximized && isCurrent()) {
         await currentWindow.maximize();
       }
       return;
     }
+    if (exitOnly) return;
 
     const wasMaximized =
       isWindowsPlatform &&
@@ -119,6 +123,12 @@ export const usePlaybackCommands = (
       throw error;
     }
     state.window.isFullscreen = true;
+  };
+
+  const requestFullscreenChange = (exitOnly: boolean, isCurrent?: () => boolean): Promise<void> => {
+    const request = fullscreenQueue.then(() => changeFullscreen(exitOnly, isCurrent));
+    fullscreenQueue = request.catch(() => {});
+    return request;
   };
 
   type MpvArg = string | number | boolean;
@@ -189,7 +199,8 @@ export const usePlaybackCommands = (
     pickMediaPathsAuto,
     pickFiles,
     togglePlayPause,
-    toggleFullscreen,
+    toggleFullscreen: () => requestFullscreenChange(false),
+    exitFullscreen: (isCurrent?: () => boolean) => requestFullscreenChange(true, isCurrent),
     stopPlayback,
     syncFullscreen,
     syncMpvRenderTarget,
