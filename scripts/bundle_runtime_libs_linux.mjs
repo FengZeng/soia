@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import {
   copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -91,22 +92,13 @@ function walkTree(rootDir, onDirectory, onFile) {
 
 function shouldIncludeBundleDir(bundleDir) {
   const rel = relative(bundleRoot, bundleDir).split(sep).join("/");
-  if (!rel || rel.startsWith("..")) return false;
+  if (!rel || rel.startsWith("..") || rel.startsWith("deb/")) return false;
 
   if (rel.endsWith("/usr/bin") || rel === "usr/bin") return true;
   if (rel.endsWith("/usr/lib") || rel === "usr/lib") return true;
   if (rel.includes("/usr/lib/")) return true;
   if (rel.includes(".AppDir/usr/bin")) return true;
   if (rel.includes(".AppDir/usr/lib")) return true;
-  return false;
-}
-
-function shouldIncludeDebDataDir(dataRoot, dataDir) {
-  const rel = relative(dataRoot, dataDir).split(sep).join("/");
-  if (!rel || rel.startsWith("..")) return false;
-
-  if (rel === "usr/lib") return true;
-  if (rel.startsWith("usr/lib/")) return true;
   return false;
 }
 
@@ -123,6 +115,10 @@ function isExcludedRuntimeSharedObject(name) {
     /^libpulse\.so(\..+)?$/,
     /^libpulsecommon-.*\.so$/,
   ].some((pattern) => pattern.test(name));
+}
+
+function isSharedObjectName(name) {
+  return /\.so(\..+)?$/.test(name);
 }
 
 function removeExcludedRuntimeLibsFromDir(dirPath) {
@@ -152,11 +148,42 @@ function removeRuntimeLibsFromUsrBin(dataRoot) {
   const entries = readdirSync(usrBinDir, { withFileTypes: true });
   for (const entry of entries) {
     if (!entry.isFile() && !entry.isSymbolicLink()) continue;
-    if (!/\.so(\..+)?$/.test(entry.name)) continue;
+    if (!isSharedObjectName(entry.name)) continue;
     rmSync(resolve(usrBinDir, entry.name), { force: true });
     removed += 1;
   }
   return removed;
+}
+
+function cleanLegacyDebRuntimeLibs(libDir) {
+  if (!lstatSync(libDir, { throwIfNoEntry: false })?.isDirectory()) {
+    return { removedDuplicates: 0, removedExcluded: 0 };
+  }
+
+  const resourceDir = resolve(libDir, "Soia");
+  const frontendDir = resolve(resourceDir, "dist");
+  let removedDuplicates = 0;
+  let removedExcluded = 0;
+  // Earlier bundles copied the same runtime libraries into Soia's resource directories.
+  walkTree(
+    libDir,
+    (directory) => {
+      removedExcluded += removeExcludedRuntimeLibsFromDir(directory);
+    },
+    (filePath) => {
+      if (dirname(filePath) !== resourceDir && !filePath.startsWith(`${frontendDir}${sep}`)) return;
+      const name = basename(filePath);
+      if (!isSharedObjectName(name)) return;
+
+      const installedCopy = resolve(libDir, name);
+      if (!lstatSync(installedCopy, { throwIfNoEntry: false })?.isFile()) return;
+      if (readFileSync(filePath).equals(readFileSync(installedCopy))) {
+        rmSync(filePath);
+        removedDuplicates += 1;
+      }
+    }
+  );
+  return { removedDuplicates, removedExcluded };
 }
 
 function collectBundleTargetDirs() {
@@ -230,9 +257,6 @@ function rebuildDataArchive(dataRoot, dataArchivePath, kind) {
 
 function patchDebPackage(debPath, runtimeLibSources) {
   const tempRoot = mkdtempSync(resolve(tmpdir(), "soia-linux-bundle-"));
-  let copied = 0;
-  let targetDirCount = 0;
-  let removedExcluded = 0;
 
   try {
     runOrThrow("ar", ["x", debPath], tempRoot);
@@ -253,28 +277,9 @@ function patchDebPackage(debPath, runtimeLibSources) {
 
     runOrThrow("tar", ["-xf", dataArchivePath, "-C", dataRoot], undefined);
     const removedFromUsrBin = removeRuntimeLibsFromUsrBin(dataRoot);
-
-    const targetDirs = new Set();
-    walkTree(
-      dataRoot,
-      (fullPath) => {
-        if (shouldIncludeDebDataDir(dataRoot, fullPath)) {
-          targetDirs.add(fullPath);
-        }
-      },
-      null
-    );
-
-    if (targetDirs.size === 0) {
-      // Keep a safe fallback so libs are still packaged when deb layout changes.
-      const fallback = resolve(dataRoot, "usr", "lib");
-      targetDirs.add(fallback);
-    }
-
-    const copyResult = copyRuntimeLibsToDirs(targetDirs, runtimeLibSources);
-    copied += copyResult.copied;
-    removedExcluded += copyResult.removedExcluded;
-    targetDirCount = targetDirs.size;
+    const libDir = resolve(dataRoot, "usr", "lib");
+    const legacyCleanup = cleanLegacyDebRuntimeLibs(libDir);
+    const { copied, removedExcluded } = copyRuntimeLibsToDirs([libDir], runtimeLibSources);
 
     const archiveKind = detectDataArchiveKind(dataArchiveName);
     rebuildDataArchive(dataRoot, dataArchivePath, archiveKind);
@@ -287,7 +292,12 @@ function patchDebPackage(debPath, runtimeLibSources) {
     );
     copyFileSync(rebuiltDebPath, debPath);
 
-    return { copied, targetDirs: targetDirCount, removedFromUsrBin, removedExcluded };
+    return {
+      copied,
+      removedFromUsrBin,
+      removedDuplicates: legacyCleanup.removedDuplicates,
+      removedExcluded: legacyCleanup.removedExcluded + removedExcluded,
+    };
   } finally {
     rmSync(tempRoot, { recursive: true, force: true });
   }
@@ -317,14 +327,14 @@ function main() {
   }
 
   let debPatchedCount = 0;
-  let debTargetDirs = 0;
   let removedFromUsrBin = 0;
+  let removedDuplicates = 0;
   for (const debPath of debFiles) {
     const result = patchDebPackage(debPath, sources);
     copied += result.copied;
     debPatchedCount += 1;
-    debTargetDirs += result.targetDirs;
     removedFromUsrBin += result.removedFromUsrBin;
+    removedDuplicates += result.removedDuplicates;
     removedExcluded += result.removedExcluded;
   }
 
@@ -332,7 +342,7 @@ function main() {
     expandedTargetDirs.size > 0 ? `expanded-dirs=${expandedTargetDirs.size}` : "expanded-dirs=0";
   const debMessage =
     debPatchedCount > 0
-      ? `deb-packages=${debPatchedCount},deb-target-dirs=${debTargetDirs},removed-usr-bin-libs=${removedFromUsrBin}`
+      ? `deb-packages=${debPatchedCount},removed-duplicate-libs=${removedDuplicates},removed-usr-bin-libs=${removedFromUsrBin}`
       : "deb-packages=0";
 
   console.log(
