@@ -1,6 +1,8 @@
 use super::{is_loopback_media_url, parse_content_range, validate_range_response, ByteRange};
+use crate::mpv::DiscImageProbe;
 use reqwest::header::{ACCEPT_ENCODING, CONTENT_RANGE, RANGE};
 use reqwest::{Client, StatusCode};
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::io;
 use tokio::sync::oneshot;
@@ -24,7 +26,8 @@ pub(crate) async fn probe_network_disc_image(url: &str) -> Result<Option<&'stati
 
     let probe = tokio::task::spawn_blocking(move || {
         let mut failure = None::<String>;
-        let protocol = crate::mpv::remote_disc_image_protocol(|offset, buffer| {
+        let image_size = Cell::new(None);
+        let probe = crate::mpv::probe_remote_disc_image(&image_size, |offset, buffer| {
             if let Some(error) = &failure {
                 return Err(io::Error::other(error.clone()));
             }
@@ -35,14 +38,25 @@ pub(crate) async fn probe_network_disc_image(url: &str) -> Result<Option<&'stati
                     result = reader.read_at(offset, buffer) => result,
                 }
             });
+            // Only a successful, validated read can supply a size for the fallback.
+            image_size.set(if result.is_ok() { reader.size } else { None });
             result.map_err(|error| {
                 failure = Some(error.clone());
                 io::Error::other(error)
             })
         });
-        match (protocol, failure) {
+        match (probe, failure) {
+            (Some(probe), _) => {
+                let protocol = probe.protocol();
+                let method = match probe {
+                    DiscImageProbe::Standard(_) => "standard probe",
+                    DiscImageProbe::BackupUdfAnchor => "backup UDF anchor fallback",
+                };
+                log::info!("Network ISO auto-detection identified {protocol} via {method}");
+                Ok(Some(protocol))
+            }
             (None, Some(error)) => Err(error),
-            _ => Ok(protocol),
+            (None, None) => Ok(None),
         }
     });
     let result = tokio::time::timeout(super::UPSTREAM_READ_TIMEOUT, probe).await;
