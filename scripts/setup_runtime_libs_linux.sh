@@ -91,20 +91,19 @@ fetch_release_json() {
 select_asset_url() {
   local release_json="$1"
   local explicit_url="${2:-}"
-  local asset_urls
-  local candidate
   local arch
   local arch_pattern
+  local other_arch_pattern
   local raw_target_arch
+  local prefer_xz=0
 
   if [[ -n "$explicit_url" ]]; then
     echo "$explicit_url"
     return
   fi
 
-  asset_urls="$(printf '%s\n' "$release_json" | awk -F\" '/browser_download_url/ {print $4}')"
-  if [[ -z "$asset_urls" ]]; then
-    return
+  if command -v xz >/dev/null 2>&1; then
+    prefer_xz=1
   fi
 
   raw_target_arch="${MPV_TARGET_ARCH:-}"
@@ -118,13 +117,16 @@ select_asset_url() {
     arm64|aarch64)
       arch='arm64'
       arch_pattern='(arm64|aarch64)'
+      other_arch_pattern='(x86_64|amd64|x64|intel)'
       ;;
     x86_64|amd64|x64|intel)
       arch='x86_64'
       arch_pattern='(x86_64|amd64|x64|intel)'
+      other_arch_pattern='(arm64|aarch64)'
       ;;
     *)
       arch_pattern="(${arch})"
+      other_arch_pattern=''
       ;;
   esac
 
@@ -134,48 +136,67 @@ select_asset_url() {
     echo "🧭 Selecting Linux asset for architecture: $arch (from uname -m)" >&2
   fi
 
-  candidate="$(printf '%s\n' "$asset_urls" \
-    | grep -Ei '(linux|gnu|musl).*(tar\.gz|tgz|zip|so(\..+)?)$' \
-    | grep -Ei "$arch_pattern" \
-    | head -n 1 || true)"
-  if [[ -n "$candidate" ]]; then
-    echo "$candidate"
-    return
-  fi
+  printf '%s\n' "$release_json" | awk -F\" \
+    -v arch="$arch_pattern" -v other_arch="$other_arch_pattern" -v prefer_xz="$prefer_xz" '
+    function has_tag(name, pattern) {
+      return name ~ ("(^|[^[:alnum:]])" pattern "($|[^[:alnum:]])")
+    }
 
-  candidate="$(printf '%s\n' "$asset_urls" \
-    | grep -Ei '(linux|gnu|musl).*(tar\.gz|tgz|zip|so(\..+)?)$' \
-    | grep -Ei 'universal|all' \
-    | head -n 1 || true)"
-  if [[ -n "$candidate" ]]; then
-    echo "$candidate"
-    return
-  fi
+    /browser_download_url/ {
+      url = $4
+      path = url
+      sub(/\?.*$/, "", path)
+      name = tolower(path)
+      sub(/^.*\//, "", name)
+      if (name !~ /\.(tar\.(gz|xz)|tgz|zip|so(\..+)?)$/ ||
+          has_tag(name, "(windows|win32|win64|mingw[0-9]*|darwin|macos|osx|android)")) next
 
-  candidate="$(printf '%s\n' "$asset_urls" \
-    | grep -Ei '(linux|gnu|musl).*(tar\.gz|tgz|zip|so(\..+)?)$' \
-    | head -n 1 || true)"
-  if [[ -n "$candidate" ]]; then
-    echo "$candidate"
-    return
-  fi
+      matches_arch = has_tag(name, arch)
+      if (!matches_arch && other_arch != "" && has_tag(name, other_arch)) next
 
-  candidate="$(printf '%s\n' "$asset_urls" \
-    | grep -Ei '(tar\.gz|tgz|zip|so(\..+)?)$' \
-    | grep -Ei "$arch_pattern" \
-    | head -n 1 || true)"
-  if [[ -n "$candidate" ]]; then
-    echo "$candidate"
-    return
-  fi
+      # Favor platform-labeled matches, then fall back to unlabeled assets.
+      rank = matches_arch ? 4 : 5
+      if (has_tag(name, "(linux|gnu|musl)")) {
+        rank = matches_arch ? 1 : (has_tag(name, "(universal|all)") ? 2 : 3)
+      }
 
-  candidate="$(printf '%s\n' "$asset_urls" \
-    | grep -Ei '(tar\.gz|tgz|zip|so(\..+)?)$' \
-    | head -n 1 || true)"
-  if [[ -n "$candidate" ]]; then
-    echo "$candidate"
-    return
-  fi
+      # Match sibling archives by their URL without the compression suffix.
+      if (name ~ /\.tar\.xz$/) {
+        stem = substr(path, 1, length(path) - 7)
+        if (!(stem in xz_by_stem)) xz_by_stem[stem] = url
+        if (!(rank in xz_by_rank)) xz_by_rank[rank] = url
+      } else if (!(rank in legacy_by_rank)) {
+        legacy_by_rank[rank] = url
+        if (name ~ /\.tar\.gz$/) legacy_stem[rank] = substr(path, 1, length(path) - 7)
+      }
+    }
+
+    END {
+      for (rank = 1; rank <= 5; rank++) {
+        if (rank in legacy_by_rank) {
+          sibling = legacy_stem[rank]
+          if (prefer_xz && (sibling in xz_by_stem)) {
+            print xz_by_stem[sibling]
+          } else {
+            print legacy_by_rank[rank]
+          }
+          exit
+        }
+        if (prefer_xz && rank in xz_by_rank) {
+          print xz_by_rank[rank]
+          exit
+        }
+      }
+
+      # Let extraction report the missing xz tool if no usable alternative exists.
+      for (rank = 1; rank <= 5; rank++) {
+        if (rank in xz_by_rank) {
+          print xz_by_rank[rank]
+          exit
+        }
+      }
+    }
+  '
 }
 
 extract_asset() {
@@ -185,9 +206,16 @@ extract_asset() {
 
   file_name="$(basename "$asset_file")"
 
-  case "$file_name" in
+  case "$(printf '%s' "$file_name" | tr '[:upper:]' '[:lower:]')" in
     *.tar.gz|*.tgz)
       tar -xzf "$asset_file" -C "$extract_dir"
+      ;;
+    *.tar.xz)
+      if ! command -v xz >/dev/null 2>&1; then
+        echo "[ERROR] xz is required to extract $file_name. Install xz-utils on Debian or Ubuntu." >&2
+        exit 1
+      fi
+      tar -xJf "$asset_file" -C "$extract_dir"
       ;;
     *.zip)
       unzip -q "$asset_file" -d "$extract_dir"

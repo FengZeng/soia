@@ -24,9 +24,13 @@ const devVulkanIcdPath = resolve(
 );
 const libsVulkanIcdPath = resolve(projectRoot, "src-tauri", "libs", "mpv", "MoltenVK_icd.json");
 const tauriArgs = process.argv.slice(2);
-const tauriSubcommand = tauriArgs.find((arg) => arg === "dev" || arg === "build") ?? "";
-const isDevOrBuild = tauriSubcommand === "dev" || tauriSubcommand === "build";
+const runnerArgsStart = tauriArgs.indexOf("--");
+const tauriCliArgs = runnerArgsStart === -1 ? tauriArgs : tauriArgs.slice(0, runnerArgsStart);
+const tauriSubcommand = tauriCliArgs.find((arg) => !arg.startsWith("-")) ?? "";
 const isDev = tauriSubcommand === "dev";
+const isBuild = tauriSubcommand === "build";
+const isDevOrBuild = isDev || isBuild;
+const isBundling = tauriSubcommand === "bundle" || (isBuild && !tauriCliArgs.includes("--no-bundle"));
 const skipApplyRuntimeLibs = process.env.SOIA_SKIP_APPLY_RUNTIME_LIBS === "1";
 
 function runNodeScriptOrExit(commandArgs) {
@@ -74,7 +78,7 @@ if (isDevOrBuild) {
   } else if (process.platform === "linux" || process.platform === "win32") {
     runNodeScriptOrExit([syncScript, "--platform", process.platform, "--check"]);
     if (!skipApplyRuntimeLibs) {
-      if (tauriSubcommand === "dev") {
+      if (isDev) {
         runNodeScriptOrExit([
           applyScript,
           "--platform",
@@ -84,7 +88,7 @@ if (isDevOrBuild) {
           "--profile",
           "debug",
         ]);
-      } else if (tauriSubcommand === "build") {
+      } else if (isBuild) {
         const profile = tauriArgs.includes("--debug") ? "debug" : "release";
         runNodeScriptOrExit([
           applyScript,
@@ -138,7 +142,18 @@ function prependEnvPath(envKey, extraPaths) {
   }
 }
 
-if (isDev && existsSync(runtimeLibsDir)) {
+if (
+  process.platform === "linux" &&
+  (isDev || isBundling) &&
+  existsSync(runtimeLibsDir)
+) {
+  const extra = isDev ? [runtimeLibsDir] : [];
+  if (existsSync(mpvRuntimeLibsDir)) {
+    extra.push(mpvRuntimeLibsDir);
+  }
+  // linuxdeploy resolves linked libraries through the loader on the build host.
+  prependEnvPath("LD_LIBRARY_PATH", extra);
+} else if (isDev && existsSync(runtimeLibsDir)) {
   if (process.platform === "darwin") {
     const extra = [runtimeLibsDir];
     if (existsSync(mpvRuntimeLibsDir)) {
@@ -168,12 +183,6 @@ if (isDev && existsSync(runtimeLibsDir)) {
         ? `${dedupedIcdList}${delimiter}${vkIcdFilenames}`
         : dedupedIcdList;
     }
-  } else if (process.platform === "linux") {
-    const extra = [runtimeLibsDir];
-    if (existsSync(mpvRuntimeLibsDir)) {
-      extra.push(mpvRuntimeLibsDir);
-    }
-    prependEnvPath("LD_LIBRARY_PATH", extra);
   } else if (process.platform === "win32") {
     const extra = [runtimeLibsDir];
     if (existsSync(mpvRuntimeLibsDir)) {

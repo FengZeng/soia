@@ -23,6 +23,7 @@ runs:
           curl \
           wget \
           file \
+          xz-utils \
           libssl-dev \
           libglib2.0-dev \
           libgtk-3-dev \
