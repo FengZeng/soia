@@ -404,8 +404,13 @@ impl CastingService {
             return Ok(None);
         }
         operations.latest_status_poll = poll;
-        if !self.apply_status(session_id, status?) {
+        let status = status?;
+        let renew_lease = keeps_media_lease_alive(&status);
+        if !self.apply_status(session_id, status) {
             return Ok(None);
+        }
+        if renew_lease {
+            crate::media_gateway::renew_cast_media_session(session_id);
         }
         let playback_revision = self.playback_control_revision.load(Ordering::Acquire);
         Ok(Some((self.current_snapshot(), playback_revision)))
@@ -591,6 +596,17 @@ impl CastingService {
     }
 }
 
+fn keeps_media_lease_alive(status: &CastReceiverStatus) -> bool {
+    use super::DlnaMediaStatus;
+    matches!(status.phase, CastPhaseDto::Playing | CastPhaseDto::Buffering | CastPhaseDto::Paused)
+        && !status.media_replaced
+        && !status.ended_naturally
+        && matches!(
+            status.dlna_media_status,
+            DlnaMediaStatus::CurrentMedia | DlnaMediaStatus::Unconfirmed | DlnaMediaStatus::PositionUnavailable
+        )
+}
+
 fn empty_status(phase: CastPhaseDto) -> CastReceiverStatus {
     CastReceiverStatus {
         phase,
@@ -688,6 +704,25 @@ mod tests {
             dlna_media_status: Default::default(),
             observed_at: None,
         }
+    }
+
+    #[test]
+    fn only_live_receiver_states_keep_the_media_lease_alive() {
+        for phase in [CastPhaseDto::Playing, CastPhaseDto::Buffering, CastPhaseDto::Paused] {
+            let mut sample = receiver_status(phase, 10.0);
+            assert!(keeps_media_lease_alive(&sample));
+            sample.media_replaced = true;
+            assert!(!keeps_media_lease_alive(&sample));
+            sample.media_replaced = false;
+            sample.ended_naturally = true;
+            assert!(!keeps_media_lease_alive(&sample));
+        }
+        for phase in [CastPhaseDto::Stopped, CastPhaseDto::Disconnected, CastPhaseDto::Error] {
+            assert!(!keeps_media_lease_alive(&receiver_status(phase, 10.0)));
+        }
+        let mut sample = receiver_status(CastPhaseDto::Playing, 10.0);
+        sample.dlna_media_status = crate::casting::DlnaMediaStatus::TransportError;
+        assert!(!keeps_media_lease_alive(&sample));
     }
 
     impl CastProtocolAdapter for FakeAdapter {

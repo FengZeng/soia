@@ -76,7 +76,7 @@ async fn handle_smb_stream_source(
     let total_size = match backend.reader.file_size().await {
         Ok(Some(size)) => size,
         Ok(None) => {
-            write_status(stream, 502, "Bad Gateway", b"SMB file size unavailable").await?;
+            write_status(stream, method, 502, "Bad Gateway", b"SMB file size unavailable").await?;
             return Ok(());
         }
         Err(error) => {

@@ -7,7 +7,7 @@ use super::backends::{
 use super::http::parse_http_url;
 use super::lease::{CastMediaLease, CastMediaLeaseRegistry};
 use super::listener::start_lan_listener;
-use super::registry::{media_source_registry, register_media_source, remove_media_sources};
+use super::registry::{register_cast_media_source, remove_media_sources, with_media_sources};
 use super::smb::smb_media_origin;
 use super::{
     create_ffmpeg_avio_input, new_download_speed_meter, HttpSourceOptions, MediaSourceBackend,
@@ -180,7 +180,7 @@ where
         public_base_url: format!("http://{local_ip}:{port}"),
         lease_token: uuid::Uuid::new_v4().to_string(),
     };
-    let source_id = register_media_source(create_backend(endpoint.clone()))
+    let source_id = register_cast_media_source(create_backend(endpoint.clone()))
         .ok_or_else(|| "failed to register cast media source".to_string())?;
     let lease = CastMediaLease::new_with_token(
         endpoint.lease_token,
@@ -190,15 +190,23 @@ where
         CAST_MEDIA_LEASE_TTL,
     );
     let media_path = lease.media_path();
-    if let Err(error) = cast_media_leases()
+    let registration = cast_media_leases()
         .lock()
-        .map_err(|error| error.to_string())?
-        .insert(lease)
-    {
+        .map_err(|error| error.to_string())
+        .and_then(|mut leases| leases.insert(lease));
+    if let Err(error) = registration {
         remove_media_sources(vec![source_id]);
         return Err(error);
     }
     Ok(format!("{}{media_path}", endpoint.public_base_url))
+}
+
+/// Only Core can confirm that the receiver is still playing or holding this session.
+/// A single GET can span the original deadline, and a paused renderer may make no requests.
+pub(crate) fn renew_cast_media_session(session_id: &str) {
+    if let Ok(mut leases) = cast_media_leases().lock() {
+        leases.renew_session(session_id, Instant::now());
+    }
 }
 
 /// Revokes every LAN URL and source backend belonging to a cast session.
@@ -213,10 +221,11 @@ pub(crate) fn revoke_cast_media_session(session_id: &str) {
 /// Observes completed byte delivery for the active lease's primary local MP4 source.
 /// The token changes when a new GET begins and can be checked against later observations.
 pub(crate) fn cast_local_file_tail_delivery(session_id: &str) -> Option<u64> {
+    let source_id = cast_media_leases().lock().ok()?.active_primary_source(session_id)?.to_owned();
+    let backend = with_media_sources(|sources| sources.get(&source_id))?;
+    let delivery = backend.local_file_tail_delivery()?;
     let leases = cast_media_leases().lock().ok()?;
-    let source_id = leases.active_primary_source(session_id)?;
-    let backend = media_source_registry().lock().ok()?.get(source_id)?;
-    backend.local_file_tail_delivery()
+    (leases.active_primary_source(session_id)? == source_id).then_some(delivery)
 }
 
 fn release_cast_media_leases(leases: impl IntoIterator<Item = CastMediaLease>) {

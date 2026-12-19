@@ -182,6 +182,8 @@ struct CastConnection<Stream = TlsStream<TcpStream>> {
     transport_id: Option<String>,
     media_channel_open: bool,
     media_session_id: Option<u64>,
+    // Neither session seen during a takeover can identify a new LOAD on this transport.
+    replaced_session_ids: Option<[u64; 2]>,
     receiver_stop_revision: u64,
     receiver_stopped_media: Option<u64>,
     last_status: CastReceiverStatus,
@@ -217,6 +219,7 @@ impl<Stream: AsyncRead + AsyncWrite + Unpin> CastConnection<Stream> {
             transport_id: None,
             media_channel_open: false,
             media_session_id: None,
+            replaced_session_ids: None,
             receiver_stop_revision: 0,
             receiver_stopped_media: None,
             last_status: empty_status(CastPhaseDto::Connecting),
@@ -329,9 +332,7 @@ impl<Stream: AsyncRead + AsyncWrite + Unpin> CastConnection<Stream> {
             return Ok(None);
         }
         if !same_transport {
-            self.media_session_id = None;
-            self.receiver_stopped_media = None;
-            self.last_status.ended_naturally = false;
+            self.clear_media_channel();
         }
         self.transport_id = Some(transport_id);
         self.media_channel_open = true;
@@ -347,13 +348,15 @@ impl<Stream: AsyncRead + AsyncWrite + Unpin> CastConnection<Stream> {
 
     fn load_still_current(&self, guard: CastLoadGuard<'_>, stop_revision: u64) -> bool {
         guard.can_begin_receiver_load() && (!guard.is_automatic()
-            || (self.receiver_stopped_media.is_none() && self.receiver_stop_revision == stop_revision))
+            || (!self.last_status.media_replaced && self.receiver_stopped_media.is_none()
+                && self.receiver_stop_revision == stop_revision))
     }
 
     fn clear_media_channel(&mut self) {
         self.transport_id = None;
         self.media_channel_open = false;
         self.media_session_id = None;
+        self.replaced_session_ids = None;
         self.receiver_stopped_media = None;
         self.last_status.ended_naturally = false;
     }
@@ -394,6 +397,11 @@ impl<Stream: AsyncRead + AsyncWrite + Unpin> CastConnection<Stream> {
     }
 
     async fn command(&mut self, command: CastProtocolCommand) -> Result<CastReceiverStatus, String> {
+        // A queued control may race local restoration. Leave the other sender alone
+        // and let Core finish the original session as a normal stop.
+        if self.last_status.media_replaced {
+            return Ok(self.last_status.clone());
+        }
         match command {
             CastProtocolCommand::SetVolume { volume } => {
                 if !volume.is_finite() || !(0.0..=100.0).contains(&volume) {
@@ -423,6 +431,9 @@ impl<Stream: AsyncRead + AsyncWrite + Unpin> CastConnection<Stream> {
     }
 
     async fn status(&mut self) -> Result<CastReceiverStatus, String> {
+        if self.last_status.media_replaced {
+            return Ok(self.last_status.clone());
+        }
         if !self.media_channel_open {
             if self.transport_id.is_some() && self.last_status.phase == CastPhaseDto::Stopped {
                 let mut status = self.last_status.clone();
@@ -526,6 +537,7 @@ impl<Stream: AsyncRead + AsyncWrite + Unpin> CastConnection<Stream> {
         let correlated = response.get("requestId").and_then(Value::as_u64) == Some(request_id);
         if is_load {
             self.receiver_stopped_media = None;
+            self.replaced_session_ids = None;
         } else if is_stop || (status.phase == CastPhaseDto::Stopped && receiver_reports_stop(&response)) {
             self.record_receiver_stop(replied_media);
         } else if is_active && (correlated || !is_status_poll) {
@@ -539,14 +551,17 @@ impl<Stream: AsyncRead + AsyncWrite + Unpin> CastConnection<Stream> {
             status.ended_naturally = false;
             status.seekable = false;
         }
-        if is_stop {
+        if is_stop || status.media_replaced {
             status.ended_naturally = false;
-            self.media_session_id = None;
-        } else {
-            let has_no_media = response.pointer("/status/0").is_none();
-            if is_load || reported_media_session_id.is_some() || (has_no_media && !status.ended_naturally) {
-                self.media_session_id = reported_media_session_id;
+            if status.media_replaced {
+                self.replaced_session_ids = self.media_session_id.zip(reported_media_session_id)
+                    .map(|(original, replacement)| [original, replacement]);
             }
+            self.media_session_id = None;
+        } else if is_load || reported_media_session_id.is_some() {
+            // An empty command or poll reply stops the timeline but cannot release the
+            // session identity needed to detect a different sender on the next reply.
+            self.media_session_id = reported_media_session_id;
         }
         self.last_status = status.clone();
         Ok(status)
@@ -663,7 +678,13 @@ impl<Stream: AsyncRead + AsyncWrite + Unpin> CastConnection<Stream> {
             if namespace == MEDIA_NAMESPACE && payload.get("type").and_then(Value::as_str) == Some("MEDIA_STATUS")
             {
                 let matches = match purpose {
-                    CastResponsePurpose::Load(content_id) => legacy_media_reply_matches(&payload, self.media_session_id, Some(content_id)),
+                    CastResponsePurpose::Load(content_id) => {
+                        let known_ids = match &self.replaced_session_ids {
+                            Some(ids) => ids.as_slice(),
+                            None => self.media_session_id.as_slice(),
+                        };
+                        legacy_load_reply_matches(&payload, content_id, known_ids)
+                    }
                     // A retired channel can still have a reply to the previous status request
                     // in flight. A request-ID-less status can veto a load on that channel.
                     CastResponsePurpose::AutoplayMediaCheck { mut expected, require_request_id } => {
@@ -672,7 +693,7 @@ impl<Stream: AsyncRead + AsyncWrite + Unpin> CastConnection<Stream> {
                         }
                         expected.conflicts(&payload) || (!require_request_id && expected.accepts_legacy(&payload))
                     }
-                    _ => legacy_media_reply_matches(&payload, self.media_session_id, None),
+                    _ => legacy_media_reply_matches(&payload, self.media_session_id),
                 };
                 if matches {
                     log::debug!("Chromecast media status did not include requestId; accepting sequential response");
@@ -861,24 +882,20 @@ fn response_matches_request(payload: &Value, request_id: u64, namespace: &str) -
     }
 }
 
-fn legacy_media_reply_matches(
-    payload: &Value,
-    media_session_id: Option<u64>,
-    load_content_id: Option<&str>,
-) -> bool {
-    let Some(media) = payload.pointer("/status/0") else { return load_content_id.is_none(); };
-    let is_finished = media.get("idleReason").and_then(Value::as_str) == Some("FINISHED");
-    // A reply without a request ID may be a delayed notification. Prefer the requested
-    // content on LOAD and the known media session on other requests.
-    if let Some(content_id) = load_content_id {
-        return match media.pointer("/media/contentId").and_then(Value::as_str) {
-            Some(reported_content_id) => reported_content_id == content_id,
-            None => {
-                matches!(media.get("playerState").and_then(Value::as_str), Some("PLAYING" | "BUFFERING" | "PAUSED"))
-                    && media.get("mediaSessionId").and_then(Value::as_u64).is_some_and(|reported| Some(reported) != media_session_id)
-            }
-        };
+fn legacy_load_reply_matches(payload: &Value, content_id: &str, known_ids: &[u64]) -> bool {
+    let Some(media) = payload.pointer("/status/0") else { return false; };
+    if let Some(reported_content_id) = media.pointer("/media/contentId").and_then(Value::as_str) {
+        return reported_content_id == content_id;
     }
+    // Without requestId or contentId only a new, active session distinguishes a LOAD
+    // acknowledgement from a delayed status for a previously observed session.
+    matches!(media.get("playerState").and_then(Value::as_str), Some("PLAYING" | "BUFFERING" | "PAUSED"))
+        && media.get("mediaSessionId").and_then(Value::as_u64).is_some_and(|id| !known_ids.contains(&id))
+}
+
+fn legacy_media_reply_matches(payload: &Value, media_session_id: Option<u64>) -> bool {
+    let Some(media) = payload.pointer("/status/0") else { return true; };
+    let is_finished = media.get("idleReason").and_then(Value::as_str) == Some("FINISHED");
     match (media_session_id, media.get("mediaSessionId").and_then(Value::as_u64)) {
         (Some(active), Some(reported)) => active == reported,
         (None, Some(_)) => !is_finished,
@@ -1001,15 +1018,17 @@ fn receiver_status_after_reply(
 ) -> Result<CastReceiverStatus, String> {
     let media = payload.pointer("/status/0");
     let reported_session_id = media.and_then(|media| media.get("mediaSessionId")).and_then(Value::as_u64);
-    if media_session_id.zip(reported_session_id).is_some_and(|(active, reported)| active != reported) {
-        let fallback = CastReceiverStatus {
+    if previous_status.media_replaced
+        || media_session_id.zip(reported_session_id).is_some_and(|(active, reported)| active != reported)
+    {
+        // The new sender's timeline must never replace the last confirmed local
+        // position or duration. Only an explicit LOAD establishes a new timeline.
+        return Ok(CastReceiverStatus {
             volume: previous_status.volume,
             muted: previous_status.muted,
-            ..empty_status(CastPhaseDto::Loading)
-        };
-        let mut parsed = receiver_status_from_media(payload, &fallback)?;
-        parsed.ended_naturally = false;
-        return Ok(parsed);
+            media_replaced: true,
+            ..empty_status(CastPhaseDto::Stopped)
+        });
     }
     let parsed = receiver_status_from_media(payload, previous_status)?;
     if !previous_status.ended_naturally {
@@ -1319,7 +1338,7 @@ mod tests {
     }
 
     #[test]
-    fn confirmed_active_playback_allows_a_later_finish_after_explicit_stop() {
+    fn only_replaying_the_same_media_can_finish_after_explicit_stop() {
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
             for active_media in [3, 4] {
                 let (mut sender, mut receiver) = mock_playing_cast();
@@ -1330,6 +1349,9 @@ mod tests {
                         json!({"mediaSessionId": active_media, "playerState": "PLAYING", "currentTime": 2}),
                         json!({"mediaSessionId": active_media, "playerState": "IDLE", "idleReason": "FINISHED"}),
                     ] {
+                        if active_media != 3 && media["idleReason"] == "FINISHED" {
+                            break;
+                        }
                         let request = expect_request(&mut receiver, &mut buffer, "media-old", "GET_STATUS").await;
                         let status = from_receiver("media-old", MEDIA_NAMESPACE, json!({
                             "type": "MEDIA_STATUS", "requestId": request["requestId"], "status": [media],
@@ -1340,9 +1362,17 @@ mod tests {
                 let sender_requests = async {
                     assert!(!sender.status().await.unwrap().ended_naturally);
                     assert_eq!(sender.receiver_stopped_media, Some(3));
-                    assert_eq!(sender.status().await.unwrap().phase, CastPhaseDto::Playing);
-                    assert!(sender.receiver_stopped_media.is_none());
-                    assert!(sender.status().await.unwrap().ended_naturally);
+                    let resumed = sender.status().await.unwrap();
+                    if active_media == 3 {
+                        assert_eq!(resumed.phase, CastPhaseDto::Playing);
+                        assert!(sender.receiver_stopped_media.is_none());
+                        assert!(sender.status().await.unwrap().ended_naturally);
+                    } else {
+                        assert!(resumed.media_replaced);
+                        assert_eq!(resumed.phase, CastPhaseDto::Stopped);
+                        assert_eq!(resumed.position, None);
+                        assert!(!sender.status().await.unwrap().ended_naturally);
+                    }
                 };
                 time::timeout(Duration::from_secs(2), async { tokio::join!(emulate_receiver, sender_requests); }).await.unwrap();
             }
@@ -1681,6 +1711,149 @@ mod tests {
     }
 
     #[test]
+    fn replacement_media_cannot_overwrite_the_local_timeline_or_signal_eof() {
+        use crate::core::{playback_service::PlaybackService, state::PlaybackSnapshot};
+        use crate::protocol::CastSnapshotDto;
+
+        let current = CastReceiverStatus {
+            position: Some(900.0), duration: Some(3600.0), ..empty_status(CastPhaseDto::Playing)
+        };
+        for (phase, position) in [("PLAYING", 0), ("PAUSED", 12), ("BUFFERING", 20)] {
+            let poll = json!({"status": [{
+                "mediaSessionId": 4, "playerState": phase, "currentTime": position, "media": {"duration": 32},
+            }]});
+            let replacement = receiver_status_after_reply(&poll, &current, Some(3), false).unwrap();
+            let finished = json!({"status": [{
+                "mediaSessionId": 4, "playerState": "IDLE", "idleReason": "FINISHED", "currentTime": 32,
+            }]});
+            let next = receiver_status_after_reply(&finished, &replacement, Some(4), false).unwrap();
+            for sample in [replacement, next] {
+                assert!(sample.media_replaced);
+                assert_eq!(sample.phase, CastPhaseDto::Stopped);
+                assert_eq!((sample.position, sample.duration), (None, None));
+                assert!(!sample.seekable && !sample.ended_naturally);
+                let mut local = PlaybackSnapshot {
+                    position: 900.0, duration: 3600.0, is_playing: true, ..Default::default()
+                };
+                let snapshot = CastSnapshotDto {
+                    phase: sample.phase, position: sample.position.unwrap_or_default(),
+                    duration: sample.duration.unwrap_or_default(), ..Default::default()
+                };
+                PlaybackService::apply_cast_presentation(&mut local, &snapshot, sample.position, false);
+                assert!(!local.is_playing);
+                assert_eq!((local.position, local.duration), (900.0, 3600.0));
+                assert_eq!(PlaybackService::cast_timeline_position(&snapshot, sample.position), None);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn takeover_after_empty_pause_reply_cannot_adopt_a_different_media_session() {
+        for (reported_id, position, duration) in [(3, 901, 3600), (4, 0, 32)] {
+            let (mut sender, mut receiver) = mock_playing_cast();
+            sender.last_status.position = Some(900.0);
+            sender.last_status.duration = Some(3600.0);
+            let emulate_receiver = async {
+                let mut buffer = Vec::new();
+                let pause = expect_request(&mut receiver, &mut buffer, "media-old", "PAUSE").await;
+                assert_eq!(pause["mediaSessionId"], 3);
+                let empty = from_receiver("media-old", MEDIA_NAMESPACE, json!({
+                    "type": "MEDIA_STATUS", "requestId": pause["requestId"], "status": [],
+                }));
+                write_cast_message(&mut receiver, &empty).await.unwrap();
+                let poll = expect_request(&mut receiver, &mut buffer, "media-old", "GET_STATUS").await;
+                let playing = from_receiver("media-old", MEDIA_NAMESPACE, json!({
+                    "type": "MEDIA_STATUS", "requestId": poll["requestId"],
+                    "status": [{"mediaSessionId": reported_id, "playerState": "PLAYING",
+                        "currentTime": position, "media": {"duration": duration}}],
+                }));
+                write_cast_message(&mut receiver, &playing).await.unwrap();
+            };
+            let sender_requests = async {
+                let empty = sender.command(CastProtocolCommand::Pause).await.unwrap();
+                assert_eq!(empty.phase, CastPhaseDto::Stopped);
+                assert_eq!((empty.position, empty.duration), (Some(900.0), Some(3600.0)));
+                assert!(!empty.ended_naturally);
+
+                let status = sender.status().await.unwrap();
+                if reported_id == 3 {
+                    assert!(!status.media_replaced);
+                    assert_eq!(status.phase, CastPhaseDto::Playing);
+                    assert_eq!((status.position, status.duration), (Some(901.0), Some(3600.0)));
+                } else {
+                    assert!(status.media_replaced);
+                    assert_eq!(status.phase, CastPhaseDto::Stopped);
+                    assert_eq!((status.position, status.duration), (None, None));
+                    assert!(!status.ended_naturally);
+                    assert!(sender.command(CastProtocolCommand::Stop).await.unwrap().media_replaced);
+                }
+            };
+            time::timeout(Duration::from_secs(2), async { tokio::join!(emulate_receiver, sender_requests); }).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn takeover_ignores_queued_controls_and_autoplay_until_an_explicit_load() {
+        assert_load_after_takeover("media-old", 5, true).await;
+    }
+
+    #[tokio::test]
+    async fn takeover_allows_legacy_load_with_a_new_session_or_a_different_transport() {
+        assert_load_after_takeover("media-old", 5, false).await;
+        assert_load_after_takeover("media-new", 4, false).await;
+    }
+
+    async fn assert_load_after_takeover(transport_id: &str, loaded_id: u64, include_request_id: bool) {
+        let (mut sender, mut receiver) = mock_playing_cast();
+        let emulate_receiver = async {
+            let mut buffer = Vec::new();
+            let poll = expect_request(&mut receiver, &mut buffer, "media-old", "GET_STATUS").await;
+            let replacement = from_receiver("media-old", MEDIA_NAMESPACE, json!({
+                "type": "MEDIA_STATUS", "requestId": poll["requestId"],
+                "status": [{"mediaSessionId": 4, "playerState": "PLAYING", "currentTime": 12}],
+            }));
+            write_cast_message(&mut receiver, &replacement).await.unwrap();
+
+            // The next outbound request must belong to the explicit LOAD.
+            expect_request(&mut receiver, &mut buffer, RECEIVER_ID, "CONNECT").await;
+            let status = expect_request(&mut receiver, &mut buffer, RECEIVER_ID, "GET_STATUS").await;
+            write_cast_message(&mut receiver, &receiver_application_reply(&status, transport_id)).await.unwrap();
+            expect_request(&mut receiver, &mut buffer, transport_id, "CONNECT").await;
+            let load = expect_request(&mut receiver, &mut buffer, transport_id, "LOAD").await;
+            // Neither the other sender's session nor our old session can acknowledge this LOAD.
+            for id in [4, 3] {
+                let delayed = from_receiver("media-old", MEDIA_NAMESPACE, json!({
+                    "type": "MEDIA_STATUS",
+                    "status": [{"mediaSessionId": id, "playerState": "PLAYING", "currentTime": 15}],
+                }));
+                write_cast_message(&mut receiver, &delayed).await.unwrap();
+            }
+            let mut playing = json!({
+                "type": "MEDIA_STATUS",
+                "status": [{"mediaSessionId": loaded_id, "playerState": "PLAYING", "currentTime": 7}],
+            });
+            if include_request_id {
+                playing["requestId"] = load["requestId"].clone();
+            }
+            write_cast_message(&mut receiver, &from_receiver(transport_id, MEDIA_NAMESPACE, playing)).await.unwrap();
+        };
+        let sender_requests = async {
+            assert!(sender.status().await.unwrap().media_replaced);
+            assert_eq!(sender.media_session_id, None);
+            assert!(sender.command(CastProtocolCommand::Stop).await.unwrap().media_replaced);
+            assert!(sender.status().await.unwrap().media_replaced);
+            assert!(sender.load(&next_media(), CastLoadGuard::new(true, &|| true)).await.unwrap().is_none());
+            let loaded = sender.load(&next_media(), CastLoadGuard::UNGUARDED).await.unwrap().unwrap();
+            assert!(!loaded.media_replaced);
+            assert_eq!(loaded.phase, CastPhaseDto::Playing);
+            assert_eq!(loaded.position, Some(7.0));
+            assert_eq!(sender.media_session_id, Some(loaded_id));
+            assert!(sender.replaced_session_ids.is_none());
+        };
+        time::timeout(Duration::from_secs(2), async { tokio::join!(emulate_receiver, sender_requests); }).await.unwrap();
+    }
+
+    #[test]
     fn retains_finished_notification_for_the_current_media_when_poll_is_empty() {
         let playing = empty_status(CastPhaseDto::Playing);
         let finished = json!({
@@ -1745,14 +1918,15 @@ mod tests {
             "type": "MEDIA_STATUS",
             "status": [{"mediaSessionId": 3, "playerState": "IDLE", "idleReason": "FINISHED", "media": {"contentId": "first"}}],
         });
-        assert!(legacy_media_reply_matches(&reply, Some(3), None));
-        assert!(!legacy_media_reply_matches(&reply, Some(4), None));
-        assert!(!legacy_media_reply_matches(&reply, Some(3), Some("next")));
-        assert!(legacy_media_reply_matches(&reply, None, Some("first")));
+        assert!(legacy_media_reply_matches(&reply, Some(3)));
+        assert!(!legacy_media_reply_matches(&reply, Some(4)));
+        assert!(!legacy_load_reply_matches(&reply, "next", &[3]));
+        assert!(legacy_load_reply_matches(&reply, "first", &[3, 4]));
 
         reply["status"][0] = json!({"mediaSessionId": 3, "playerState": "PLAYING"});
-        assert!(!legacy_media_reply_matches(&reply, Some(4), None));
-        assert!(legacy_media_reply_matches(&reply, None, Some("next")));
+        assert!(!legacy_media_reply_matches(&reply, Some(4)));
+        assert!(!legacy_load_reply_matches(&reply, "next", &[3, 4]));
+        assert!(legacy_load_reply_matches(&reply, "next", &[]));
     }
 
     #[test]

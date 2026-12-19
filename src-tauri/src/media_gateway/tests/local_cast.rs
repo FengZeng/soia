@@ -1,7 +1,7 @@
 use super::backends::{HttpMediaSourceBackend, LocalFileMediaSourceBackend};
 use super::cast::cast_media_leases;
 use super::lease::{CastMediaLease, ResourceRegistration};
-use super::registry::{media_source_registry, register_media_source};
+use super::registry::{media_source_registry, register_cast_media_source};
 use super::router::handle_lan_connection_with_context;
 use super::{cast_local_file_tail_delivery, revoke_cast_media_session, HttpSourceOptions};
 use std::fs;
@@ -31,7 +31,7 @@ impl LocalCastFixture {
         let file = directory.join("fixture.mp4");
         fs::write(&file, contents).unwrap();
         let backend = LocalFileMediaSourceBackend::new(&file).unwrap();
-        let source_id = register_media_source(Arc::new(backend)).unwrap();
+        let source_id = register_cast_media_source(Arc::new(backend)).unwrap();
         let lease = CastMediaLease::new(
             uuid::Uuid::new_v4().to_string(), source_id, RECEIVER_IP, Duration::from_secs(60),
         );
@@ -178,7 +178,7 @@ async fn cast_tail_delivery_only_uses_the_active_lease_primary() {
     let http = HttpMediaSourceBackend::new(
         "https://media.example/primary.mp4".parse().unwrap(), HttpSourceOptions::default(),
     );
-    let source_id = register_media_source(Arc::new(http)).unwrap();
+    let source_id = register_cast_media_source(Arc::new(http)).unwrap();
     let lease = CastMediaLease::new(
         uuid::Uuid::new_v4().to_string(), source_id, RECEIVER_IP, Duration::from_secs(60),
     );

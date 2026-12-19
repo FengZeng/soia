@@ -3,7 +3,7 @@
 use super::backends::{HttpMediaSourceBackend, SmbMediaSourceBackend};
 use super::http::{is_https_url, parse_http_url, redact_url};
 use super::listener::LOOPBACK_MEDIA_BASE_URL;
-use super::registry::{media_source_registry, register_media_source, MediaSourceRegistry};
+use super::registry::{register_media_source, with_media_sources, MediaSourceRegistry};
 use super::smb::smb_media_origin;
 use super::{HttpSourceOptions, MediaSourceBackend};
 use log::{debug, info};
@@ -49,8 +49,7 @@ pub(crate) fn create_loopback_http_media_url_with_options(
 pub(crate) fn create_loopback_smb_media_url(open_url: &str) -> Option<String> {
     let origin = smb_media_origin(open_url)?;
     let base = LOOPBACK_MEDIA_BASE_URL.get()?;
-    let mut registry = media_source_registry().lock().ok()?;
-    let token = register_loopback_smb_source(&mut registry, origin, open_url);
+    let token = with_media_sources(|registry| register_loopback_smb_source(registry, origin, open_url))?;
     Some(format!("{base}/stream/{token}"))
 }
 
@@ -58,21 +57,20 @@ fn register_loopback_smb_source(
     registry: &mut MediaSourceRegistry,
     origin: String,
     open_url: &str,
-) -> String {
+) -> Option<String> {
     let matching_token = registry.find_token_matching(|backend| {
         backend.matches_loopback_smb_source(&origin, open_url)
     });
     if let Some(token) = matching_token {
         debug!("media gateway: reused SMB backend url={}", redact_url(&origin));
-        return token;
+        return Some(token);
     }
     info!("media gateway: rewrote SMB stream url={}", redact_url(&origin));
     let token = uuid::Uuid::now_v7().to_string();
     registry.insert(
         token.clone(),
         Arc::new(SmbMediaSourceBackend::new(origin, open_url.to_string(), true)),
-    );
-    token
+    ).then_some(token)
 }
 
 pub(crate) fn is_loopback_media_url(url: &str) -> bool {
@@ -122,12 +120,12 @@ mod tests {
         ] {
             let safe_origin = smb_media_origin(open_url).unwrap();
             assert_eq!(safe_origin, origin);
-            let token = register_loopback_smb_source(&mut registry, safe_origin.clone(), open_url);
+            let token = register_loopback_smb_source(&mut registry, safe_origin.clone(), open_url).unwrap();
             assert_ne!(token, "cast-token");
             assert!(tokens.insert(token.clone()));
             assert_eq!(registry.get(&token).unwrap().origin(), origin);
             assert_eq!(
-                register_loopback_smb_source(&mut registry, safe_origin, open_url),
+                register_loopback_smb_source(&mut registry, safe_origin, open_url).unwrap(),
                 token,
             );
         }

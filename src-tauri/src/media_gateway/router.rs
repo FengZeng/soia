@@ -2,8 +2,8 @@
 use super::backends::HttpMediaSourceBackend;
 use super::cast::{cast_media_leases, cleanup_expired_cast_media_leases};
 use super::http::{parse_http_url, redact_url};
-use super::registry::media_source_registry;
-use super::wire::{parse_request, read_request_header, write_status, RequestHeaderRead};
+use super::registry::with_media_sources;
+use super::wire::{read_media_request, write_status};
 use super::{HttpSourceOptions, MediaSourceBackend};
 use log::debug;
 use percent_encoding::percent_decode_str;
@@ -24,7 +24,7 @@ pub(super) fn lookup_media_source(target: &str) -> Option<Arc<dyn MediaSourceBac
     if token.is_empty() {
         return None;
     }
-    media_source_registry().lock().ok()?.get(token)
+    with_media_sources(|sources| sources.get_loopback(token))
 }
 
 pub(super) async fn handle_lan_connection(
@@ -41,50 +41,39 @@ pub(super) async fn handle_lan_connection_with_context(
     app_handle: Option<&AppHandle>,
 ) -> Result<(), String> {
     cleanup_expired_cast_media_leases();
-    let request_bytes = match read_request_header(&mut stream).await? {
-        RequestHeaderRead::Empty => return Ok(()),
-        RequestHeaderRead::Complete(bytes) => bytes,
-        RequestHeaderRead::TooLarge => {
-            write_status(&mut stream, 431, "Request Header Fields Too Large", b"request header too large").await?;
-            return Ok(());
-        }
-        RequestHeaderRead::Incomplete => {
-            write_status(&mut stream, 400, "Bad Request", b"incomplete request header").await?;
-            return Ok(());
-        }
-    };
-    let request = String::from_utf8_lossy(&request_bytes);
-    let (method, target, range) = parse_request(&request)?;
-    if method != "GET" && method != "HEAD" {
-        write_status(&mut stream, 405, "Method Not Allowed", b"method not allowed").await?;
+    let Some((method, target, range)) = read_media_request(&mut stream).await? else {
         return Ok(());
-    }
+    };
     let Some(route) = parse_cast_media_route(&target) else {
-        write_status(&mut stream, 404, "Not Found", b"cast media not found").await?;
+        write_status(&mut stream, &method, 404, "Not Found", b"cast media not found").await?;
         return Ok(());
     };
-    let source_id = cast_media_leases()
+    let authorized = cast_media_leases()
         .lock()
         .ok()
         .and_then(|mut leases| {
             let lease = leases.authorize(route.lease_token, client_ip)?;
-            match route.source_id {
-                Some(source_id) if lease.contains_source(source_id) => Some(source_id.to_string()),
-                Some(_) => None,
-                None => Some(lease.source_id.clone()),
-            }
+            let source_id = match route.source_id {
+                Some(source_id) if lease.contains_source(source_id) => source_id,
+                Some(_) => return None,
+                None => &lease.source_id,
+            };
+            Some((source_id.to_owned(), lease.subscribe_revocation()))
         });
-    let Some(source_id) = source_id else {
-        write_status(&mut stream, 404, "Not Found", b"cast media not found").await?;
+    let Some((source_id, mut revoked)) = authorized else {
+        write_status(&mut stream, &method, 404, "Not Found", b"cast media not found").await?;
         return Ok(());
     };
-    let Some(backend) = media_source_registry().lock().ok().and_then(|mut backends| backends.get(&source_id)) else {
-        write_status(&mut stream, 410, "Gone", b"cast media unavailable").await?;
+    let Some(backend) = with_media_sources(|sources| sources.get(&source_id)) else {
+        write_status(&mut stream, &method, 410, "Gone", b"cast media unavailable").await?;
         return Ok(());
     };
-    backend
-        .handle(app_handle, &mut stream, &method, range.as_deref())
-        .await
+    // Removing the token alone cannot stop a transfer that already owns the backend.
+    tokio::select! {
+        biased;
+        _ = revoked.changed() => Ok(()),
+        result = backend.handle(app_handle, &mut stream, &method, range.as_deref()) => result,
+    }
 }
 
 #[cfg(test)]
@@ -123,34 +112,12 @@ pub(super) fn parse_cast_media_route(target: &str) -> Option<CastMediaRoute<'_>>
 }
 
 pub(super) async fn handle_connection(mut stream: TcpStream, app_handle: &AppHandle) -> Result<(), String> {
-    let request_bytes = match read_request_header(&mut stream).await? {
-        RequestHeaderRead::Empty => return Ok(()),
-        RequestHeaderRead::Complete(bytes) => bytes,
-        RequestHeaderRead::TooLarge => {
-            write_status(
-                &mut stream,
-                431,
-                "Request Header Fields Too Large",
-                b"request header too large",
-            )
-            .await?;
-            return Ok(());
-        }
-        RequestHeaderRead::Incomplete => {
-            write_status(&mut stream, 400, "Bad Request", b"incomplete request header").await?;
-            return Ok(());
-        }
+    let Some((method, target, range)) = read_media_request(&mut stream).await? else {
+        return Ok(());
     };
 
-    let request = String::from_utf8_lossy(&request_bytes);
-    let (method, target, range) = parse_request(&request)?;
-    if method != "GET" && method != "HEAD" {
-        write_status(&mut stream, 405, "Method Not Allowed", b"method not allowed").await?;
-        return Ok(());
-    }
-
     let Some(backend) = lookup_media_source(&target) else {
-        write_status(&mut stream, 400, "Bad Request", b"missing stream source").await?;
+        write_status(&mut stream, &method, 400, "Bad Request", b"missing stream source").await?;
         return Ok(());
     };
 

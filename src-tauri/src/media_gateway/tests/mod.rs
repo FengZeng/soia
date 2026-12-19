@@ -1,5 +1,6 @@
 mod blocking_http;
 mod http_hls;
+mod http_responses;
 
 use super::backends::LocalFileMediaSourceBackend;
 use super::cast::{cast_media_leases, cleanup_expired_cast_media_leases};
@@ -18,6 +19,7 @@ use tokio::net::{TcpListener, TcpStream};
 pub(super) struct TestBackend {
     origin: String,
     meter: DownloadSpeedMeterHandle,
+    pub(super) children: Vec<String>,
 }
 
 impl TestBackend {
@@ -25,6 +27,7 @@ impl TestBackend {
         Self {
             origin: origin.to_string(),
             meter: Arc::new(Mutex::new(DownloadSpeedMeter::default())),
+            children: Vec::new(),
         }
     }
 }
@@ -35,6 +38,8 @@ impl MediaSourceBackend for TestBackend {
     fn origin(&self) -> &str { &self.origin }
 
     fn download_speed_meter(&self) -> &DownloadSpeedMeterHandle { &self.meter }
+
+    fn playlist_children(&self) -> Vec<String> { self.children.clone() }
 
     fn handle<'a>(
         &'a self,

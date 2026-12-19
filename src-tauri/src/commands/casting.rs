@@ -284,15 +284,12 @@ pub(crate) fn start_cast_status_poll(app: tauri::AppHandle, session_id: String, 
     let playback_session_id = app.state::<AppState>().playback_state.current().playback_session_id;
     tauri::async_runtime::spawn(async move {
         let state = app.state::<AppState>();
-        let (initial_snapshot, initial_position) = state.casting_service.current_snapshot_with_position();
+        let initial_snapshot = state.casting_service.current_snapshot();
         let is_dlna = initial_snapshot.device.as_ref()
             .is_some_and(|device| device.protocol == CastProtocolDto::Dlna);
         let mut autoplay = CastAutoplay::new(
             &session_id, playback_session_id.as_deref(), cancellation_revision, is_dlna,
         );
-        let mut last_confirmed_position = PlaybackService::cast_timeline_position(&initial_snapshot, initial_position)
-            .unwrap_or_else(|| state.playback_state.current().position)
-            .max(0.0);
         let mut last_control_revision = None;
         let mut consecutive_failures = 0;
         let mut next_poll = Instant::now() + CAST_STATUS_POLL_INTERVAL;
@@ -349,8 +346,9 @@ pub(crate) fn start_cast_status_poll(app: tauri::AppHandle, session_id: String, 
                     }
                     let _playback_command_lock = state.playback_command_lock.lock().await;
                     let current = state.casting_service.current_snapshot();
+                    let playback = state.playback_state.current();
                     if current.session_id.as_deref() != Some(session_id.as_str())
-                        || state.playback_state.current().playback_session_id != playback_session_id
+                        || playback.playback_session_id != playback_session_id
                     {
                         break;
                     }
@@ -363,6 +361,7 @@ pub(crate) fn start_cast_status_poll(app: tauri::AppHandle, session_id: String, 
                         continue;
                     }
                     let device = current.device.as_ref();
+                    let last_confirmed_position = playback.position.max(0.0);
                     let failure = CastErrorDto {
                         code: CastErrorCodeDto::DeviceDisconnected,
                         message: format!(
@@ -425,12 +424,10 @@ pub(crate) fn start_cast_status_poll(app: tauri::AppHandle, session_id: String, 
                 last_control_revision = Some(control_revision);
             }
             emit_cast_snapshot(&app, &snapshot);
-            if let Some(playback_snapshot) = state.playback_service.sync_cast_output(&state) {
-                crate::commands::playback::emit_playback_snapshot(&app, &playback_snapshot);
-            }
-            if let Some(position) = PlaybackService::cast_timeline_position(&snapshot, position) {
-                last_confirmed_position = position.max(0.0);
-            }
+            // Commands also publish confirmed positions between polls. A positionless
+            // stop must preserve the latest one, including a seek back to zero.
+            let Some(playback_snapshot) = state.playback_service.sync_cast_output(&state) else { break; };
+            crate::commands::playback::emit_playback_snapshot(&app, &playback_snapshot);
             if is_dlna {
                 if let Some(deadline) = dlna_end::fast_poll_deadline(&snapshot, &sample, poll_started) {
                     next_poll = deadline;
@@ -461,7 +458,7 @@ pub(crate) fn start_cast_status_poll(app: tauri::AppHandle, session_id: String, 
                     continue;
                 }
             }
-            let Some(position) = plan.restore_position(position, last_confirmed_position) else { continue; };
+            let Some(position) = plan.restore_position(position, &playback_snapshot) else { continue; };
             if let Err(error) = state.casting_service.disconnect().await {
                 log::debug!(
                     "casting: teardown after receiver stopped failed: {}",

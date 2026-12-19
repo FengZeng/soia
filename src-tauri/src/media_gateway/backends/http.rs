@@ -1,29 +1,35 @@
 mod hls;
 
-use self::hls::{rewrite_playlist_for_endpoint, should_rewrite_playlist};
+use self::hls::{playlist_base, rewrite_playlist_for_endpoint};
 use super::MediaSourceBackend;
 use crate::media_gateway::cast::CastMediaEndpoint;
 use crate::media_gateway::http::client::build_client;
 use crate::media_gateway::http::request::{fetch_remote, wait_until_source_available};
-use crate::media_gateway::http::stream::stream_response;
+use crate::media_gateway::http::stream::{read_http_chunk, stream_response};
 use crate::media_gateway::http::{content_type, redact_url};
 use crate::media_gateway::metrics::DownloadSpeedRecorder;
 use crate::media_gateway::wire::{write_response, write_status};
 use crate::media_gateway::{new_download_speed_meter, DownloadSpeedMeterHandle, HttpSourceOptions, HttpUpstream};
 use futures_util::future::BoxFuture;
 use log::{debug, warn};
-use reqwest::header::CONTENT_TYPE;
-use std::time::Instant;
+use reqwest::header::{ACCEPT_RANGES, CONTENT_RANGE, CONTENT_TYPE};
+use reqwest::{Response, StatusCode};
+use std::sync::OnceLock;
+use std::time::Duration;
 use tauri::AppHandle;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use url::Url;
+
+const MAX_ERROR_BODY_BYTES: usize = 8 * 1024;
+const ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(in crate::media_gateway) struct HttpMediaSourceBackend {
     upstream: HttpUpstream,
     pub(in crate::media_gateway) available_at: Option<i64>,
     download_speed_meter: DownloadSpeedMeterHandle,
     cast_endpoint: Option<CastMediaEndpoint>,
+    loopback_playlist: OnceLock<hls::LoopbackPlaylist>,
 }
 
 impl HttpMediaSourceBackend {
@@ -33,6 +39,7 @@ impl HttpMediaSourceBackend {
             available_at: None,
             download_speed_meter: new_download_speed_meter(),
             cast_endpoint: None,
+            loopback_playlist: OnceLock::new(),
         }
     }
 
@@ -59,6 +66,10 @@ impl MediaSourceBackend for HttpMediaSourceBackend {
 
     fn download_speed_meter(&self) -> &DownloadSpeedMeterHandle {
         &self.download_speed_meter
+    }
+
+    fn playlist_children(&self) -> Vec<String> {
+        self.loopback_playlist.get().map_or_else(Vec::new, hls::LoopbackPlaylist::children)
     }
 
     fn handle<'a>(
@@ -90,28 +101,44 @@ async fn handle_http_stream_source(
         let response = fetch_remote(&client, upstream, range).await?;
         Ok::<_, String>((client, response))
     };
-    let (client, response) = match fetched.await {
+    let (client, mut response) = match fetched.await {
         Ok(upstream) => upstream,
         Err(error) => {
             warn!(
                 "media gateway: upstream fetch failed url={} error={error}",
                 redact_url(remote_url)
             );
-            write_status(stream, 502, "Bad Gateway", b"upstream fetch failed").await?;
+            write_status(stream, method, 502, "Bad Gateway", b"upstream fetch failed").await?;
             return Ok(());
         }
     };
     let status = response.status();
     if !status.is_success() {
         let code = status.as_u16();
-        let reason = status.canonical_reason().unwrap_or("Upstream Error").to_string();
-        let content_type = response
-            .headers()
+        let reason = status.canonical_reason().unwrap_or("Upstream Error");
+        // The upstream request is a GET even for HEAD. Do not wait for its error body.
+        let (body, length) = if status.is_informational() || status == StatusCode::NOT_MODIFIED {
+            (Vec::new(), None)
+        } else if method == "HEAD" {
+            (Vec::new(), response.content_length().map(|size| size.min(MAX_ERROR_BODY_BYTES as u64)))
+        } else {
+            let body = read_error_body(&mut response).await;
+            let length = body.len() as u64;
+            (body, Some(length))
+        };
+        let headers = response.headers();
+        let content_type = headers
             .get(CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
-            .unwrap_or("<missing>")
-            .to_string();
-        let body = response.bytes().await.map_err(|error| error.without_url().to_string())?;
+            .unwrap_or("<missing>");
+        let (content_range, accept_ranges) = if status == StatusCode::RANGE_NOT_SATISFIABLE {
+            (
+                headers.get(CONTENT_RANGE).and_then(|value| value.to_str().ok()),
+                headers.get(ACCEPT_RANGES).and_then(|value| value.to_str().ok()),
+            )
+        } else {
+            (None, None)
+        };
         warn!(
             "media gateway: upstream rejected request host={} status={} reason={:?} proxy_configured={} range_requested={} request_headers={:?} response_content_type={:?} response_body_bytes={} response_body_summary={:?}",
             diagnostic_host(remote_url),
@@ -122,48 +149,51 @@ async fn handle_http_stream_source(
             diagnostic_request_header_names(upstream, range),
             content_type,
             body.len(),
-            diagnostic_error_body_summary(&body),
+            if method == "HEAD" { "skipped for HEAD" } else { diagnostic_error_body_summary(&body) },
         );
-        write_status(stream, code, &reason, &body).await?;
-        return Ok(());
+        write_response(
+            stream,
+            code,
+            reason,
+            "text/plain; charset=utf-8",
+            length,
+            content_range,
+            accept_ranges,
+        )
+        .await?;
+        return stream.write_all(&body).await.map_err(|error| error.to_string());
     }
 
-    if should_rewrite_playlist(remote_url, &response) {
-        let playlist_url = response.url().clone();
+    let mut prefix = Vec::new();
+    if let Some(base) = playlist_base(
+        &upstream.url, &mut response, method == "HEAD", &download_speed_recorder, &mut prefix,
+    ).await? {
         let content_type = content_type(&response);
-        let reason = status.canonical_reason().unwrap_or("OK").to_string();
-        let read_started_at = Instant::now();
-        let bytes = response.bytes().await.map_err(|error| error.without_url().to_string())?;
-        download_speed_recorder.record_transfer(
-            bytes.len(),
-            read_started_at,
-            Instant::now(),
-        );
-        let text = String::from_utf8_lossy(&bytes);
-        let body = match rewrite_playlist_for_endpoint(backend, &playlist_url, &text) {
-            Ok(body) => body.into_bytes(),
+        // Never publish a window on HEAD. Neither the length nor the range
+        // support of a rewritten playlist can be inferred from the original.
+        if method == "HEAD" {
+            return write_response(stream, 200, "OK", &content_type, None, None, None).await;
+        }
+        while let Some(chunk) = read_http_chunk(&mut response, &download_speed_recorder).await? {
+            prefix.extend_from_slice(&chunk);
+        }
+        if base.range_total.is_some_and(|total| total != prefix.len() as u64) {
+            return write_status(stream, method, 502, "Bad Gateway", b"invalid HLS range length").await;
+        }
+        let text = String::from_utf8_lossy(&prefix);
+        let playlist = match rewrite_playlist_for_endpoint(backend, &base, &text) {
+            Ok(playlist) => playlist,
             Err(error) => {
                 warn!("media gateway: failed to register HLS child resource: {error}");
-                write_status(stream, 502, "Bad Gateway", b"cast HLS resource unavailable").await?;
+                write_status(stream, method, 502, "Bad Gateway", b"HLS resource unavailable").await?;
                 return Ok(());
             }
         };
-        write_response(
-            stream,
-            status.as_u16(),
-            &reason,
-            &content_type,
-            Some(body.len() as u64),
-            None,
-            None,
-        )
-        .await?;
-        if method != "HEAD" {
-            stream
-                .write_all(&body)
-                .await
-                .map_err(|error| error.to_string())?;
-        }
+        // Only complete representations reach this branch. The upstream byte
+        // offsets no longer describe the rewritten response, including a full 206.
+        write_response(stream, 200, "OK", &content_type, Some(playlist.body.len() as u64), None, None).await?;
+        stream.write_all(playlist.body.as_bytes()).await.map_err(|error| error.to_string())?;
+        playlist.publish();
         return Ok(());
     }
 
@@ -174,9 +204,24 @@ async fn handle_http_stream_source(
         upstream,
         range,
         response,
+        &prefix,
         &download_speed_recorder,
     )
     .await
+}
+
+/// A slow or truncated error page must not prevent relaying the status and range metadata.
+async fn read_error_body(response: &mut Response) -> Vec<u8> {
+    let deadline = tokio::time::Instant::now() + ERROR_BODY_TIMEOUT;
+    let mut body = Vec::new();
+    while body.len() < MAX_ERROR_BODY_BYTES {
+        let Ok(Ok(Some(chunk))) = tokio::time::timeout_at(deadline, response.chunk()).await else {
+            break;
+        };
+        let take = chunk.len().min(MAX_ERROR_BODY_BYTES - body.len());
+        body.extend_from_slice(&chunk[..take]);
+    }
+    body
 }
 
 fn diagnostic_host(remote_url: &str) -> String {
@@ -207,7 +252,7 @@ fn diagnostic_error_body_summary(body: &[u8]) -> &'static str {
     if body.is_empty() {
         return "empty";
     }
-    let text = String::from_utf8_lossy(&body[..body.len().min(8 * 1024)]).to_ascii_lowercase();
+    let text = String::from_utf8_lossy(&body[..body.len().min(MAX_ERROR_BODY_BYTES)]).to_ascii_lowercase();
     if text.contains("po token") {
         "mentions PO token"
     } else if text.contains("not a bot") || text.contains("unusual traffic") {

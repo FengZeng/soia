@@ -260,34 +260,7 @@ fn mpv_command_checked(mpv: &MpvHandle, args: &[&str]) -> AppResult<()> {
         .as_ref()
         .map(|args| args.iter().map(String::as_str).collect())
         .unwrap_or_else(|| args.to_vec());
-    let download_speed_activation = if loadfile_replaces_current(&command_args) {
-        command_args
-            .get(1)
-            .map(|url| crate::media_gateway::begin_download_speed_activation(url))
-    } else {
-        None
-    };
-    let download_speed_generation = if command_args.first().copied() == Some("seek") {
-        crate::media_gateway::begin_download_speed_generation()
-    } else {
-        None
-    };
-    let result_code = mpv.command(&command_args);
-    if result_code == 0 {
-        if let Some(activation) = download_speed_activation {
-            activation.commit();
-        }
-        if let Some(generation) = download_speed_generation {
-            generation.commit();
-        }
-        Ok(())
-    } else {
-        let log_args = redact_mpv_command_args(&command_args);
-        Err(format!(
-            "MPV command {:?} failed with error code: {}",
-            log_args, result_code
-        ))
-    }
+    mpv_command_direct_checked(mpv, &command_args)
 }
 
 fn mpv_command_direct_checked(mpv: &MpvHandle, args: &[&str]) -> AppResult<()> {
@@ -302,10 +275,14 @@ fn mpv_command_direct_checked(mpv: &MpvHandle, args: &[&str]) -> AppResult<()> {
     } else {
         None
     };
-    let result_code = mpv.command(args);
+    let (result_code, entry_id) = mpv.command_with_entry_id(args);
     if result_code == 0 {
         if let Some(activation) = download_speed_activation {
-            activation.commit();
+            // Older runtimes can accept loadfile without returning its entry map.
+            activation.commit(entry_id.or_else(|| mpv.get_property_string("playlist/0/id").ok()?.parse().ok()));
+        }
+        if args.first() == Some(&"stop") {
+            crate::media_gateway::stop_playback_sources();
         }
         if let Some(generation) = download_speed_generation {
             generation.commit();

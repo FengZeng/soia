@@ -1,7 +1,7 @@
 use super::{HlsCmafSession, LocalFileMediaSourceBackend, MediaSourceBackend};
 use crate::media_gateway::cast::{cast_media_leases, CastMediaEndpoint};
 use crate::media_gateway::lease::ResourceRegistration;
-use crate::media_gateway::registry::{register_media_source, remove_media_sources};
+use crate::media_gateway::registry::{register_cast_media_source, remove_media_sources};
 use crate::media_gateway::wire::write_response;
 use crate::media_gateway::DownloadSpeedMeterHandle;
 use futures_util::future::BoxFuture;
@@ -100,7 +100,7 @@ impl HlsCmafMediaSourceBackend {
             ));
         }
         let backend = Arc::new(LocalFileMediaSourceBackend::new(&path)?);
-        let source_id = register_media_source(backend)
+        let source_id = register_cast_media_source(backend)
             .ok_or_else(|| "failed to register CMAF cast resource".to_string())?;
         let registration = cast_media_leases()
             .lock()

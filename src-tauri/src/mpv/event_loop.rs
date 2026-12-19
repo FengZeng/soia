@@ -1,10 +1,11 @@
 use super::ffi::{
     mpv_command, mpv_destroy, mpv_error_string, mpv_event_id, mpv_format, mpv_free, mpv_get_property_string,
     mpv_get_property, mpv_free_node_contents,
-    mpv_node, mpv_observe_property, mpv_wait_event, MpvEventEndFile, MpvEventProperty,
+    mpv_node, mpv_observe_property, mpv_wait_event, MpvEventEndFile, MpvEventProperty, MpvEventStartFile,
 };
 use super::hdr_output::HdrOutputController;
 use super::series_match::SeriesMatcher;
+use crate::media_gateway::{PlaybackEntries, PlaybackEntryEnd};
 use crate::AppState;
 use log::{debug, error, info, trace, warn};
 use serde::Serialize;
@@ -606,6 +607,15 @@ unsafe fn read_string_property(client: *mut c_void, name: &str) -> Option<String
     Some(value)
 }
 
+unsafe fn read_eof_reached(client: *mut c_void) -> Option<bool> {
+    let mut flag: c_int = 0;
+    let result = mpv_get_property(
+        client, c"eof-reached".as_ptr(), mpv_format::MPV_FORMAT_FLAG,
+        (&mut flag as *mut c_int).cast(),
+    );
+    (result >= 0).then_some(flag != 0)
+}
+
 unsafe fn run_client_command(client: *mut c_void, args: &[&str]) -> c_int {
     let strings = args
         .iter()
@@ -743,7 +753,7 @@ fn emit_pip_state_on_video_size_change(
     *last_pip_paused = is_paused;
 }
 
-unsafe fn parse_node(node: *mut mpv_node) -> serde_json::Value {
+pub(super) unsafe fn parse_node(node: *mut mpv_node) -> serde_json::Value {
     let node = &*node;
     match node.format {
         mpv_format::MPV_FORMAT_NONE => serde_json::Value::Null,
@@ -877,6 +887,7 @@ pub(super) fn mpv_event_loop(
     let mut carried_sid: i64 = 0;
     let mut carried_aid: i64 = 0;
     let mut is_current_file_loaded: bool = false;
+    let mut playback_entries = PlaybackEntries::default();
     let mut starting_playback: Option<(u64, String)> = None;
     let mut loaded_playback: Option<(u64, String)> = None;
     let mut redirected_playback: Option<(u64, String)> = None;
@@ -1055,6 +1066,8 @@ pub(super) fn mpv_event_loop(
                     #[cfg(debug_assertions)]
                     debug!("MPV Event Loop: MPV_EVENT_START_FILE received.");
                     set_render_target_visible(&app_handle, true);
+                    playback_entries.start((*event).data.cast::<MpvEventStartFile>().as_ref()
+                        .map(|start| start.playlist_entry_id));
                     end_file_emitted_for_current_item = false;
                     eof_reached.store(false, Ordering::SeqCst);
                     freeze_buffered_pos_until_cache_refresh = false;
@@ -1175,6 +1188,12 @@ pub(super) fn mpv_event_loop(
 
                     seek_speed_refresh_active = false;
                     next_seek_speed_refresh_at = None;
+                    if let Some(eof) = playback_entries.restart(Instant::now(), || read_eof_reached(event_client)) {
+                        eof_reached.store(eof, Ordering::SeqCst);
+                        if !eof {
+                            end_file_emitted_for_current_item = false;
+                        }
+                    }
                     // mpv can restart without a new pause notification when the value is unchanged.
                     let file_is_playing = is_current_file_loaded
                         && !last_is_paused
@@ -1216,6 +1235,7 @@ pub(super) fn mpv_event_loop(
                     wake_lock_manager.update(file_is_playing);
                 }
                 mpv_event_id::MPV_EVENT_SEEK => {
+                    playback_entries.seek();
                     #[cfg(debug_assertions)]
                     debug!("MPV Event Loop: MPV_EVENT_SEEK received.");
                     last_download_speed_bps = 0.0;
@@ -1234,10 +1254,9 @@ pub(super) fn mpv_event_loop(
                     ignore_next_cache_update_after_seek = true;
                     freeze_buffered_pos_until_cache_refresh = true;
                     pending_seek_cache_range_check = true;
-                    end_file_emitted_for_current_item = false;
-                    eof_reached.store(false, Ordering::SeqCst);
                 }
                 mpv_event_id::MPV_EVENT_SHUTDOWN => {
+                    crate::media_gateway::stop_playback_sources();
                     if let Err(error) = crate::flush_pending_play_history_entry(&app_handle) {
                         warn!(
                             "MPV Event Loop: failed to flush pending play history on shutdown: {error}"
@@ -1453,7 +1472,12 @@ pub(super) fn mpv_event_loop(
                                 if (*prop_event).format == mpv_format::MPV_FORMAT_FLAG
                                     && !value_ptr.is_null()
                                 {
-                                    let eof_reached_value = *(value_ptr as *mut c_int) != 0;
+                                    let mut eof_reached_value = *(value_ptr as *mut c_int) != 0;
+                                    if is_current_file_loaded {
+                                        eof_reached_value = playback_entries.observe_eof(
+                                            eof_reached_value, || read_eof_reached(event_client),
+                                        );
+                                    }
                                     if eof_reached_value {
                                         eof_reached.store(true, Ordering::SeqCst);
                                         is_playing.store(false, Ordering::Relaxed);
@@ -1936,6 +1960,12 @@ pub(super) fn mpv_event_loop(
                     update_hdr_content_state(&app_handle, &mut hdr_output, false);
                     let (reason, playback_error) = if !(*event).data.is_null() {
                         let end_file = &*((*event).data as *const MpvEventEndFile);
+                        let end = match end_file.reason {
+                            2 | 3 => PlaybackEntryEnd::Stopped,
+                            5 => PlaybackEntryEnd::Redirect(end_file.playlist_insert_num_entries),
+                            _ => PlaybackEntryEnd::Finished,
+                        };
+                        playback_entries.end(end_file.playlist_entry_id, end);
                         (end_file.reason, end_file.error)
                     } else {
                         (-1, 0)
@@ -2006,6 +2036,7 @@ pub(super) fn mpv_event_loop(
                     wake_lock_manager.update(false);
                 }
                 mpv_event_id::MPV_EVENT_IDLE => {
+                    playback_entries.idle();
                     external_tracks.cancel_all(event_client);
                     seek_speed_refresh_active = false;
                     next_seek_speed_refresh_at = None;
@@ -2037,6 +2068,14 @@ pub(super) fn mpv_event_loop(
                     );
                 }
                 _ => {}
+            }
+            if playback_entries.recheck_replay(Instant::now(), || read_eof_reached(event_client)) {
+                // A seek past the same end must not synthesize a second EOF.
+                eof_reached.store(true, Ordering::SeqCst);
+                end_file_emitted_for_current_item = true;
+                is_playing.store(false, Ordering::Relaxed);
+                last_download_speed_bps = 0.0;
+                wake_lock_manager.update(false);
             }
         }
     }

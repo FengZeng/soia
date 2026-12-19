@@ -28,6 +28,9 @@ pub(crate) trait MediaSourceBackend: Send + Sync {
 
     fn download_speed_meter(&self) -> &DownloadSpeedMeterHandle;
 
+    /// Loopback URLs published in the most recent successful playlist response.
+    fn playlist_children(&self) -> Vec<String> { Vec::new() }
+
     fn local_file_tail_delivery(&self) -> Option<u64> { None }
 
     fn shutdown(&self) {}

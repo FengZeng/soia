@@ -42,7 +42,7 @@ where
         .buffered(PARALLEL_RANGE_CONNECTIONS)
 }
 
-async fn read_http_chunk(
+pub(in crate::media_gateway) async fn read_http_chunk(
     response: &mut Response,
     recorder: &DownloadSpeedRecorder,
 ) -> Result<Option<impl std::ops::Deref<Target = [u8]>>, String> {
@@ -105,9 +105,15 @@ async fn stream_parallel_range_response(
     upstream: &HttpUpstream,
     plan: ParallelRangePlan,
     mut response: Response,
+    prefix: &[u8],
     download_speed_recorder: &DownloadSpeedRecorder,
 ) -> Result<(), String> {
-    let mut forwarded = 0;
+    // A playlist probe may already have consumed the first chunk(s).
+    let mut forwarded = prefix.len() as u64;
+    if forwarded > plan.content_length {
+        return Err("upstream response body exceeds its advertised length".to_string());
+    }
+    stream.write_all(prefix).await.map_err(|error| error.to_string())?;
     // Deliver the first bytes from the original request before opening more ranges.
     // Keep that response available until the first separate range validates.
     let prefix_error = loop {
@@ -243,6 +249,7 @@ pub(in crate::media_gateway) async fn stream_response(
     upstream: &HttpUpstream,
     request_range: Option<&str>,
     mut response: Response,
+    prefix: &[u8],
     download_speed_recorder: &DownloadSpeedRecorder,
 ) -> Result<(), String> {
     let status = response.status();
@@ -303,11 +310,13 @@ pub(in crate::media_gateway) async fn stream_response(
             upstream,
             plan,
             response,
+            prefix,
             download_speed_recorder,
         )
         .await;
     }
 
+    stream.write_all(prefix).await.map_err(|error| error.to_string())?;
     while let Some(chunk) = read_http_chunk(&mut response, download_speed_recorder).await? {
         stream
             .write_all(&chunk)
@@ -431,7 +440,7 @@ mod tests {
         let http = Client::builder().no_proxy().read_timeout(Duration::from_secs(2)).build().unwrap();
         let recorder = DownloadSpeedRecorder::new(new_download_speed_meter());
         let forward = async {
-            let response = http.get(&url).send().await.unwrap();
+            let mut response = http.get(&url).send().await.unwrap();
             let plan = ParallelRangePlan {
                 response_start: 0,
                 response_end: total_size - 1,
@@ -440,7 +449,8 @@ mod tests {
                 version: RangeVersion::from_response(response.url(), response.headers()).unwrap(),
             };
             let upstream = HttpUpstream::new(Url::parse(&url).unwrap(), HttpSourceOptions::default());
-            stream_parallel_range_response(&http, &mut gateway, &upstream, plan, response, &recorder)
+            let prefix = read_http_chunk(&mut response, &recorder).await.unwrap().unwrap().to_vec();
+            stream_parallel_range_response(&http, &mut gateway, &upstream, plan, response, &prefix, &recorder)
                 .await.unwrap();
             gateway.shutdown().await.unwrap();
         };
@@ -518,7 +528,7 @@ mod tests {
             version: RangeVersion::from_response(response.url(), response.headers()).unwrap(),
         };
         let upstream = HttpUpstream::new(Url::parse(&url).unwrap(), HttpSourceOptions::default());
-        let result = stream_parallel_range_response(&http, &mut gateway, &upstream, plan, response, &recorder)
+        let result = stream_parallel_range_response(&http, &mut gateway, &upstream, plan, response, &[], &recorder)
             .await;
         drop(gateway);
         let mut bytes = Vec::new();

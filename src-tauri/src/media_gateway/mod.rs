@@ -27,7 +27,7 @@ pub(crate) use backends::{infer_media_mime, MediaSourceBackend, ProgressiveRemux
 pub(crate) use cast::{
     cast_local_file_tail_delivery, create_cast_hls_cmaf_media_url, create_cast_http_media_url,
     create_cast_local_file_media_url, create_cast_progressive_remux_media_url,
-    create_cast_smb_media_url, revoke_cast_media_session,
+    create_cast_smb_media_url, renew_cast_media_session, revoke_cast_media_session,
 };
 pub(crate) use disc_image::probe_network_disc_image;
 pub(crate) use http::client::UPSTREAM_READ_TIMEOUT;

@@ -127,6 +127,10 @@ pub(crate) fn send_blocking_http_request(
     }
 }
 
+// The final URL alone cannot distinguish a same-origin redirect from A -> B -> A.
+#[derive(Clone, Copy)]
+pub(in crate::media_gateway) struct CredentialsStripped;
+
 pub(in crate::media_gateway) async fn send_http_request(
     client: &Client,
     upstream: &HttpUpstream,
@@ -146,8 +150,11 @@ pub(in crate::media_gateway) async fn send_http_request(
         if let Some(if_range) = if_range {
             request = request.header(IF_RANGE, if_range);
         }
-        let response = request.send().await?;
+        let mut response = request.send().await?;
         if !redirect.follow(response.status(), response.headers(), upstream.tls_certificate.is_some())? {
+            if !redirect.forward_credentials {
+                response.extensions_mut().insert(CredentialsStripped);
+            }
             return Ok(response);
         }
     }

@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
+use tokio::sync::watch;
 
 const CAST_LEASE_CAPACITY: usize = 128;
 // CMAF uses one protected resource per init/segment file. At two-second segments this keeps
@@ -19,8 +20,10 @@ pub(crate) struct CastMediaLease {
     source_ids: Vec<String>,
     resource_sources: HashMap<String, String>,
     receiver_ip: IpAddr,
+    lifetime: Duration,
     expires_at: Instant,
     last_access_at: Instant,
+    revoked: watch::Sender<()>,
 }
 
 impl CastMediaLease {
@@ -54,8 +57,10 @@ impl CastMediaLease {
             resource_sources: HashMap::new(),
             source_id,
             receiver_ip,
+            lifetime,
             expires_at: now + lifetime,
             last_access_at: now,
+            revoked: watch::channel(()).0,
         }
     }
 
@@ -73,6 +78,10 @@ impl CastMediaLease {
 
     pub(crate) fn source_ids(&self) -> &[String] {
         &self.source_ids
+    }
+
+    pub(super) fn subscribe_revocation(&self) -> watch::Receiver<()> {
+        self.revoked.subscribe()
     }
 
     fn add_source(&mut self, source_id: String) {
@@ -138,24 +147,25 @@ impl CastMediaLeaseRegistry {
         Ok(())
     }
 
+    pub(super) fn renew_session(&mut self, session_id: &str, now: Instant) {
+        for lease in self.leases.values_mut() {
+            if lease.session_id == session_id && !lease.is_expired(now) {
+                lease.expires_at = now + lease.lifetime;
+            }
+        }
+    }
+
     pub(crate) fn authorize(&mut self, token: &str, client_ip: IpAddr) -> Option<&CastMediaLease> {
-        let now = Instant::now();
-        let expired = self
-            .leases
-            .get(token)
-            .is_some_and(|lease| lease.is_expired(now));
-        if expired {
-            self.leases.remove(token);
-            return None;
-        }
-        let authorized = self
-            .leases
-            .get_mut(token)
-            .is_some_and(|lease| lease.is_authorized(client_ip, now));
-        if !authorized {
-            return None;
-        }
-        self.leases.get(token)
+        // Expiry may race request parsing. Leave the lease for purge_expired so its
+        // primary and child backends are released together, outside the lease lock.
+        let lease = self.leases.get_mut(token)?;
+        lease.is_authorized(client_ip, Instant::now()).then_some(lease)
+    }
+
+    fn remove_lease(&mut self, token: &str) -> Option<CastMediaLease> {
+        let lease = self.leases.remove(token)?;
+        lease.revoked.send_replace(());
+        Some(lease)
     }
 
     pub(crate) fn revoke_session(&mut self, session_id: &str) -> Vec<CastMediaLease> {
@@ -167,7 +177,7 @@ impl CastMediaLeaseRegistry {
             .collect::<Vec<_>>();
         revoked_tokens
             .into_iter()
-            .filter_map(|token| self.leases.remove(&token))
+            .filter_map(|token| self.remove_lease(&token))
             .collect()
     }
 
@@ -211,7 +221,7 @@ impl CastMediaLeaseRegistry {
             .collect::<Vec<_>>();
         expired_tokens
             .into_iter()
-            .filter_map(|token| self.leases.remove(&token))
+            .filter_map(|token| self.remove_lease(&token))
             .collect()
     }
 }
@@ -224,6 +234,60 @@ mod tests {
 
     fn receiver_ip() -> IpAddr {
         IpAddr::V4(Ipv4Addr::new(192, 0, 2, 20))
+    }
+
+    #[test]
+    fn rejected_expired_request_keeps_all_sources_available_for_cleanup() {
+        let mut leases = CastMediaLeaseRegistry::new();
+        let mut lease = CastMediaLease::new(
+            "session".into(), "primary".into(), receiver_ip(), Duration::ZERO,
+        );
+        lease.add_source("child".into());
+        let token = lease.token.clone();
+        leases.insert(lease).unwrap();
+
+        assert!(leases.authorize(&token, receiver_ip()).is_none());
+        let expired = leases.purge_expired(std::time::Instant::now());
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].source_ids(), ["primary", "child"]);
+        assert!(leases.purge_expired(std::time::Instant::now()).is_empty());
+    }
+
+    #[test]
+    fn receiver_confirmation_keeps_a_long_cast_alive_without_a_second_get() {
+        let mut leases = CastMediaLeaseRegistry::new();
+        let lifetime = Duration::from_secs(2 * 60 * 60);
+        let lease = CastMediaLease::new("active".into(), "primary".into(), receiver_ip(), lifetime);
+        let deadline = lease.expires_at;
+        let token = lease.token.clone();
+        leases.insert(lease).unwrap();
+        let renewal = deadline - Duration::from_secs(1);
+        leases.renew_session("active", renewal);
+        assert!(leases.purge_expired(deadline).is_empty());
+        assert!(leases.authorize(&token, receiver_ip()).is_some());
+        assert!(leases.authorize(&token, IpAddr::V4(Ipv4Addr::LOCALHOST)).is_none());
+        // A stale status received after expiry cannot revive the URL.
+        leases.renew_session("active", renewal + lifetime);
+        assert_eq!(leases.purge_expired(renewal + lifetime).len(), 1);
+        leases.renew_session("active", renewal + lifetime);
+        assert!(leases.authorize(&token, receiver_ip()).is_none());
+    }
+
+    #[test]
+    fn media_requests_and_unrelated_sessions_cannot_extend_a_lease() {
+        let mut leases = CastMediaLeaseRegistry::new();
+        let lease = CastMediaLease::new(
+            "session".into(), "primary".into(), receiver_ip(), Duration::from_secs(60),
+        );
+        let token = lease.token.clone();
+        let deadline = lease.expires_at;
+        leases.insert(lease).unwrap();
+        let revoked = leases.authorize(&token, receiver_ip()).unwrap().subscribe_revocation();
+        leases.renew_session("different", deadline - Duration::from_secs(1));
+        let expired = leases.purge_expired(deadline);
+        assert_eq!(expired.len(), 1);
+        assert!(revoked.has_changed().unwrap());
+        assert!(leases.authorize(&token, receiver_ip()).is_none());
     }
 
     #[test]

@@ -1,12 +1,181 @@
 //! Translate mpv URLs into active download meters. Only playback activation
 //! selects sources for the UI. Reading a source alone does not select it.
-use super::registry::media_source_registry;
+use super::registry::with_media_sources;
 use super::{is_loopback_media_url, DownloadSpeedMeter, DownloadSpeedMeterHandle, MediaSourceBackend};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
 use url::Url;
 
-static ACTIVE_MEDIA_SOURCES: OnceLock<Mutex<Option<Vec<Arc<dyn MediaSourceBackend>>>>> =
-    OnceLock::new();
+type Backend = Arc<dyn MediaSourceBackend>;
+
+// An mpv entry identifies a load, even when a later load reuses the same SMB URL.
+struct PlaybackSources {
+    entry_id: i64,
+    active: Vec<Backend>,
+    at_eof: Vec<Weak<dyn MediaSourceBackend>>,
+}
+
+static ACTIVE_MEDIA_SOURCES: Mutex<Option<PlaybackSources>> = Mutex::new(None);
+
+fn active_backends() -> Option<Vec<Backend>> {
+    let sources = ACTIVE_MEDIA_SOURCES.lock().ok()?;
+    let active = &sources.as_ref()?.active;
+    (!active.is_empty()).then(|| active.clone())
+}
+
+pub(crate) fn stop_playback_sources() {
+    let _ = ACTIVE_MEDIA_SOURCES.lock().unwrap_or_else(|p| p.into_inner()).take();
+}
+
+fn finish_playback_entry(entry_id: i64, redirect: Option<i64>) -> bool {
+    let mut sources = ACTIVE_MEDIA_SOURCES.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(current) = sources.as_mut().filter(|s| s.entry_id == entry_id) else { return false; };
+    if let Some(next) = redirect {
+        current.entry_id = next;
+    } else {
+        *sources = None;
+    }
+    true
+}
+
+// keep-open=yes allows seeking back from EOF. Until then retain no file handles
+// or registry pins. A late EOF/seek for a replaced entry must not touch its successor.
+fn set_playback_entry_eof(entry_id: i64, eof: bool) {
+    let mut sources = ACTIVE_MEDIA_SOURCES.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(current) = sources.as_mut().filter(|s| s.entry_id == entry_id) else { return; };
+    if eof && !current.active.is_empty() {
+        current.at_eof = current.active.iter().map(Arc::downgrade).collect();
+        current.active.clear();
+    } else if !eof && !current.at_eof.is_empty() {
+        current.active = current.at_eof.drain(..).filter_map(|source| source.upgrade()).collect();
+    }
+}
+
+/// Follows the START_FILE / END_FILE pairs of one mpv client. A native playlist
+/// can insert several entries, each of which can in turn be another playlist.
+#[derive(Default)]
+pub(crate) struct PlaybackEntries {
+    current: Option<i64>,
+    redirect_from: Option<i64>,
+    remaining: u64,
+    at_eof: bool,
+    replay: ReplaySeek,
+}
+
+#[derive(Default)]
+enum ReplaySeek {
+    #[default]
+    Idle,
+    Seeking,
+    VerifyAt(Instant),
+}
+
+pub(crate) enum PlaybackEntryEnd {
+    Finished,
+    Redirect(i32),
+    Stopped,
+}
+
+impl PlaybackEntries {
+    pub(crate) fn start(&mut self, id: Option<i64>) {
+        if let Some(previous) = self.redirect_from.take() {
+            // Use the actual START_FILE ID. A replacement load has already
+            // switched owners, so it must not inherit any remaining siblings.
+            if !finish_playback_entry(previous, id) || id.is_none() {
+                self.remaining = 0;
+            } else if let Some(id) = id {
+                set_playback_entry_eof(id, false);
+            }
+        }
+        self.current = id;
+        self.at_eof = false;
+        self.replay = ReplaySeek::Idle;
+    }
+
+    pub(crate) fn end(&mut self, id: i64, reason: PlaybackEntryEnd) {
+        if self.current != Some(id) {
+            return;
+        }
+        match reason {
+            PlaybackEntryEnd::Stopped => return self.idle(),
+            PlaybackEntryEnd::Redirect(count) => {
+                self.remaining = self.remaining.saturating_add(count.max(0) as u64);
+            }
+            PlaybackEntryEnd::Finished => {}
+        }
+        self.current = None;
+        self.replay = ReplaySeek::Idle;
+        if self.remaining > 0 {
+            self.remaining -= 1;
+            self.redirect_from = Some(id);
+        } else {
+            finish_playback_entry(id, None);
+        }
+    }
+
+    pub(crate) fn idle(&mut self) {
+        if let Some(id) = self.current.or(self.redirect_from) {
+            finish_playback_entry(id, None);
+        }
+        *self = Self::default();
+    }
+
+    pub(crate) fn seek(&mut self) {
+        if self.at_eof || !matches!(self.replay, ReplaySeek::Idle) {
+            self.replay = ReplaySeek::Seeking;
+        }
+    }
+
+    pub(crate) fn restart(&mut self, now: Instant, read_eof: impl FnOnce() -> Option<bool>) -> Option<bool> {
+        if !matches!(self.replay, ReplaySeek::Seeking) {
+            return None;
+        }
+        // keep-open can briefly report eof-reached=false when seeking past
+        // the end, with no matching true notification after PLAYBACK_RESTART.
+        let eof = read_eof().unwrap_or(self.at_eof);
+        self.replay = if eof {
+            ReplaySeek::Idle
+        } else {
+            // Even a synchronous read can race mpv's final EOF update. Check
+            // once more on a later event or the event loop's regular timeout.
+            ReplaySeek::VerifyAt(now + Duration::from_millis(25))
+        };
+        self.set_eof(eof);
+        Some(eof)
+    }
+
+    pub(crate) fn recheck_replay(&mut self, now: Instant, read_eof: impl FnOnce() -> Option<bool>) -> bool {
+        if !matches!(self.replay, ReplaySeek::VerifyAt(deadline) if now >= deadline) {
+            return false;
+        }
+        self.replay = ReplaySeek::Idle;
+        if read_eof() != Some(true) {
+            return false;
+        }
+        self.set_eof(true);
+        true
+    }
+
+    pub(crate) fn observe_eof(&mut self, eof: bool, read_eof: impl FnOnce() -> Option<bool>) -> bool {
+        // Property events can also be queued behind PLAYBACK_RESTART.
+        if !eof && self.at_eof && (matches!(self.replay, ReplaySeek::Seeking) || read_eof() == Some(true)) {
+            return true;
+        }
+        if eof {
+            self.replay = ReplaySeek::Idle;
+        }
+        self.set_eof(eof);
+        eof
+    }
+
+    fn set_eof(&mut self, eof: bool) {
+        self.at_eof = eof;
+        // A sibling may need a different child URL after this file reaches EOF.
+        if let Some(id) = self.current.filter(|_| self.remaining == 0) {
+            set_playback_entry_eof(id, eof);
+        }
+    }
+}
 
 pub(crate) fn network_disc_device(url: &str) -> Option<(&'static str, &str)> {
     [("dvd://longest/", "soia-dvd"), ("bluray://longest/", "soia-bluray")]
@@ -17,7 +186,7 @@ pub(crate) fn network_disc_device(url: &str) -> Option<(&'static str, &str)> {
         })
 }
 
-fn media_sources_for_playback_url(url: &str) -> Vec<Arc<dyn MediaSourceBackend>> {
+fn media_sources_for_playback_url(url: &str) -> Vec<Backend> {
     let urls = if url.starts_with("edl://") {
         edl_stream_urls(url)
     } else if let Some((_, device_url)) = network_disc_device(url) {
@@ -35,10 +204,10 @@ fn media_sources_for_playback_url(url: &str) -> Vec<Arc<dyn MediaSourceBackend>>
         })
 }
 
-fn media_source_for_loopback_url(url: &str) -> Option<Arc<dyn MediaSourceBackend>> {
+fn media_source_for_loopback_url(url: &str) -> Option<Backend> {
     let target = Url::parse(url).ok()?.path().to_string();
     let token = target.strip_prefix("/stream/")?.trim();
-    (!token.is_empty()).then(|| media_source_registry().lock().ok()?.get(token))?
+    with_media_sources(|sources| sources.get_loopback(token))
 }
 
 fn edl_stream_urls(value: &str) -> Vec<&str> {
@@ -64,33 +233,21 @@ fn edl_stream_urls(value: &str) -> Vec<&str> {
 }
 
 pub(crate) struct DownloadSpeedActivation {
-    previous_backends: Option<Vec<Arc<dyn MediaSourceBackend>>>,
-    previous_meters: Vec<(DownloadSpeedMeterHandle, DownloadSpeedMeter)>,
-    committed: bool,
+    backends: Vec<Backend>,
+    generation: DownloadSpeedGeneration,
 }
 
 impl DownloadSpeedActivation {
-    pub(crate) fn commit(mut self) {
-        self.committed = true;
-    }
-}
-
-impl Drop for DownloadSpeedActivation {
-    fn drop(&mut self) {
-        if self.committed {
-            return;
-        }
-        for (meter, previous_meter) in self.previous_meters.drain(..) {
-            if let Ok(mut current_meter) = meter.lock() {
-                *current_meter = previous_meter;
-            }
-        }
-        if let Ok(mut active_backends) = ACTIVE_MEDIA_SOURCES
-            .get_or_init(|| Mutex::new(None))
-            .lock()
-        {
-            *active_backends = self.previous_backends.take();
-        }
+    // Until mpv accepts the load, keep the previous entry active and hold the
+    // new sources here. A rejected load rolls back its meter changes on drop.
+    pub(crate) fn commit(self, entry_id: Option<i64>) {
+        let next = entry_id.filter(|_| !self.backends.is_empty()).map(|entry_id| PlaybackSources {
+            entry_id,
+            active: self.backends,
+            at_eof: Vec::new(),
+        });
+        *ACTIVE_MEDIA_SOURCES.lock().unwrap_or_else(|p| p.into_inner()) = next;
+        self.generation.commit();
     }
 }
 
@@ -119,11 +276,7 @@ impl Drop for DownloadSpeedGeneration {
 }
 
 pub(crate) fn download_speed_bps() -> f64 {
-    ACTIVE_MEDIA_SOURCES
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .ok()
-        .and_then(|backends| backends.as_ref().cloned())
+    active_backends()
         .map(|backends| {
             backends
                 .iter()
@@ -141,38 +294,27 @@ pub(crate) fn download_speed_bps() -> f64 {
 
 pub(crate) fn begin_download_speed_activation(url: &str) -> DownloadSpeedActivation {
     let backends = media_sources_for_playback_url(url);
-    let previous_meters = backends
-        .iter()
-        .filter_map(|backend| {
-            let meter = backend.download_speed_meter().clone();
-            let previous_meter = meter.lock().ok().map(|mut current_meter| {
-                let previous_meter = current_meter.clone();
-                current_meter.begin_generation();
-                previous_meter
-            });
-            previous_meter.map(|previous_meter| (meter, previous_meter))
-        })
-        .collect();
-    let previous_backends = ACTIVE_MEDIA_SOURCES
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .ok()
-        .and_then(|mut active_backends| {
-            std::mem::replace(&mut *active_backends, (!backends.is_empty()).then_some(backends))
-        });
-    DownloadSpeedActivation {
-        previous_backends,
-        previous_meters,
-        committed: false,
-    }
+    let generation = reset_meters(&backends);
+    DownloadSpeedActivation { backends, generation }
 }
 
 pub(crate) fn begin_download_speed_generation() -> Option<DownloadSpeedGeneration> {
-    let backends = ACTIVE_MEDIA_SOURCES
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .ok()
-        .and_then(|backends| backends.as_ref().cloned())?;
+    // A replay seek can start reads before the event client sees SEEK. Reset
+    // those meters now without pinning an idle source if the command fails.
+    let backends = {
+        let sources = ACTIVE_MEDIA_SOURCES.lock().ok()?;
+        let current = sources.as_ref()?;
+        if current.active.is_empty() {
+            current.at_eof.iter().filter_map(Weak::upgrade).collect()
+        } else {
+            current.active.clone()
+        }
+    };
+    let generation = reset_meters(&backends);
+    (!generation.previous_meters.is_empty()).then_some(generation)
+}
+
+fn reset_meters(backends: &[Backend]) -> DownloadSpeedGeneration {
     let previous_meters = backends
         .iter()
         .filter_map(|backend| {
@@ -185,31 +327,204 @@ pub(crate) fn begin_download_speed_generation() -> Option<DownloadSpeedGeneratio
             previous_meter.map(|previous_meter| (meter, previous_meter))
         })
         .collect::<Vec<_>>();
-    if previous_meters.is_empty() {
-        return None;
-    }
-    Some(DownloadSpeedGeneration {
-        previous_meters,
-        committed: false,
-    })
+    DownloadSpeedGeneration { previous_meters, committed: false }
 }
+
+#[cfg(test)]
+pub(super) static PLAYBACK_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::media_gateway::listener::LOOPBACK_MEDIA_BASE_URL;
-    use crate::media_gateway::registry::remove_media_sources;
+    use crate::media_gateway::metrics::DownloadSpeedRecorder;
+    use crate::media_gateway::registry::{remove_media_sources, simulate_idle_cleanup};
     use crate::media_gateway::{
         create_loopback_http_media_url_with_options, create_loopback_smb_media_url,
         HttpSourceOptions,
     };
 
+    fn with_playback(test: impl FnOnce(&str, &mut PlaybackEntries)) {
+        let _serial = PLAYBACK_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        LOOPBACK_MEDIA_BASE_URL.get_or_init(|| "http://127.0.0.1:39001".to_string());
+        let url = create_loopback_smb_media_url("smb://nas.test/share/playback-entries.mkv").unwrap();
+        begin_download_speed_activation(&url).commit(Some(1));
+        let mut entries = PlaybackEntries::default();
+        entries.start(Some(1));
+        test(&url, &mut entries);
+        stop_playback_sources();
+        remove_media_sources([url.split_once("/stream/").unwrap().1.to_owned()]);
+    }
+
+    #[test]
+    fn keep_open_forward_seek_stays_idle_even_if_eof_false_arrives_after_restart() {
+        with_playback(|url, entries| {
+            assert!(entries.observe_eof(true, || unreachable!()));
+            // libmpv: EOF, seek +5, eof-reached=0, PLAYBACK_RESTART with
+            // eof-reached=yes. No new true notification follows.
+            entries.seek();
+            assert!(entries.observe_eof(false, || unreachable!()));
+            assert_eq!(entries.restart(Instant::now(), || Some(true)), Some(true));
+            assert!(active_backends().is_none());
+
+            // Repeated seeks can omit the property event or deliver it late.
+            entries.seek();
+            assert_eq!(entries.restart(Instant::now(), || Some(true)), Some(true));
+            assert!(entries.observe_eof(false, || Some(true)));
+            assert!(active_backends().is_none());
+            simulate_idle_cleanup(&[url]);
+            assert!(media_source_for_loopback_url(url).is_none());
+        });
+    }
+
+    #[test]
+    fn replay_checks_a_transient_false_at_restart_once_and_only_for_the_latest_seek() {
+        with_playback(|_, entries| {
+            let now = Instant::now();
+            let later = now + Duration::from_secs(1);
+            entries.seek();
+            assert_eq!(entries.restart(now, || unreachable!()), None);
+            entries.observe_eof(true, || unreachable!());
+            entries.seek();
+            assert_eq!(entries.restart(now, || Some(false)), Some(false));
+            assert!(!entries.recheck_replay(now, || unreachable!()));
+
+            entries.seek();
+            assert!(!entries.recheck_replay(later, || unreachable!()));
+            assert_eq!(entries.restart(later, || Some(false)), Some(false));
+            assert!(entries.recheck_replay(later + Duration::from_secs(1), || Some(true)));
+            assert!(active_backends().is_none());
+            assert!(!entries.recheck_replay(later + Duration::from_secs(2), || unreachable!()));
+        });
+    }
+
+    #[test]
+    fn replay_recheck_cannot_affect_a_replacement_or_survive_idle() {
+        with_playback(|url, entries| {
+            let now = Instant::now();
+            let later = now + Duration::from_secs(1);
+            entries.observe_eof(true, || unreachable!());
+            entries.seek();
+            entries.restart(now, || Some(false));
+            begin_download_speed_activation(url).commit(Some(2));
+            entries.end(1, PlaybackEntryEnd::Stopped);
+            entries.start(Some(2));
+            assert!(!entries.recheck_replay(later, || unreachable!()));
+            assert!(active_backends().is_some());
+            entries.observe_eof(true, || unreachable!());
+            entries.seek();
+            entries.restart(now, || Some(false));
+            entries.idle();
+            assert!(!entries.recheck_replay(later, || unreachable!()));
+            assert!(active_backends().is_none());
+        });
+    }
+
+    #[test]
+    fn replay_seek_resets_meters_before_reads_and_rolls_back_a_rejected_command() {
+        with_playback(|_, entries| {
+            let meter = active_backends().unwrap()[0].download_speed_meter().clone();
+            let old = DownloadSpeedRecorder::new(meter.clone());
+            let record = |recorder: &DownloadSpeedRecorder| {
+                let now = Instant::now();
+                recorder.record_transfer(1024, now, now);
+            };
+            record(&old);
+            assert!(download_speed_bps() > 0.0);
+            entries.observe_eof(true, || unreachable!());
+            let rejected = begin_download_speed_generation().unwrap();
+            assert_eq!(meter.lock().unwrap().speed_bps(), 0.0);
+            drop(rejected);
+            assert!(meter.lock().unwrap().speed_bps() > 0.0);
+            assert!(active_backends().is_none());
+
+            let accepted = begin_download_speed_generation().unwrap();
+            let replay = DownloadSpeedRecorder::new(meter);
+            accepted.commit();
+            entries.seek();
+            // Seeking back after a forward seek can produce only SEEK and RESTART.
+            let now = Instant::now();
+            assert_eq!(entries.restart(now, || Some(false)), Some(false));
+            assert!(!entries.recheck_replay(now + Duration::from_secs(1), || Some(false)));
+            record(&old);
+            assert_eq!(download_speed_bps(), 0.0);
+            record(&replay);
+            assert!(download_speed_bps() > 0.0);
+        });
+    }
+
+    #[test]
+    fn native_m3u_redirect_keeps_the_parent_until_the_last_item_finishes() {
+        with_playback(|url, entries| {
+            // libmpv: END(1, REDIRECT, count=2), START(2), END(2, EOF), START(3).
+            entries.end(1, PlaybackEntryEnd::Redirect(2));
+            entries.start(Some(2));
+            entries.observe_eof(true, || unreachable!());
+            entries.end(2, PlaybackEntryEnd::Finished);
+            simulate_idle_cleanup(&[url]);
+            assert!(media_source_for_loopback_url(url).is_some());
+            entries.start(Some(3));
+            entries.end(2, PlaybackEntryEnd::Finished);
+            assert!(active_backends().is_some());
+            entries.observe_eof(true, || unreachable!());
+            assert!(active_backends().is_none());
+            entries.end(3, PlaybackEntryEnd::Finished);
+            assert!(begin_download_speed_generation().is_none());
+            simulate_idle_cleanup(&[url]);
+            assert!(media_source_for_loopback_url(url).is_none());
+        });
+    }
+
+    #[test]
+    fn native_m3u_nested_redirect_and_failed_item_follow_actual_start_ids() {
+        with_playback(|_, entries| {
+            entries.end(1, PlaybackEntryEnd::Redirect(2));
+            entries.start(Some(2));
+            entries.end(2, PlaybackEntryEnd::Redirect(2));
+            entries.start(Some(4));
+            entries.end(4, PlaybackEntryEnd::Finished); // failed before FILE_LOADED
+            entries.start(Some(5));
+            entries.end(5, PlaybackEntryEnd::Finished);
+            entries.start(Some(3));
+            assert!(active_backends().is_some());
+            entries.end(3, PlaybackEntryEnd::Finished);
+            assert!(active_backends().is_none());
+        });
+    }
+
+    #[test]
+    fn pending_redirects_end_on_stop_idle_or_replacement_of_the_same_url() {
+        with_playback(|url, entries| {
+            entries.end(1, PlaybackEntryEnd::Redirect(3));
+            entries.start(Some(2));
+            entries.end(2, PlaybackEntryEnd::Stopped);
+            assert!(active_backends().is_none());
+
+            begin_download_speed_activation(url).commit(Some(5));
+            entries.start(Some(5));
+            entries.end(5, PlaybackEntryEnd::Redirect(2));
+            entries.idle();
+            assert!(active_backends().is_none());
+
+            begin_download_speed_activation(url).commit(Some(8));
+            entries.start(Some(8));
+            entries.end(8, PlaybackEntryEnd::Redirect(2));
+            begin_download_speed_activation(url).commit(Some(11));
+            entries.start(Some(11));
+            entries.end(8, PlaybackEntryEnd::Stopped);
+            assert!(active_backends().is_some());
+            entries.end(11, PlaybackEntryEnd::Finished);
+            assert!(active_backends().is_none());
+        });
+    }
+
     #[test]
     fn registering_other_loopback_sources_keeps_the_active_playback_meter() {
+        let _serial = PLAYBACK_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         LOOPBACK_MEDIA_BASE_URL.get_or_init(|| "http://127.0.0.1:39001".to_string());
         let player = create_loopback_smb_media_url("smb://nas.test/video/playing.mkv").unwrap();
         let active = media_source_for_loopback_url(&player).unwrap();
-        let _activation = begin_download_speed_activation(&player);
+        begin_download_speed_activation(&player).commit(Some(1));
 
         let smb = create_loopback_smb_media_url("smb://nas.test/video/other.mkv").unwrap();
         let webdav = create_loopback_http_media_url_with_options(
@@ -228,9 +543,60 @@ mod tests {
         assert_eq!(generation.previous_meters.len(), 1);
         assert!(Arc::ptr_eq(&generation.previous_meters[0].0, active.download_speed_meter()));
 
+        stop_playback_sources();
         remove_media_sources([player, smb, webdav].map(|url| {
             Url::parse(&url).unwrap().path().strip_prefix("/stream/").unwrap().to_owned()
         }));
+    }
+
+    #[test]
+    fn stopped_failed_and_finished_smb_entries_can_expire_and_reopen() {
+        let _serial = PLAYBACK_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        LOOPBACK_MEDIA_BASE_URL.get_or_init(|| "http://127.0.0.1:39001".to_string());
+        let open = || create_loopback_smb_media_url("smb://nas.test/share/finished.mkv").unwrap();
+        for id in 1..=3 {
+            let url = open();
+            begin_download_speed_activation(&url).commit(Some(id));
+            simulate_idle_cleanup(&[&url]);
+            assert_eq!(open(), url);
+            match id {
+                1 => stop_playback_sources(),
+                2 => { finish_playback_entry(id, None); } // END_FILE before FILE_LOADED
+                _ => set_playback_entry_eof(id, true),
+            }
+            assert!(active_backends().is_none());
+            simulate_idle_cleanup(&[&url]);
+            assert!(media_source_for_loopback_url(&url).is_none());
+            let reopened = open();
+            assert_ne!(reopened, url);
+            set_playback_entry_eof(id, false);
+            assert!(active_backends().is_none());
+            remove_media_sources([reopened.split_once("/stream/").unwrap().1.to_string()]);
+        }
+        stop_playback_sources();
+    }
+
+    #[test]
+    fn late_end_failed_replace_and_keep_open_replay_respect_the_playing_entry() {
+        let _serial = PLAYBACK_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        LOOPBACK_MEDIA_BASE_URL.get_or_init(|| "http://127.0.0.1:39001".to_string());
+        let url = create_loopback_smb_media_url("smb://nas.test/share/replay.mkv").unwrap();
+        begin_download_speed_activation(&url).commit(Some(11));
+        begin_download_speed_activation(&url).commit(Some(12));
+        drop(begin_download_speed_activation("/local/rejected.mp4"));
+        finish_playback_entry(11, None);
+        set_playback_entry_eof(11, true);
+        assert!(active_backends().is_some());
+        set_playback_entry_eof(12, true);
+        assert!(active_backends().is_none());
+        set_playback_entry_eof(12, false);
+        assert!(active_backends().is_some());
+        finish_playback_entry(12, Some(13));
+        finish_playback_entry(12, None);
+        assert!(active_backends().is_some());
+        finish_playback_entry(13, None);
+        assert!(active_backends().is_none());
+        remove_media_sources([url.split_once("/stream/").unwrap().1.to_string()]);
     }
 
     #[test]

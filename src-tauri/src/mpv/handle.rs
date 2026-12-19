@@ -2,7 +2,8 @@ use super::event_loop::mpv_event_loop;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::ffi::ensure_numeric_locale_for_mpv;
 use super::ffi::{
-    mpv_command, mpv_create, mpv_create_client, mpv_destroy, mpv_format, mpv_free,
+    mpv_command, mpv_command_ret, mpv_create, mpv_create_client, mpv_destroy, mpv_format, mpv_free,
+    mpv_free_node_contents, mpv_node,
     mpv_get_property_string, mpv_initialize, mpv_load_config_file, mpv_set_option, mpv_set_option_string,
     mpv_terminate_destroy, resolve_linked_library_path, soia_utils_create, soia_utils_destroy,
     soia_utils_render_context_update, soia_utils_render_target_resize,
@@ -141,6 +142,19 @@ fn resolve_wallpaper_mode_enabled(app_handle: &AppHandle) -> bool {
         .flatten()
         .map(|value| value.eq_ignore_ascii_case(WALLPAPER_MODE_ENABLED_VALUE))
         .unwrap_or(false)
+}
+
+// Obtain the entry created by this command, even if playback fails before
+// FILE_LOADED or the event queue still contains a previous entry's END_FILE.
+unsafe fn loadfile_with_entry_id(ctx: *mut c_void, args: *const *const c_char) -> (c_int, Option<i64>) {
+    let mut result: mpv_node = std::mem::zeroed();
+    let code = mpv_command_ret(ctx, args, &mut result);
+    if code < 0 {
+        return (code, None);
+    }
+    let entry = super::event_loop::parse_node(&mut result)["playlist_entry_id"].as_i64();
+    mpv_free_node_contents(&mut result);
+    (code, entry)
 }
 
 impl MpvHandle {
@@ -338,6 +352,10 @@ impl MpvHandle {
     }
 
     pub fn command(&self, args: &[&str]) -> c_int {
+        self.command_with_entry_id(args).0
+    }
+
+    pub(crate) fn command_with_entry_id(&self, args: &[&str]) -> (c_int, Option<i64>) {
         let c_strings: Vec<CString> = args
             .iter()
             .map(|&s| CString::new(s).expect("Argument contains null byte"))
@@ -349,9 +367,12 @@ impl MpvHandle {
 
         let ctx = self.ctx_ptr();
         if ctx.is_null() {
-            return -1;
+            return (-1, None);
         }
-        unsafe { mpv_command(ctx, raw_args.as_ptr()) }
+        if args.first() != Some(&"loadfile") {
+            return (unsafe { mpv_command(ctx, raw_args.as_ptr()) }, None);
+        }
+        unsafe { loadfile_with_entry_id(ctx, raw_args.as_ptr()) }
     }
 
     pub fn set_option_int(&self, name: &str, value: i64) -> c_int {
@@ -524,5 +545,63 @@ impl Drop for MpvHandle {
         self.stop_event_listener();
         self.stop_render_loop();
         shutdown_mpv_and_soia(&self.ctx, &self.soia_utils, false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mpv::ffi::{mpv_event_id, mpv_wait_event, MpvEventEndFile, MpvEventStartFile};
+    use std::time::Instant;
+
+    struct HeadlessPlayer(*mut c_void);
+
+    impl Drop for HeadlessPlayer {
+        fn drop(&mut self) {
+            unsafe { mpv_terminate_destroy(self.0) }
+        }
+    }
+
+    #[test]
+    fn failed_loads_of_the_same_path_report_their_own_entry_ids() {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        ensure_numeric_locale_for_mpv();
+        unsafe {
+            let ctx = mpv_create();
+            assert!(!ctx.is_null());
+            let _player = HeadlessPlayer(ctx);
+            for (name, value) in [("config", "no"), ("vo", "null"), ("ao", "null"), ("idle", "yes"), ("terminal", "no")] {
+                assert!(mpv_set_option_string(ctx, CString::new(name).unwrap().as_ptr(), CString::new(value).unwrap().as_ptr()) >= 0);
+            }
+            assert!(mpv_initialize(ctx) >= 0);
+            let missing = CString::new(format!("soia-missing-{}.mp4", uuid::Uuid::new_v4())).unwrap();
+            let args = [c"loadfile".as_ptr(), missing.as_ptr(), std::ptr::null()];
+            let mut previous = None;
+            for _ in 0..2 {
+                let (result, id) = loadfile_with_entry_id(ctx, args.as_ptr());
+                assert_eq!(result, 0);
+                assert_ne!(id, previous);
+                previous = id;
+                let mut started = None;
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    assert!(Instant::now() < deadline, "no END_FILE for {id:?}");
+                    let Some(event) = mpv_wait_event(ctx, 0.05).as_ref() else { continue; };
+                    match event.event_id {
+                        mpv_event_id::MPV_EVENT_START_FILE => {
+                            started = Some(event.data.cast::<MpvEventStartFile>().as_ref().unwrap().playlist_entry_id);
+                        }
+                        mpv_event_id::MPV_EVENT_END_FILE => {
+                            let end = event.data.cast::<MpvEventEndFile>().as_ref().unwrap();
+                            assert!(end.error < 0);
+                            assert_eq!(started, id);
+                            assert_eq!(Some(end.playlist_entry_id), id);
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
     }
 }

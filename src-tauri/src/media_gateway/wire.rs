@@ -7,8 +7,8 @@ const MAX_REQUEST_HEADER_BYTES: usize = 128 * 1024;
 pub(super) enum RequestHeaderRead {
     Empty,
     Complete(Vec<u8>),
-    TooLarge,
-    Incomplete,
+    TooLarge(Vec<u8>),
+    Incomplete(Vec<u8>),
 }
 
 pub(super) async fn read_request_header(stream: &mut TcpStream) -> Result<RequestHeaderRead, String> {
@@ -23,15 +23,19 @@ pub(super) async fn read_request_header(stream: &mut TcpStream) -> Result<Reques
             return if bytes.is_empty() {
                 Ok(RequestHeaderRead::Empty)
             } else {
-                Ok(RequestHeaderRead::Incomplete)
+                Ok(RequestHeaderRead::Incomplete(bytes))
             };
         }
         bytes.extend_from_slice(&buffer[..read]);
-        if request_header_end(&bytes).is_some() {
+        if let Some(end) = request_header_end(&bytes) {
+            if end > MAX_REQUEST_HEADER_BYTES {
+                return Ok(RequestHeaderRead::TooLarge(bytes));
+            }
+            bytes.truncate(end);
             return Ok(RequestHeaderRead::Complete(bytes));
         }
         if bytes.len() > MAX_REQUEST_HEADER_BYTES {
-            return Ok(RequestHeaderRead::TooLarge);
+            return Ok(RequestHeaderRead::TooLarge(bytes));
         }
     }
 }
@@ -63,8 +67,37 @@ pub(super) fn parse_request(request: &str) -> Result<(String, String, Option<Str
     Ok((method, target, range))
 }
 
+/// Both listeners must respect HEAD even when rejecting a partial request header.
+pub(super) async fn read_media_request(
+    stream: &mut TcpStream,
+) -> Result<Option<(String, String, Option<String>)>, String> {
+    let bytes = match read_request_header(stream).await? {
+        RequestHeaderRead::Empty => return Ok(None),
+        RequestHeaderRead::Complete(bytes) => bytes,
+        RequestHeaderRead::TooLarge(bytes) => {
+            let header = String::from_utf8_lossy(&bytes);
+            let method = header.split_whitespace().next().unwrap_or_default();
+            write_status(stream, method, 431, "Request Header Fields Too Large", b"request header too large").await?;
+            return Ok(None);
+        }
+        RequestHeaderRead::Incomplete(bytes) => {
+            let header = String::from_utf8_lossy(&bytes);
+            let method = header.split_whitespace().next().unwrap_or_default();
+            write_status(stream, method, 400, "Bad Request", b"incomplete request header").await?;
+            return Ok(None);
+        }
+    };
+    let (method, target, range) = parse_request(&String::from_utf8_lossy(&bytes))?;
+    if method != "GET" && method != "HEAD" {
+        write_status(stream, &method, 405, "Method Not Allowed", b"method not allowed").await?;
+        return Ok(None);
+    }
+    Ok(Some((method, target, range)))
+}
+
 pub(super) async fn write_status(
     stream: &mut TcpStream,
+    method: &str,
     code: u16,
     reason: &str,
     body: &[u8],
@@ -79,6 +112,9 @@ pub(super) async fn write_status(
         None,
     )
     .await?;
+    if method == "HEAD" {
+        return Ok(());
+    }
     stream
         .write_all(body)
         .await

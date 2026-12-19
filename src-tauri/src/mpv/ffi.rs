@@ -185,6 +185,12 @@ pub(crate) struct MpvEvent {
 
 #[repr(C)]
 #[derive(Debug)]
+pub(crate) struct MpvEventStartFile {
+    pub playlist_entry_id: i64,
+}
+
+#[repr(C)]
+#[derive(Debug)]
 pub(crate) struct MpvEventEndFile {
     pub reason: c_int,
     pub error: c_int,
@@ -198,6 +204,7 @@ unsafe extern "C" {
     pub(super) fn mpv_load_config_file(ctx: *mut c_void, filename: *const c_char) -> c_int;
     pub(super) fn mpv_initialize(ctx: *mut c_void) -> c_int;
     pub(super) fn mpv_command(ctx: *mut c_void, args: *const *const c_char) -> c_int;
+    pub(super) fn mpv_command_ret(ctx: *mut c_void, args: *const *const c_char, result: *mut mpv_node) -> c_int;
     pub(super) fn mpv_command_async(ctx: *mut c_void, reply_userdata: u64, args: *const *const c_char) -> c_int;
     pub(super) fn mpv_abort_async_command(ctx: *mut c_void, reply_userdata: u64);
     pub(super) fn mpv_set_option(

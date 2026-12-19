@@ -63,10 +63,11 @@ impl HttpUpstream {
         headers
     }
 
-    pub(super) fn hls_child(&self, playlist_url: &Url, child_url: Url) -> Self {
+    pub(super) fn hls_child(&self, playlist_url: &Url, child_url: Url, forward_credentials: bool) -> Self {
         let playlist_origin = playlist_url.origin();
         // A redirect can change the base URL without transferring its source's credentials.
-        let same_origin = child_url.origin() == playlist_origin
+        let same_origin = forward_credentials
+            && child_url.origin() == playlist_origin
             && self.url.origin() == playlist_origin;
         let basic_auth = url_basic_auth(&child_url)
             .or_else(|| self.basic_auth.clone().filter(|_| same_origin));
@@ -85,7 +86,7 @@ impl HttpUpstream {
     }
 
     pub(super) fn hls_resource_key(&self) -> String {
-        // The same URL may be referenced from several credential scopes within one cast lease.
+        // Redirects and nested playlists can reference a URL with different credentials.
         match self.credential_scope {
             Some(scope) => format!("hls:{scope}:{}", self.url),
             None => format!("hls::{}", self.url),

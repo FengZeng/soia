@@ -5,7 +5,7 @@ use super::dlna_end::DlnaEndDetector;
 use super::evidence::{vetoes_end, CastEndEvidence, CastEndOfFile};
 use crate::casting::{CastReceiverStatus, DlnaMediaStatus};
 use crate::commands::navigation::{self, CastAdvanceOutcome};
-use crate::protocol::{CastPhaseDto, CastSnapshotDto};
+use crate::protocol::{CastPhaseDto, CastSnapshotDto, PlaybackSnapshotDto};
 use crate::AppState;
 use tokio::time::{Duration, Instant};
 
@@ -31,14 +31,14 @@ pub(super) struct EndPlan<'a> {
 }
 
 impl EndPlan<'_> {
-    pub(super) fn restore_position(&self, position: Option<f64>, last_confirmed: f64) -> Option<f64> {
-        if self.ended_while_playing {
+    pub(super) fn restore_position(&self, position: Option<f64>, playback: &PlaybackSnapshotDto) -> Option<f64> {
+        if self.ended_while_playing || playback.playback_session_id.as_deref() != self.end.playback_session_id {
             return None;
         }
         Some(match self.end.evidence {
             CastEndEvidence::DlnaFinished(duration) | CastEndEvidence::DlnaStoppedTail { duration, .. }
                 if position.unwrap_or_default() == 0.0 => duration,
-            _ => last_confirmed,
+            _ => playback.position.max(0.0),
         })
     }
 }
@@ -338,6 +338,10 @@ mod tests {
         cast_end(evidence).matches_receiver(sample)
     }
 
+    fn playback_at(position: f64) -> PlaybackSnapshotDto {
+        PlaybackSnapshotDto { position, ..Default::default() }
+    }
+
     #[test]
     fn missed_poll_pending_control_and_new_intent_have_different_reset_scopes() {
         let start = Instant::now();
@@ -380,7 +384,7 @@ mod tests {
         let plan = autoplay.ready_plan(cast_end(evidence), &stopped, 7, false, start + Duration::from_secs(10),
             || panic!("exhausted attempts must not start another navigation")).unwrap();
         assert_eq!(plan.advance_generation, None);
-        assert_eq!(plan.restore_position(Some(0.0), 59.0), Some(60.0));
+        assert_eq!(plan.restore_position(Some(0.0), &playback_at(59.0)), Some(60.0));
     }
 
     #[test]
@@ -392,13 +396,51 @@ mod tests {
             let stopped = status(CastPhaseDto::Stopped, position, 260.0);
             let plan = autoplay.ready_plan(end, &stopped, 4, false, now, || false).unwrap();
             assert_eq!(plan.advance_generation, None);
-            assert_eq!(plan.restore_position(Some(position), 259.0), Some(expected));
+            assert_eq!(plan.restore_position(Some(position), &playback_at(259.0)), Some(expected));
         }
         let mut autoplay = CastAutoplay::new("cast", None, 0, false);
         let playing = status(CastPhaseDto::Playing, 260.0, 260.0);
         let end = cast_end(CastEndEvidence::PlayingEndpoint(260.0));
         let plan = autoplay.ready_plan(end, &playing, 4, true, now, || false).unwrap();
-        assert_eq!(plan.restore_position(Some(260.0), 260.0), None);
+        assert_eq!(plan.restore_position(Some(260.0), &playback_at(260.0)), None);
+    }
+
+    #[test]
+    fn takeover_before_next_poll_restores_the_last_confirmed_seek_in_the_same_playback_session() {
+        use crate::core::{playback_service::PlaybackService, state::PlaybackStatePublisher};
+
+        for seek in [1800.0, 120.0, 0.0] {
+            let playback = PlaybackStatePublisher::new();
+            let mut autoplay = CastAutoplay::new("cast", Some("original"), 0, false);
+            let last_poll = status(CastPhaseDto::Playing, 900.0, 3600.0);
+            playback.update(|local| {
+                local.playback_session_id = Some("original".into());
+                PlaybackService::apply_cast_presentation(local, &last_poll, Some(last_poll.position), false);
+            });
+            let seek_reply = status(CastPhaseDto::Playing, seek, 3600.0);
+            playback.update(|local| {
+                PlaybackService::apply_cast_presentation(local, &seek_reply, Some(seek), false);
+            });
+
+            // The receiver changed media before the first GET_STATUS after SEEK.
+            autoplay.reset();
+            let mut sample = receiver_sample(CastPhaseDto::Stopped, DlnaMediaStatus::Unconfirmed);
+            sample.media_replaced = true;
+            let stopped = status(sample.phase.clone(), 0.0, 0.0);
+            let projected = playback.update(|local| {
+                PlaybackService::apply_cast_presentation(local, &stopped, sample.position, false);
+            });
+            let end = CastEndOfFile {
+                playback_session_id: Some("original"), control_revision: 1, ..cast_end(CastEndEvidence::Stopped)
+            };
+            assert!(end.matches_receiver(&sample));
+            let plan = autoplay.ready_plan(end, &stopped, 0, false, Instant::now(), || true).unwrap();
+            assert_eq!(plan.advance_generation, None);
+            assert_eq!(plan.restore_position(sample.position, &projected), Some(seek));
+            assert_eq!(projected.duration, 3600.0);
+            let successor = playback.update(|local| local.playback_session_id = Some("next".into()));
+            assert_eq!(plan.restore_position(sample.position, &successor), None);
+        }
     }
 
     #[test]
