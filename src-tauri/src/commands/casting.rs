@@ -278,11 +278,66 @@ fn emit_devices(app: &tauri::AppHandle, devices: &[CastDeviceDto]) {
     }
 }
 
+// mpv's log only sees the local seek after a cast. Keep the receiver's decision
+// separately in development builds, without URLs, titles or device identifiers.
+fn log_dlna_autoplay(app: &tauri::AppHandle, message: String) {
+    log::info!("casting: DLNA {message}");
+    if cfg!(debug_assertions) {
+        let Ok(directory) = app.path().app_log_dir() else { return; };
+        let timestamp = chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, false);
+        tauri::async_runtime::spawn_blocking(move || {
+            use std::io::Write;
+
+            let path = directory.join("dlna-autoplay.log");
+            if path.metadata().is_ok_and(|meta| meta.len() >= 256 * 1024) {
+                let _ = std::fs::rename(&path, directory.join("dlna-autoplay.prev.log"));
+            }
+            if let Ok(mut log) = std::fs::OpenOptions::new().append(true).create(true).open(path) {
+                let _ = log.write_all(format!("{timestamp} {message}\n").as_bytes());
+            }
+        });
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DlnaProgress {
+    position: f64,
+    sampled_at: Instant,
+}
+
+#[derive(Clone, Copy)]
 struct DlnaPlayingSample {
     position: f64,
     duration: f64,
     sampled_at: Instant,
+    run_start: DlnaProgress,
     position_lost_at: Option<Instant>,
+    delivery: Option<u64>,
+}
+
+impl DlnaPlayingSample {
+    fn continues_at(&self, position: f64, duration: f64, at: Instant) -> bool {
+        let advance = position - self.position;
+        let elapsed = at.saturating_duration_since(self.sampled_at);
+        // RelTime is quantized to whole seconds. A stall, jump or rewind starts
+        // a new run, as do a pause and a change in the playback control revision.
+        self.duration == duration && self.position_lost_at.is_none()
+            && advance > 0.0 && at > self.sampled_at
+            && elapsed <= DLNA_END_SAMPLE_MAX_AGE
+            && (advance - elapsed.as_secs_f64()).abs() <= 1.0
+    }
+
+    fn reached_tail(&self, stopped_at: Instant) -> bool {
+        // A renderer may first report the final whole second just before it
+        // stops. Use the preceding run of real progress rather than a minimum
+        // residence time on that tick. The caller verifies the completed GET
+        // at STOPPED, even if it finished after the last PLAYING reply.
+        let progress = self.position - self.run_start.position;
+        let playing = self.sampled_at.saturating_duration_since(self.run_start.sampled_at);
+        let elapsed = stopped_at.saturating_duration_since(self.sampled_at);
+        (progress >= 1.0 && playing >= Duration::from_secs(1))
+            || elapsed + DLNA_END_POLL_INTERVAL / 2 >= Duration::from_secs(1)
+    }
 }
 
 #[derive(Default)]
@@ -297,12 +352,47 @@ impl DlnaEndDetector {
         snapshot: &CastSnapshotDto,
         sample: &CastReceiverStatus,
         sampled_at: Instant,
-    ) -> Option<f64> {
+        delivery: impl FnOnce() -> Option<u64>,
+    ) -> Option<CastEndEvidence> {
         if sample.phase == CastPhaseDto::Stopped && sample.dlna_media_status == DlnaMediaStatus::PositionUnavailable {
             *self = Self::default();
             return None;
         }
-        self.observe(snapshot, sample.position, sampled_at)
+        let previous = self.last_playing;
+        if let Some(duration) = self.observe(snapshot, sample.position, sampled_at) {
+            return Some(CastEndEvidence::DlnaFinished(duration));
+        }
+        if sample.phase == CastPhaseDto::Playing {
+            if let Some(last) = self.last_playing.as_mut() {
+                if last.duration - last.position == 1.0 && last.delivery.is_none() {
+                    last.delivery = delivery();
+                }
+            }
+            return None;
+        }
+
+        // The same renderer can clear RelTime or retain the final whole second.
+        let last = previous?;
+        let position = sample.position?;
+        let elapsed = sampled_at.saturating_duration_since(last.sampled_at);
+        if sample.phase == CastPhaseDto::Stopped
+            && sample.dlna_media_status == DlnaMediaStatus::CurrentMedia
+            && !sample.media_replaced
+            && (position == 0.0 || position == last.position)
+            && sample.duration == Some(last.duration)
+            && last.position_lost_at.is_none()
+            && last.position > 0.0 && last.position.fract() == 0.0
+            && last.duration - last.position == 1.0
+            && elapsed <= DLNA_END_SAMPLE_MAX_AGE
+            && last.reached_tail(sampled_at)
+        {
+            let delivery = delivery()?;
+            if last.delivery.is_some_and(|prior| prior != delivery) {
+                return None;
+            }
+            return Some(CastEndEvidence::DlnaStoppedTail { position, duration: last.duration, delivery });
+        }
+        None
     }
 
     fn observe(
@@ -325,11 +415,17 @@ impl DlnaEndDetector {
                     }) {
                         return None;
                     }
+                    let run_start = self.last_playing
+                        .filter(|last| last.continues_at(position, snapshot.duration, sampled_at))
+                        .map(|last| last.run_start)
+                        .unwrap_or(DlnaProgress { position, sampled_at });
                     self.last_playing = Some(DlnaPlayingSample {
                         position,
                         duration: snapshot.duration,
                         sampled_at,
+                        run_start,
                         position_lost_at: None,
+                        delivery: None,
                     });
                 } else if position == Some(0.0) {
                     self.last_playing = None;
@@ -422,6 +518,9 @@ impl DlnaAutoplayAttempt {
             (DlnaMediaStatus::PositionUnavailable, CastEndEvidence::DlnaFinished(_)) => sample.phase == CastPhaseDto::Stopped,
             (DlnaMediaStatus::PositionUnavailable, CastEndEvidence::DlnaPlayingTail { delivery: expected, .. }) => {
                 sample.phase == CastPhaseDto::Playing && delivery() == Some(expected)
+            }
+            (DlnaMediaStatus::PositionUnavailable, CastEndEvidence::DlnaStoppedTail { delivery: expected, .. }) => {
+                sample.phase == CastPhaseDto::Stopped && delivery() == Some(expected)
             }
             _ => false,
         };
@@ -581,6 +680,11 @@ pub(crate) fn start_cast_status_poll(app: tauri::AppHandle, session_id: String, 
                         break;
                     };
                     emit_cast_snapshot(&app, &disconnected);
+                    if is_dlna {
+                        log_dlna_autoplay(&app, format!(
+                            "disconnected failures={consecutive_failures} position={last_confirmed_position}"
+                        ));
+                    }
                     if let Err(error) = state
                         .playback_service
                         .restore_local_after_cast(last_confirmed_position)
@@ -630,15 +734,19 @@ pub(crate) fn start_cast_status_poll(app: tauri::AppHandle, session_id: String, 
             if let Some(position) = PlaybackService::cast_timeline_position(&snapshot, position) {
                 last_confirmed_position = position.max(0.0);
             }
+            let last_playing = if is_dlna && sample.phase == CastPhaseDto::Stopped {
+                dlna_end.last_playing
+            } else { None };
             let dlna_end_vetoed = matches!(sample.dlna_media_status,
                 DlnaMediaStatus::TransportError | DlnaMediaStatus::UnconfirmedEndOfMedia
                     | DlnaMediaStatus::MediaIdentityUnavailable
             );
+            let latest_delivery = || crate::media_gateway::cast_local_file_tail_delivery(&session_id);
             let dlna_finish = if sample.media_replaced || dlna_end_vetoed {
                 dlna_end = DlnaEndDetector::default();
                 None
             } else if is_dlna {
-                dlna_end.observe_sample(&snapshot, &sample, sampled_at)
+                dlna_end.observe_sample(&snapshot, &sample, sampled_at, latest_delivery)
             } else { None };
             if is_dlna
                 && snapshot.phase == CastPhaseDto::Playing
@@ -659,8 +767,8 @@ pub(crate) fn start_cast_status_poll(app: tauri::AppHandle, session_id: String, 
                 playing_at_end.observe(&snapshot, sampled_at)
             };
             let dlna_reported_end = is_dlna && sample.dlna_media_status == DlnaMediaStatus::EndOfMedia;
-            let playing_tail = if is_dlna {
-                dlna_playing_tail.observe(&sample, || crate::media_gateway::cast_local_file_tail_delivery(&session_id))
+            let dlna_tail = if is_dlna {
+                dlna_playing_tail.observe(&sample, latest_delivery)
             } else { None };
             let reported = sample.ended_naturally;
             let end_for = |evidence| CastEndOfFile {
@@ -676,7 +784,6 @@ pub(crate) fn start_cast_status_poll(app: tauri::AppHandle, session_id: String, 
                 // keeps returning the same terminal sample.
                 attempt.stop_if_superseded(current_generation);
             }
-            let latest_delivery = || crate::media_gateway::cast_local_file_tail_delivery(&session_id);
             let unavailable_confirmation = dlna_autoplay.as_mut().is_some_and(|attempt| {
                 attempt.retain_unavailable_confirmation(&sample, Instant::now(), latest_delivery)
                     && end_for(attempt.evidence).intent_is_current(&state)
@@ -686,11 +793,11 @@ pub(crate) fn start_cast_status_poll(app: tauri::AppHandle, session_id: String, 
             {
                 continue;
             }
-            let dlna_reported_stop = (is_dlna && reported).then_some(snapshot.duration);
+            let dlna_reported_stop = (is_dlna && reported).then_some(CastEndEvidence::DlnaFinished(snapshot.duration));
             let dlna_candidate = if dlna_reported_end {
                 Some(CastEndEvidence::DlnaEndOfMedia)
             } else {
-                playing_tail.or(dlna_finish.or(dlna_reported_stop).map(CastEndEvidence::DlnaFinished))
+                dlna_tail.or(dlna_finish).or(dlna_reported_stop)
             };
             // Confirmation performs its own SOAP reads and can interrupt the ordinary poll
             // cadence. Keep already-qualified evidence while fresh samples still confirm it.
@@ -727,10 +834,29 @@ pub(crate) fn start_cast_status_poll(app: tauri::AppHandle, session_id: String, 
             }
             let try_autoplay = ended_naturally && dlna_autoplay.as_ref().is_none_or(|attempt| !attempt.finished())
                 && crate::commands::navigation::is_auto_play_enabled(&app);
+            if is_dlna && snapshot.phase == CastPhaseDto::Stopped {
+                let age_ms = |at| sampled_at.saturating_duration_since(at).as_millis();
+                let previous = last_playing.map(|last| (last.position, last.duration, age_ms(last.sampled_at)));
+                let run = last_playing.map(|last| (last.run_start.position, age_ms(last.run_start.sampled_at)));
+                let delivered_before_stop = last_playing.is_some_and(|last| last.delivery.is_some());
+                let lost = last_playing.is_some_and(|last| last.position_lost_at.is_some());
+                let delivered = latest_delivery();
+                let changed = last_playing.and_then(|last| last.delivery).is_some_and(|id| Some(id) != delivered);
+                log_dlna_autoplay(&app, format!(
+                    "stopped position={position:?} duration={:?} previous(pos,duration,age_ms)={previous:?} \
+                     run(start_pos,age_ms)={run:?} lost={lost} status={:?} replaced={} delivered={} \
+                     delivered_before_stop={delivered_before_stop} \
+                     delivery_changed={changed} evidence={evidence:?} autoplay={try_autoplay}",
+                    sample.duration, sample.dlna_media_status, sample.media_replaced, delivered.is_some(),
+                ));
+            }
             if try_autoplay {
                 let expected_generation = dlna_autoplay.as_ref().map_or(current_generation, |attempt| attempt.generation);
                 drop(playback_command_lock);
                 let outcome = crate::commands::navigation::advance_cast_after_eof(&app, &state, &end, expected_generation).await;
+                if is_dlna {
+                    log_dlna_autoplay(&app, format!("autoplay evidence={evidence:?} outcome={outcome:?}"));
+                }
                 if let Some(attempt) = &mut dlna_autoplay {
                     attempt.record_outcome(&outcome, Instant::now());
                 }
@@ -773,7 +899,8 @@ pub(crate) fn start_cast_status_poll(app: tauri::AppHandle, session_id: String, 
             }
 
             let position = match evidence {
-                CastEndEvidence::DlnaFinished(duration) if position.unwrap_or_default() == 0.0 => duration,
+                CastEndEvidence::DlnaFinished(duration) | CastEndEvidence::DlnaStoppedTail { duration, .. }
+                    if position.unwrap_or_default() == 0.0 => duration,
                 _ => last_confirmed_position,
             };
             if let Err(error) = state.casting_service.disconnect().await {
@@ -875,6 +1002,20 @@ mod tests {
     }
 
     #[test]
+    fn pending_stopped_tail_requires_unchanged_transport_and_delivery_during_a_read_failure() {
+        let start = Instant::now();
+        let mut attempt = DlnaAutoplayAttempt {
+            evidence: CastEndEvidence::DlnaStoppedTail { position: 50.0, duration: 51.0, delivery: 7 },
+            generation: 4, attempts_left: 2, retry_at: start,
+        };
+        let mut sample = receiver_sample(CastPhaseDto::Stopped, DlnaMediaStatus::PositionUnavailable);
+        assert!(attempt.retain_unavailable_confirmation(&sample, start, || Some(7)));
+        assert!(!attempt.retain_unavailable_confirmation(&sample, start, || Some(8)));
+        sample.phase = CastPhaseDto::Playing;
+        assert!(!attempt.retain_unavailable_confirmation(&sample, start, || Some(7)));
+    }
+
+    #[test]
     fn dlna_explicit_end_retries_when_media_identity_recovers_without_rearming() {
         let start = Instant::now();
         let evidence = CastEndEvidence::DlnaEndOfMedia;
@@ -914,12 +1055,12 @@ mod tests {
         let unavailable = receiver_sample(CastPhaseDto::Stopped, DlnaMediaStatus::PositionUnavailable);
         detector.observe(&playing, Some(50.0), start);
         let stop_at = start + Duration::from_millis(1250);
-        assert_eq!(detector.observe_sample(&stopped, &unavailable, stop_at), None);
+        assert!(detector.observe_sample(&stopped, &unavailable, stop_at, || None).is_none());
 
         let reset = receiver_sample(CastPhaseDto::Stopped, DlnaMediaStatus::Unconfirmed);
-        assert_eq!(detector.observe_sample(&stopped, &reset, stop_at), None);
+        assert!(detector.observe_sample(&stopped, &reset, stop_at, || None).is_none());
         detector.observe(&playing, Some(50.0), start);
-        let evidence = CastEndEvidence::DlnaFinished(detector.observe_sample(&stopped, &reset, stop_at).unwrap());
+        let evidence = detector.observe_sample(&stopped, &reset, stop_at, || None).unwrap();
         let mut pending = None;
         assert!(DlnaAutoplayAttempt::observe(&mut pending, Some(evidence), 10, stop_at, |_| false).is_some());
         let attempt = pending.as_mut().unwrap();
@@ -952,6 +1093,163 @@ mod tests {
         assert!(!attempt.finished());
         assert!(attempt.retain_unavailable_confirmation(&sample, start + DLNA_AUTOPLAY_CONFIRMATION_GRACE, || None));
         assert!(attempt.finished());
+    }
+
+    #[test]
+    fn dlna_stopped_tail_accepts_both_receiver_reports_despite_poll_jitter() {
+        let start = Instant::now() + Duration::from_secs(1);
+        for gap in [Some(245), Some(180), None, Some(250), Some(310)] {
+            for (position, age_ms) in [(259.0, 877), (0.0, 897), (259.0, 897), (0.0, 877), (259.0, 1050)] {
+                let mut detector = DlnaEndDetector::default();
+                let mut tail = DlnaPlayingTail::default();
+                let mut observe = |phase: CastPhaseDto, pos: f64, at: Instant| {
+                    let snapshot = status(phase.clone(), pos, 260.0);
+                    let mut sample = receiver_sample(phase, DlnaMediaStatus::CurrentMedia);
+                    sample.position = Some(pos);
+                    sample.duration = Some(260.0);
+                    sample.observed_at = Some(at.into_std());
+                    let finish = detector.observe_sample(&snapshot, &sample, at, || Some(7));
+                    tail.observe(&sample, || Some(7)).or(finish)
+                };
+                if let Some(gap) = gap {
+                    assert!(observe(CastPhaseDto::Playing, 258.0, start - Duration::from_millis(gap)).is_none());
+                }
+                for ms in [0, 241, 499, 731] {
+                    assert!(observe(CastPhaseDto::Playing, 259.0, start + Duration::from_millis(ms)).is_none());
+                }
+                let at = start + Duration::from_millis(age_ms);
+                let candidate = observe(CastPhaseDto::Stopped, position, at);
+                let mut pending = None;
+                let evidence = DlnaAutoplayAttempt::observe(&mut pending, candidate, 4, at, |_| false);
+                assert!(matches!(evidence,
+                    Some(CastEndEvidence::DlnaStoppedTail { position: end, duration: 260.0, delivery: 7 }) if end == position
+                ), "position={position}, age={age_ms}ms, previous poll gap={gap:?}, evidence={evidence:?}");
+                assert!(!pending.unwrap().waiting(at));
+                assert!(observe(CastPhaseDto::Stopped, position, at + DLNA_END_POLL_INTERVAL).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn dlna_stopped_tail_uses_confirmed_progress_but_not_a_seek_or_interrupted_run() {
+        let start = Instant::now();
+        for (phase, before, gap, delivery, expected) in [
+            (CastPhaseDto::Playing, 258.0, 1158, Some(7), true),
+            (CastPhaseDto::Playing, 258.0, 1158, Some(8), false),
+            (CastPhaseDto::Playing, 258.0, 1158, None, false),
+            (CastPhaseDto::Paused, 258.0, 1158, Some(7), false),
+            (CastPhaseDto::Buffering, 258.0, 1158, Some(7), false),
+            (CastPhaseDto::Playing, 20.0, 1158, Some(7), false),
+            (CastPhaseDto::Playing, 260.0, 1158, Some(7), false),
+            (CastPhaseDto::Playing, 258.0, 5000, Some(7), false),
+        ] {
+            let mut detector = DlnaEndDetector::default();
+            detector.observe(&status(phase, before, 260.0), Some(before), start);
+            let tick = start + Duration::from_millis(gap);
+            let playing = status(CastPhaseDto::Playing, 259.0, 260.0);
+            let mut sample = receiver_sample(CastPhaseDto::Playing, DlnaMediaStatus::CurrentMedia);
+            sample.position = Some(259.0);
+            sample.duration = Some(260.0);
+            assert!(detector.observe_sample(&playing, &sample, tick, || Some(7)).is_none());
+            sample.phase = CastPhaseDto::Stopped;
+            let stopped = status(CastPhaseDto::Stopped, 259.0, 260.0);
+            let at = tick + Duration::from_millis(538);
+            let evidence = detector.observe_sample(&stopped, &sample, at, || delivery);
+            assert_eq!(evidence.is_some(), expected);
+            assert!(detector.observe_sample(&stopped, &sample, at + Duration::from_secs(1), || Some(7)).is_none());
+        }
+    }
+
+    #[test]
+    fn dlna_continuous_playback_reaches_the_tail_even_when_the_last_two_ticks_arrive_late() {
+        let start = Instant::now();
+        // The local handoff lasted 261.421s. First sightings of 258 and 259
+        // were 1696ms and 538ms before the receiver stopped, respectively.
+        for stopped_position in [259.0, 0.0] {
+            let mut detector = DlnaEndDetector::default();
+            let mut report = |phase: CastPhaseDto, position: f64, ms: u64| {
+                let at = start + Duration::from_millis(ms);
+                let snapshot = status(phase.clone(), position, 260.0);
+                let mut sample = receiver_sample(phase, DlnaMediaStatus::CurrentMedia);
+                sample.position = Some(position);
+                sample.duration = Some(260.0);
+                sample.observed_at = Some(at.into_std());
+                detector.observe_sample(&snapshot, &sample, at, || Some(7))
+            };
+            for second in 0..258 {
+                assert!(report(CastPhaseDto::Playing, second as f64, second * 1000 + 900).is_none());
+            }
+            for (ms, position) in [
+                (259725, 258.0), (260190, 258.0), (260530, 258.0),
+                (260883, 259.0), (261132, 259.0),
+            ] {
+                assert!(report(CastPhaseDto::Playing, position, ms).is_none());
+            }
+            let evidence = report(CastPhaseDto::Stopped, stopped_position, 261421);
+            assert!(matches!(evidence, Some(CastEndEvidence::DlnaStoppedTail {
+                position, duration: 260.0, delivery: 7,
+            }) if position == stopped_position), "stopped at {stopped_position}: {evidence:?}");
+            assert!(report(CastPhaseDto::Stopped, stopped_position, 261671).is_none());
+        }
+    }
+
+    #[test]
+    fn dlna_delivery_can_finish_between_the_last_playing_sample_and_stop() {
+        let start = Instant::now();
+        for (tick_ms, stop_ms, expected) in [(1158, 1696, true), (1190, 1999, true), (250, 1050, false), (2200, 3000, false)] {
+            let mut detector = DlnaEndDetector::default();
+            let before = status(CastPhaseDto::Playing, 258.0, 260.0);
+            detector.observe(&before, Some(258.0), start);
+            let playing = status(CastPhaseDto::Playing, 259.0, 260.0);
+            detector.observe(&playing, Some(259.0), start + Duration::from_millis(tick_ms));
+            let stop = status(CastPhaseDto::Stopped, 259.0, 260.0);
+            let mut sample = receiver_sample(CastPhaseDto::Stopped, DlnaMediaStatus::CurrentMedia);
+            sample.position = Some(259.0);
+            sample.duration = Some(260.0);
+            let at = start + Duration::from_millis(stop_ms);
+            assert_eq!(detector.observe_sample(&stop, &sample, at, || Some(7)).is_some(), expected);
+            assert!(detector.observe_sample(&stop, &sample, at + DLNA_END_POLL_INTERVAL, || Some(7)).is_none());
+        }
+    }
+
+    #[test]
+    fn dlna_stopped_tail_requires_a_verified_file_and_a_fresh_whole_second() {
+        let start = Instant::now();
+        let mut reset = receiver_sample(CastPhaseDto::Stopped, DlnaMediaStatus::CurrentMedia);
+        reset.position = Some(0.0);
+        reset.duration = Some(260.0);
+        let retained = CastReceiverStatus { position: Some(259.0), ..reset.clone() };
+        for (sample, position, elapsed_ms, delivery) in [
+            (reset.clone(), 259.0, 800, Some(7)),
+            (reset.clone(), 259.0, 874, Some(7)),
+            (reset.clone(), 259.0, 897, None),
+            (reset.clone(), 258.0, 897, Some(7)),
+            (reset.clone(), 259.05, 897, Some(7)),
+            (reset.clone(), 259.0, 4000, Some(7)),
+            (retained.clone(), 259.0, 800, Some(7)),
+            (retained.clone(), 259.0, 874, Some(7)),
+            (retained.clone(), 259.0, 877, None),
+            (retained.clone(), 259.0, 877, Some(8)),
+            (retained.clone(), 259.0, 3250, Some(7)),
+            (retained.clone(), 258.0, 877, Some(7)),
+            (CastReceiverStatus { position: Some(258.0), ..retained.clone() }, 259.0, 877, Some(7)),
+            (CastReceiverStatus { dlna_media_status: DlnaMediaStatus::TransportError, ..retained }, 259.0, 877, Some(7)),
+            (CastReceiverStatus { media_replaced: true, ..reset.clone() }, 259.0, 897, Some(7)),
+            (CastReceiverStatus { duration: Some(261.0), ..reset.clone() }, 259.0, 897, Some(7)),
+            (CastReceiverStatus { position: None, ..reset.clone() }, 259.0, 897, Some(7)),
+            (CastReceiverStatus { dlna_media_status: DlnaMediaStatus::Unconfirmed, ..reset.clone() }, 259.0, 897, Some(7)),
+        ] {
+            let mut detector = DlnaEndDetector::default();
+            let playing = status(CastPhaseDto::Playing, position, 260.0);
+            let mut progress = receiver_sample(CastPhaseDto::Playing, DlnaMediaStatus::CurrentMedia);
+            progress.position = Some(position);
+            progress.duration = Some(260.0);
+            assert!(detector.observe_sample(&playing, &progress, start, || Some(7)).is_none());
+            let at = start + Duration::from_millis(elapsed_ms);
+            let stop = status(CastPhaseDto::Stopped, sample.position.unwrap_or_default(), sample.duration.unwrap());
+            assert!(detector.observe_sample(&stop, &sample, at, || delivery).is_none());
+            assert!(detector.observe_sample(&stop, &sample, at + DLNA_END_POLL_INTERVAL, || Some(7)).is_none());
+        }
     }
 
     #[test]

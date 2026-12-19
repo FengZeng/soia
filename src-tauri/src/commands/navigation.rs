@@ -90,13 +90,14 @@ pub(crate) struct CastEndOfFile<'a> {
     pub evidence: CastEndEvidence,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum CastEndEvidence {
     Stopped,
     Reported,
     DlnaEndOfMedia,
     DlnaFinished(f64),
     DlnaPlayingTail { position: f64, duration: f64, delivery: u64 },
+    DlnaStoppedTail { position: f64, duration: f64, delivery: u64 },
     PlayingEndpoint(f64),
 }
 
@@ -124,6 +125,11 @@ impl CastEndEvidence {
                 && cast.dlna_media_status == DlnaMediaStatus::CurrentMedia
                 && cast.position == Some(position)
                 && cast.duration == Some(duration),
+            Self::DlnaStoppedTail { position, duration, .. } => cast.phase == CastPhaseDto::Stopped
+                && cast.dlna_media_status == DlnaMediaStatus::CurrentMedia
+                // The receiver may finish clearing its position during source preparation.
+                && (cast.position == Some(position) || cast.position == Some(0.0))
+                && cast.duration == Some(duration),
             Self::PlayingEndpoint(duration) => match cast.phase {
                 CastPhaseDto::Playing => cast.duration == Some(duration)
                     && cast.position.is_some_and(|position| position >= duration),
@@ -135,12 +141,15 @@ impl CastEndEvidence {
 
     fn matches_delivery(self, current_delivery: impl FnOnce() -> Option<u64>) -> bool {
         match self {
-            Self::DlnaPlayingTail { delivery, .. } => current_delivery() == Some(delivery),
+            Self::DlnaPlayingTail { delivery, .. } | Self::DlnaStoppedTail { delivery, .. } => {
+                current_delivery() == Some(delivery)
+            }
             _ => true,
         }
     }
 }
 
+#[derive(Debug)]
 pub(crate) enum CastAdvanceOutcome {
     Advanced,
     Retry(u64),
@@ -1021,6 +1030,53 @@ mod tests {
             assert!(!evidence.matches(&latest));
         }
         assert!(CastEndEvidence::DlnaEndOfMedia.matches(&latest));
+    }
+
+    #[test]
+    fn dlna_rounded_reset_requires_the_same_zero_position_and_completed_transfer() {
+        let evidence = CastEndEvidence::DlnaStoppedTail { position: 0.0, duration: 260.0, delivery: 7 };
+        let mut reset = status(CastPhaseDto::Stopped);
+        reset.duration = Some(260.0);
+        reset.dlna_media_status = DlnaMediaStatus::CurrentMedia;
+        assert!(evidence.matches(&reset) && evidence.matches_delivery(|| Some(7)));
+        assert!(!evidence.matches_delivery(|| Some(8)));
+        assert!(!evidence.matches_delivery(|| None));
+        for changed in [
+            CastReceiverStatus { phase: CastPhaseDto::Playing, ..reset.clone() },
+            CastReceiverStatus { position: None, ..reset.clone() },
+            CastReceiverStatus { position: Some(259.0), ..reset.clone() },
+            CastReceiverStatus { duration: Some(0.0), ..reset.clone() },
+            CastReceiverStatus { media_replaced: true, ..reset.clone() },
+            CastReceiverStatus { dlna_media_status: DlnaMediaStatus::Unconfirmed, ..reset },
+        ] {
+            assert!(!evidence.matches(&changed));
+        }
+    }
+
+    #[test]
+    fn stopped_tail_rechecks_the_same_receiver_state_and_completed_transfer_before_load() {
+        let evidence = CastEndEvidence::DlnaStoppedTail { position: 59.0, duration: 60.0, delivery: 7 };
+        let mut stopped = status(CastPhaseDto::Stopped);
+        stopped.position = Some(59.0);
+        stopped.dlna_media_status = DlnaMediaStatus::CurrentMedia;
+        assert!(evidence.matches(&stopped));
+        let cleared = CastReceiverStatus { position: Some(0.0), ..stopped.clone() };
+        assert!(evidence.matches(&cleared));
+        assert!(evidence.matches_delivery(|| Some(7)));
+        assert!(!evidence.matches_delivery(|| Some(8)));
+        assert!(!evidence.matches_delivery(|| None));
+        for changed in [
+            CastReceiverStatus { phase: CastPhaseDto::Playing, ..stopped.clone() },
+            CastReceiverStatus { phase: CastPhaseDto::Paused, ..stopped.clone() },
+            CastReceiverStatus { position: None, ..stopped.clone() },
+            CastReceiverStatus { position: Some(58.0), ..stopped.clone() },
+            CastReceiverStatus { duration: Some(61.0), ..stopped.clone() },
+            CastReceiverStatus { media_replaced: true, ..stopped.clone() },
+            CastReceiverStatus { dlna_media_status: DlnaMediaStatus::Unconfirmed, ..stopped.clone() },
+            CastReceiverStatus { dlna_media_status: DlnaMediaStatus::TransportError, ..stopped },
+        ] {
+            assert!(!evidence.matches(&changed));
+        }
     }
 
     #[test]
