@@ -1,4 +1,5 @@
-use super::{is_loopback_media_url, parse_content_range, validate_range_response, ByteRange};
+use super::is_loopback_media_url;
+use super::range::{parse_content_range, validate_range_response, ByteRange};
 use crate::mpv::DiscImageProbe;
 use reqwest::header::{ACCEPT_ENCODING, CONTENT_RANGE, RANGE};
 use reqwest::{Client, StatusCode};
@@ -160,7 +161,7 @@ impl DiscImageReader {
 #[cfg(test)]
 mod tests {
     use super::{DiscImageReader, PROBE_BLOCK_SIZE};
-    use crate::media_gateway::{parse_request, read_request_header, write_response, RequestHeaderRead};
+    use crate::media_gateway::wire::{parse_request, read_request_header, write_response, RequestHeaderRead};
     use reqwest::Client;
     use std::time::Duration;
     use tokio::io::AsyncWriteExt;

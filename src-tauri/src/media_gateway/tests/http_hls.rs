@@ -1,10 +1,13 @@
-use super::super::{
-    cast_media_leases, create_loopback_http_media_url_with_options, lookup_media_source,
-    register_media_source, remove_media_sources, revoke_cast_media_session, send_http_request,
-    CastMediaEndpoint, HttpMediaSourceBackend, HttpSourceOptions, HttpUpstream,
-    LOOPBACK_MEDIA_BASE_URL,
-};
 use super::{read_origin_request_raw, send_lan_media_request, CastMediaLease};
+use crate::media_gateway::backends::HttpMediaSourceBackend;
+use crate::media_gateway::cast::{cast_media_leases, CastMediaEndpoint};
+use crate::media_gateway::http::request::send_http_request;
+use crate::media_gateway::listener::LOOPBACK_MEDIA_BASE_URL;
+use crate::media_gateway::registry::{register_media_source, remove_media_sources};
+use crate::media_gateway::router::lookup_media_source;
+use crate::media_gateway::{
+    create_loopback_http_media_url_with_options, revoke_cast_media_session, HttpSourceOptions, HttpUpstream,
+};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;

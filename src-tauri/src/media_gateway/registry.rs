@@ -1,21 +1,24 @@
 use super::MediaSourceBackend;
 use log::debug;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-pub(super) const MEDIA_SOURCE_IDLE_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
+const MEDIA_SOURCE_IDLE_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
 const MEDIA_SOURCE_CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
 const MEDIA_SOURCE_MAX_ENTRIES: usize = 8192;
 const MEDIA_SOURCE_TARGET_ENTRIES: usize = 6144;
 
-pub(super) struct MediaSourceEntry {
-    pub(super) backend: Arc<dyn MediaSourceBackend>,
-    pub(super) last_access: Instant,
+static MEDIA_SOURCE_REGISTRY: OnceLock<Mutex<MediaSourceRegistry>> =
+    OnceLock::new();
+
+struct MediaSourceEntry {
+    backend: Arc<dyn MediaSourceBackend>,
+    last_access: Instant,
 }
 
 pub(super) struct MediaSourceRegistry {
-    pub(super) entries: HashMap<String, MediaSourceEntry>,
+    entries: HashMap<String, MediaSourceEntry>,
     last_cleanup: Instant,
 }
 
@@ -49,7 +52,6 @@ impl MediaSourceRegistry {
         Some(entry.backend.clone())
     }
 
-    #[allow(dead_code)] // Used by cast-session revocation once CastingService is registered.
     pub(super) fn remove(&mut self, token: &str) -> Option<Arc<dyn MediaSourceBackend>> {
         self.entries.remove(token).map(|entry| entry.backend)
     }
@@ -78,7 +80,7 @@ impl MediaSourceRegistry {
         self.cleanup_idle(now);
     }
 
-    pub(super) fn cleanup_idle(&mut self, now: Instant) {
+    fn cleanup_idle(&mut self, now: Instant) {
         let before = self.entries.len();
         self.entries
             .retain(|_, entry| now.duration_since(entry.last_access) <= MEDIA_SOURCE_IDLE_TIMEOUT);
@@ -108,5 +110,55 @@ impl MediaSourceRegistry {
         }
         self.last_cleanup = now;
         debug!("media gateway: evicted {remove_count} backend token(s) to enforce registry limit");
+    }
+}
+
+pub(super) fn media_source_registry() -> &'static Mutex<MediaSourceRegistry> {
+    MEDIA_SOURCE_REGISTRY.get_or_init(|| Mutex::new(MediaSourceRegistry::new()))
+}
+
+pub(super) fn register_media_source(backend: Arc<dyn MediaSourceBackend>) -> Option<String> {
+    let token = uuid::Uuid::now_v7().to_string();
+    media_source_registry().lock().ok()?.insert(token.clone(), backend);
+    Some(token)
+}
+
+pub(super) fn remove_media_sources(source_ids: impl IntoIterator<Item = String>) {
+    let removed_backends = {
+        let Ok(mut sources) = media_source_registry().lock() else {
+            return;
+        };
+        source_ids
+            .into_iter()
+            .filter_map(|source_id| sources.remove(&source_id))
+            .collect::<Vec<_>>()
+    };
+    for backend in &removed_backends {
+        backend.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::media_gateway::tests::TestBackend;
+
+    #[test]
+    fn backend_registry_reuses_origin_and_removes_idle_entries() {
+        let mut registry = MediaSourceRegistry::new();
+        registry.insert("token-a".to_string(), Arc::new(TestBackend::new("https://example.test/a.mp4")));
+
+        assert_eq!(
+            registry
+                .find_token_matching(|backend| backend.origin() == "https://example.test/a.mp4")
+                .as_deref(),
+            Some("token-a")
+        );
+        assert_eq!(registry.get("token-a").unwrap().label(), "test");
+
+        let now = Instant::now();
+        registry.entries.get_mut("token-a").unwrap().last_access = now - MEDIA_SOURCE_IDLE_TIMEOUT - Duration::from_secs(1);
+        registry.cleanup_idle(now);
+        assert!(registry.get("token-a").is_none());
     }
 }
