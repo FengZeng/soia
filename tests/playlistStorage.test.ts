@@ -66,6 +66,7 @@ let failPages = false;
 let subscription: ((value: typeof current) => void) | null = null;
 let snapshotGate: ReturnType<typeof deferred<typeof current>> | null = null;
 let unsubscribed = false;
+const deletions: unknown[] = [];
 const client = {
     getSnapshot: async () => {
         snapshotCalls += 1;
@@ -88,6 +89,12 @@ const client = {
     mutate: async (mutation: { type: string; loopMode?: string }) => {
         if (mutation.type === "setLoopMode") current = { ...current, loopMode: mutation.loopMode! };
         return { playlist: null, collectionRevision: current.collectionRevision };
+    },
+    deleteConfirmed: async (request: { playlistId: string; expectedCollectionRevision: number }, token: string | null) => {
+        deletions.push([request, token]);
+        if (request.expectedCollectionRevision !== current.collectionRevision) throw new Error("revision conflict");
+        current = snapshot(current.playlists.filter((item) => item.id !== request.playlistId), current.collectionRevision + 1);
+        return 1;
     },
     playEntry: async () => ({ accepted: true }),
 };
@@ -185,6 +192,21 @@ try {
     await state.loadFromCore();
     assert.equal(state.activePlaylistId.value, null);
     assert.equal(state.isLoadingEntries.value, false);
+
+    // A stale confirmation cannot silently delete the current version. Even a
+    // missed snapshot must be refreshed before the next confirmation.
+    await assert.rejects(state.deletePlaylist("b", 1, null));
+    await assert.rejects(state.deletePlaylist("favorites", 1, null));
+    assert.equal(deletions.length, 0);
+    current = snapshot([summary("b", 1, 3)], 6);
+    await assert.rejects(state.deletePlaylist("b", 2, "old"), /revision conflict/);
+    assert.equal(state.findPlaylistById("b")?.coreRevision, 3);
+    assert.equal(await state.deletePlaylist("b", 3, "new"), 1);
+    assert.equal(state.findPlaylistById("b"), null);
+    assert.deepEqual(deletions, [
+        [{ type: "delete", playlistId: "b", expectedPlaylistRevision: 2, expectedCollectionRevision: 5 }, "old"],
+        [{ type: "delete", playlistId: "b", expectedPlaylistRevision: 3, expectedCollectionRevision: 6 }, "new"],
+    ]);
 } finally {
     app.unmount();
 }

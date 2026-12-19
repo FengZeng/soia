@@ -3,7 +3,7 @@ use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
-fn playlist_folder_name(name: &str) -> String {
+pub(super) fn playlist_folder_name(name: &str) -> String {
     let mut folder = String::new();
     for ch in name.trim().chars() {
         let ch = if ch.is_control() || r#"<>:"/\|?*"#.contains(ch) { '_' } else { ch };
@@ -28,7 +28,7 @@ fn playlist_folder_name(name: &str) -> String {
     folder.to_owned()
 }
 
-fn check_directory(path: &Path) -> io::Result<()> {
+pub(super) fn check_directory(path: &Path) -> io::Result<()> {
     let metadata = fs::symlink_metadata(path)?;
     #[cfg(windows)]
     {
@@ -44,11 +44,12 @@ fn check_directory(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn playlist_directory(root: &Path, playlist_name: &str) -> io::Result<PathBuf> {
-    let directory = root.join(playlist_folder_name(playlist_name));
-    fs::create_dir_all(&directory)?;
-    check_directory(&directory)?;
-    Ok(directory)
+pub(super) fn prepare_directory(directory: &Path, custom: bool) -> io::Result<()> {
+    // A manually picked folder must still exist, e.g. on a removable drive.
+    if !custom {
+        fs::create_dir_all(directory)?;
+    }
+    check_directory(directory)
 }
 
 pub(super) fn publish_staged(source: &Path, directory: &Path) -> io::Result<PathBuf> {
@@ -115,10 +116,19 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_custom_folder_is_not_recreated_or_redirected() {
+        let root = TempDir::new();
+        let folder = root.0.join("Drive").join("Music");
+        assert_eq!(prepare_directory(&folder, true).unwrap_err().kind(), ErrorKind::NotFound);
+        assert!(!folder.exists());
+    }
+
+    #[test]
     fn publishing_preserves_existing_files_and_the_video_id_suffix() {
         let root = TempDir::new();
         let base = root.0.join("Downloads");
-        let destination = playlist_directory(&base, "../../Music").unwrap();
+        let destination = base.join(playlist_folder_name("../../Music"));
+        prepare_directory(&destination, false).unwrap();
         assert_eq!(destination.parent(), Some(base.as_path()));
         let filename = "Song [X0-3a2B_yZ1].mp4";
         let source = root.0.join(filename);
@@ -135,11 +145,12 @@ mod tests {
     #[test]
     fn refusing_links_is_rechecked_at_publish_time() {
         let root = TempDir::new();
-        let destination = playlist_directory(&root.0, "Music").unwrap();
+        let destination = root.0.join(playlist_folder_name("Music"));
+        prepare_directory(&destination, false).unwrap();
         let outside = TempDir::new();
         fs::remove_dir(&destination).unwrap();
         std::os::unix::fs::symlink(&outside.0, &destination).unwrap();
-        assert!(playlist_directory(&root.0, "Music").is_err());
+        assert!(prepare_directory(&destination, false).is_err());
         let source = root.0.join("file.mp4");
         fs::write(&source, b"video").unwrap();
         assert!(publish_staged(&source, &destination).is_err());

@@ -21,16 +21,16 @@ class MockChannel<T> {
   }
 }
 
+type CaptureArgs = { playlistId: string; playlistName: string };
+
 type DownloadArgs = {
-  playlistId: string;
-  playlistName: string;
-  downloadRootId: number;
+  downloadSettingsId: number;
   url: string;
   onProgress: MockChannel<YoutubeDownloadProgress>;
 };
 
 const createHarness = (context: TestContext, playlists: Playlist[]) => {
-  const pendingCalls: Array<DownloadArgs & {
+  const pendingCalls: Array<DownloadArgs & CaptureArgs & {
     resolve: (path: string) => void;
     reject: (message: string) => void;
   }> = [];
@@ -38,6 +38,7 @@ const createHarness = (context: TestContext, playlists: Playlist[]) => {
   const reveals: Array<{ playlistId: string; url: string }> = [];
   const files = new Map<string, Record<string, string>>();
   const roots = { current: "/downloads", captured: [] as string[], closed: [] as number[], fail: false };
+  const jobs: CaptureArgs[] = [];
   const module = { exports: {} };
   const loadDependency = (name: string) => {
     if (name === "vue") return { ...require(name), onMounted: () => {}, onUnmounted: () => {} };
@@ -51,25 +52,29 @@ const createHarness = (context: TestContext, playlists: Playlist[]) => {
           constructor(id: number) { this.rid = id; }
           async close() { roots.closed.push(this.rid); }
         },
-        invoke: (command: string, args: DownloadArgs | typeof checks[number] | typeof reveals[number]) => {
-          if (command === "capture_youtube_download_root") {
+        invoke: (command: string, args: CaptureArgs | DownloadArgs | typeof checks[number] | typeof reveals[number]) => {
+          if (command === "capture_youtube_download_settings") {
             if (roots.fail) return Promise.reject("Could not resolve download folder");
+            assert.ok("playlistName" in args);
+            jobs.push(args);
             return Promise.resolve(roots.captured.push(roots.current));
           }
           if (command === "get_youtube_downloads" && "urls" in args) {
             checks.push(args);
             return Promise.resolve(files.get(args.playlistId) ?? {});
           }
-          if (command === "reveal_youtube_download" && "url" in args) {
+          if (command === "reveal_youtube_download" && "url" in args && "playlistId" in args) {
             reveals.push(args);
             return Promise.resolve();
           }
           assert.equal(command, "download_youtube_video");
           assert.ok("onProgress" in args);
           assert.ok(args.onProgress instanceof MockChannel);
-          assert.ok(roots.captured[args.downloadRootId - 1]);
-          assert.ok(!roots.closed.includes(args.downloadRootId));
-          return new Promise<string>((resolve, reject) => pendingCalls.push({ ...args, resolve, reject }));
+          assert.ok(roots.captured[args.downloadSettingsId - 1]);
+          assert.ok(!roots.closed.includes(args.downloadSettingsId));
+          return new Promise<string>((resolve, reject) => pendingCalls.push({
+            ...jobs[args.downloadSettingsId - 1], ...args, resolve, reject,
+          }));
         },
       };
     }
@@ -103,6 +108,71 @@ const createHarness = (context: TestContext, playlists: Playlist[]) => {
   return { downloads, activePlaylist, nextCall, checks, reveals, files, roots };
 };
 
+test("deleting a playlist skips queued items and ignores cancelled downloads without stopping other playlists", async (context) => {
+  const first = { path: "https://youtu.be/abcdefghijk", addedAt: 0 };
+  const second = { path: "https://youtu.be/lmnopqrstuv", addedAt: 0 };
+  const removed: Playlist = { id: "a", name: "Remove", entries: [first, second], createdAt: 0 };
+  const kept: Playlist = { id: "ab", name: "Keep", entries: [first], createdAt: 0 };
+  const { downloads, nextCall, roots } = createHarness(context, [removed, kept]);
+
+  const batch = downloads.downloadPlaylist(removed.id);
+  const running = await nextCall(first.path);
+  const joined = downloads.downloadEntry(first);
+  const nextBatch = downloads.downloadPlaylist(kept.id);
+  assert.equal(downloads.hasPendingDownloads(removed.id), true);
+  assert.equal(downloads.hasPendingDownloads(kept.id), true);
+  downloads.forgetPlaylist(removed.id);
+  assert.equal(downloads.hasPendingDownloads(removed.id), false);
+  assert.equal(downloads.hasPendingDownloads(kept.id), true);
+  running.onProgress.onmessage({ stage: "merging" });
+  assert.equal(downloads.downloadProgress.value.size, 0);
+  assert.equal(downloads.downloadActions.value.get(second.path), "download");
+  running.reject("The YouTube download was cancelled.");
+
+  const next = await nextCall(first.path);
+  assert.equal(next.playlistId, kept.id);
+  next.resolve("/downloads/Keep/video.mp4");
+  await Promise.all([batch, joined, nextBatch]);
+  assert.equal(downloads.hasPendingDownloads(kept.id), false);
+  assert.deepEqual(downloads.getPlaylistDownloadMenu(removed), { state: "download", error: undefined });
+  assert.equal(downloads.getPlaylistDownloadMenu(kept)?.state, "downloaded");
+  assert.deepEqual(roots.closed.sort(), [running.downloadSettingsId, next.downloadSettingsId]);
+});
+
+test("a late success cannot restore a deleted playlist's downloads", async (context) => {
+  const first = { path: "https://youtu.be/abcdefghijk", addedAt: 0 };
+  const second = { path: "https://youtu.be/lmnopqrstuv", addedAt: 0 };
+  const playlist: Playlist = { id: "a", name: "Music", entries: [first, second], createdAt: 0 };
+  const { downloads, nextCall } = createHarness(context, [playlist]);
+  const batch = downloads.downloadPlaylist(playlist.id);
+  (await nextCall(first.path)).resolve("/downloads/Music/first.mp4");
+  const running = await nextCall(second.path);
+  assert.equal(downloads.downloadActions.value.get(first.path), "reveal");
+  downloads.forgetPlaylist(playlist.id);
+  running.resolve("/downloads/Music/second.mp4");
+  await batch;
+  assert.equal(downloads.downloadActions.value.get(first.path), "download");
+  assert.equal(downloads.downloadActions.value.get(second.path), "download");
+  assert.equal(downloads.hasPendingDownloads(playlist.id), false);
+});
+
+test("deletion while awaiting settings skips the download and releases its settings", async (context) => {
+  const video = { path: "https://youtu.be/abcdefghijk", addedAt: 0 };
+  const other = { path: "https://youtu.be/lmnopqrstuv", addedAt: 0 };
+  const first: Playlist = { id: "a", name: "First", entries: [video], createdAt: 0 };
+  const second: Playlist = { id: "a:b", name: "Second", entries: [other], createdAt: 0 };
+  const { downloads, nextCall, roots } = createHarness(context, [first, second]);
+  const pending = downloads.downloadEntry(video);
+  const queued = downloads.downloadPlaylist(second.id);
+  await Promise.resolve();
+  downloads.forgetPlaylist(first.id);
+  assert.equal(downloads.hasPendingDownloads(second.id), true);
+  (await nextCall(other.path)).resolve("/downloads/Second/other.mp4");
+  await Promise.all([pending, queued]);
+  assert.deepEqual(roots.closed.sort(), [1, 2]);
+  assert.equal(downloads.downloadError.value, undefined);
+});
+
 test("queued batches and single downloads keep the folder selected at enqueue time", async (context) => {
   const entries = ["abcdefghijk", "lmnopqrstuv", "12345678901", "ABCDEFGHIJK"].map((id) => ({
     path: `https://youtu.be/${id}`, addedAt: 0,
@@ -125,11 +195,11 @@ test("queued batches and single downloads keep the folder selected at enqueue ti
   roots.current = "/changed-again";
   second.resolve("/media/Talks/second.mp4");
   const third = await nextCall(entries[3].path);
-  assert.equal(third.downloadRootId, second.downloadRootId);
+  assert.equal(third.downloadSettingsId, second.downloadSettingsId);
   third.resolve("/media/Talks/third.mp4");
   const last = await nextCall(entries[1].path);
   assert.deepEqual(roots.captured, ["/downloads", "/media", "/archive"]);
-  assert.deepEqual([running.downloadRootId, second.downloadRootId, last.downloadRootId], [1, 2, 3]);
+  assert.deepEqual([running.downloadSettingsId, second.downloadSettingsId, last.downloadSettingsId], [1, 2, 3]);
   last.resolve("/archive/Music/last.mp4");
   await Promise.all([first, batch, queued, joined]);
   assert.deepEqual(roots.closed.sort(), [1, 2, 3]);
@@ -150,15 +220,15 @@ test("a failed folder lookup stays with its queued task and a retry captures the
   await Promise.all([first, queued]);
   assert.equal(downloads.downloadError.value, "Could not resolve download folder");
   assert.equal(downloads.downloadActions.value.get(entries[1].path), "download");
-  assert.deepEqual(roots.closed, [running.downloadRootId]);
+  assert.deepEqual(roots.closed, [running.downloadSettingsId]);
 
   const retry = downloads.downloadEntry(entries[1]);
   const retryCall = await nextCall(entries[1].path);
-  assert.equal(roots.captured[retryCall.downloadRootId - 1], "/retry");
+  assert.equal(roots.captured[retryCall.downloadSettingsId - 1], "/retry");
   retryCall.resolve("/retry/Music/second.mp4");
   await retry;
   assert.equal(downloads.downloadError.value, undefined);
-  assert.deepEqual(roots.closed, [running.downloadRootId, retryCall.downloadRootId]);
+  assert.deepEqual(roots.closed, [running.downloadSettingsId, retryCall.downloadSettingsId]);
 });
 
 test("batch failures clear individually when queued retries eventually succeed", async (context) => {
@@ -312,14 +382,14 @@ test("late progress from a failed attempt cannot update its retry or revive a fi
   const lateProgress = failedCall.onProgress.onmessage;
   failedCall.reject("First attempt failed");
   await failure;
-  assert.deepEqual(roots.closed, [failedCall.downloadRootId]);
+  assert.deepEqual(roots.closed, [failedCall.downloadSettingsId]);
   assert.equal(downloads.downloadProgress.value.size, 0);
   assert.equal(downloads.downloadActions.value.get(entry.path), "download");
 
   roots.current = "/retry";
   const retry = downloads.downloadEntry(alias);
   const retryCall = await nextCall(alias.path);
-  assert.equal(roots.captured[retryCall.downloadRootId - 1], "/retry");
+  assert.equal(roots.captured[retryCall.downloadSettingsId - 1], "/retry");
   const completedProgress = retryCall.onProgress.onmessage;
   retryCall.onProgress.onmessage({ stage: "merging" });
   lateProgress({ stage: "downloading", downloadedBytes: 90, totalBytes: 100 });
@@ -328,9 +398,19 @@ test("late progress from a failed attempt cannot update its retry or revive a fi
 
   retryCall.resolve("/retry/video.mp4");
   await retry;
-  assert.deepEqual(roots.closed, [failedCall.downloadRootId, retryCall.downloadRootId]);
+  assert.deepEqual(roots.closed, [failedCall.downloadSettingsId, retryCall.downloadSettingsId]);
   completedProgress({ stage: "merging" });
   assert.equal(downloads.downloadProgress.value.size, 0);
   assert.equal(downloads.downloadActions.value.get(entry.path), "reveal");
   assert.equal(downloads.downloadActions.value.get(alias.path), "reveal");
+});
+
+test("download settings are available for individual YouTube items even without a batch action", (context) => {
+  const video = { path: "https://youtu.be/abcdefghijk", addedAt: 0 };
+  const local = { path: "/videos/local.mp4", addedAt: 0 };
+  const playlist: Playlist = { id: "a", name: "Music", entries: [video, local], createdAt: 0 };
+  const { downloads } = createHarness(context, [playlist]);
+  assert.equal(downloads.getPlaylistDownloadMenu(playlist)?.state, "settings");
+  assert.equal(downloads.getPlaylistDownloadMenu({ ...playlist, id: FAVORITES_PLAYLIST_ID, entries: [video] })?.state, "settings");
+  assert.equal(downloads.getPlaylistDownloadMenu({ ...playlist, entries: [local] }), undefined);
 });

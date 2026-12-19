@@ -9,7 +9,7 @@ type DownloadProgress = { completed: number; total: number };
 type DownloadBatch = { progress: DownloadProgress; keys: ReadonlySet<string> };
 type BatchDownloadFailure = { total: number; errorsByKey: Map<string, string> };
 export type PlaylistDownloadMenu = {
-  state: "checking" | "download" | "downloading" | "downloaded" | "retry";
+  state: "settings" | "checking" | "download" | "downloading" | "downloaded" | "retry";
   progress?: DownloadProgress;
   currentVideo?: YoutubeDownloadProgress;
   error?: string;
@@ -50,6 +50,8 @@ const toDownloadTarget = (playlistId: string, entry: PlaylistEntry): DownloadTar
   return id ? { key: `${playlistId}:${id}`, url: entry.path } : null;
 };
 
+const playlistIdFromKey = (key: string) => key.slice(0, key.lastIndexOf(":"));
+
 const toDownloadTargets = (playlistId: string, entries: PlaylistEntry[]) =>
   entries.map((entry) => toDownloadTarget(playlistId, entry))
     .filter((target): target is DownloadTarget => target !== null);
@@ -71,11 +73,13 @@ const errorMessage = (error: unknown, fallback: string) => {
 };
 
 // Capture immediately and handle rejection even while another download occupies the queue.
-const captureDownloadRoot = () => invoke<number>("capture_youtube_download_root").then(
+const captureDownloadSettings = (playlist: Playlist) => invoke<number>("capture_youtube_download_settings", {
+  playlistId: playlist.id, playlistName: playlist.name,
+}).then(
   (id) => ({ resource: new Resource(id) }),
   (error: unknown) => ({ error }),
 );
-type DownloadRootRequest = ReturnType<typeof captureDownloadRoot>;
+type DownloadSettingsRequest = ReturnType<typeof captureDownloadSettings>;
 
 export const usePlaylistDownloads = ({
   activePlaylist, entries, isOpen, findPlaylistById, ensurePlaylistEntries,
@@ -96,6 +100,8 @@ export const usePlaylistDownloads = ({
   const failedPlaylistChecks = reactive(new Set<string>());
   const errors = reactive(new Map<string, string>());
   const batchFailures = reactive(new Map<string, BatchDownloadFailure>());
+  // A deleted playlist's UUID cannot be reused. Ignore late IPC replies even after its queue is gone.
+  const forgottenPlaylists = new Set<string>();
   let queue = Promise.resolve();
   let refreshGeneration = 0;
 
@@ -149,7 +155,10 @@ export const usePlaylistDownloads = ({
     if (checkingPlaylists.has(id)) return { state: "checking" };
     if (failedPlaylistChecks.has(id)) return { state: "retry", error };
     const playlistTargets = getPlaylistTargets(playlist);
-    if (!playlistTargets.length) return undefined;
+    if (!playlistTargets.length) {
+      // Mixed playlists and Favorites still support individual YouTube downloads.
+      return playlist.entries.some((entry) => youtubeVideoId(entry.path)) ? { state: "settings" } : undefined;
+    }
     const state = playlistTargets.every(({ key }) => downloaded.has(key)) ? "downloaded" : "download";
     return { state, error };
   };
@@ -162,7 +171,7 @@ export const usePlaylistDownloads = ({
         playlistId,
         urls: checked.map(({ url }) => url),
       });
-      if (!isCurrent()) return;
+      if (!isCurrent() || forgottenPlaylists.has(playlistId)) return;
       for (const { key, url, wasDownloaded } of checked) {
         // Keep a download that finished while the filesystem check was in flight.
         if (pending.has(key) || wasDownloaded !== downloaded.has(key)) continue;
@@ -176,21 +185,23 @@ export const usePlaylistDownloads = ({
 
   const refreshDownloads = async () => {
     const generation = ++refreshGeneration;
-    if (!isOpen.value || !activeId.value) return;
+    if (!isOpen.value || !activeId.value || forgottenPlaylists.has(activeId.value)) return;
     await checkDownloadedFiles(activeId.value, uniqueTargets(targets.value), () => generation === refreshGeneration);
   };
 
   const preparePlaylistDownload = async (playlistId: string) => {
     const playlist = supported ? findPlaylistById(playlistId) : null;
     if (!playlist || playlist.id === FAVORITES_PLAYLIST_ID || playlist.entryCount === 0 ||
-      checkingPlaylists.has(playlistId) || batches.has(playlistId)) return;
+      forgottenPlaylists.has(playlistId) || checkingPlaylists.has(playlistId) || batches.has(playlistId)) return;
     if (failedPlaylistChecks.delete(playlistId)) errors.delete(playlistId);
     checkingPlaylists.add(playlistId);
     try {
       const loaded = await ensurePlaylistEntries(playlistId);
+      if (forgottenPlaylists.has(playlistId)) return;
       if (!loaded && findPlaylistById(playlistId)) throw new Error("Could not load this playlist.");
       await checkDownloadedFiles(playlistId, getPlaylistTargets(loaded));
     } catch (error) {
+      if (forgottenPlaylists.has(playlistId)) return;
       failedPlaylistChecks.add(playlistId);
       errors.set(playlistId, errorMessage(error, "Could not load this playlist."));
     } finally {
@@ -207,24 +218,24 @@ export const usePlaylistDownloads = ({
     });
   }
 
-  const enqueue = (playlist: Playlist, { key, url }: DownloadTarget, root: DownloadRootRequest) => {
-    const { id: playlistId, name: playlistName } = playlist;
+  const enqueue = (playlistId: string, { key, url }: DownloadTarget, settings: DownloadSettingsRequest) => {
     const task = queue.then(async () => {
       let acceptingProgress = true;
       try {
-        if (downloaded.has(key)) return;
-        const destination = await root;
-        if ("error" in destination) throw destination.error;
+        if (forgottenPlaylists.has(playlistId) || downloaded.has(key)) return;
+        const job = await settings;
+        if (forgottenPlaylists.has(playlistId)) return;
+        if ("error" in job) throw job.error;
         const onProgress = new Channel<YoutubeDownloadProgress>();
         onProgress.onmessage = (progress) => {
-          if (acceptingProgress) runningProgress.value = progress;
+          if (acceptingProgress && runningDownload.value === key) runningProgress.value = progress;
         };
         runningDownload.value = key;
         runningProgress.value = { stage: "preparing" };
         await invoke<string>("download_youtube_video", {
-          playlistId, playlistName, downloadRootId: destination.resource.rid, url, onProgress,
+          downloadSettingsId: job.resource.rid, url, onProgress,
         });
-        markDownloaded(playlistId, key);
+        if (!forgottenPlaylists.has(playlistId)) markDownloaded(playlistId, key);
       } finally {
         acceptingProgress = false;
         runningProgress.value = undefined;
@@ -238,19 +249,19 @@ export const usePlaylistDownloads = ({
   };
 
   const enqueueDownloads = async (playlist: Playlist, targets: DownloadTarget[], progress?: DownloadProgress) => {
-    let root: DownloadRootRequest | undefined;
+    let settings: DownloadSettingsRequest | undefined;
     const tasks = targets.map((target) => {
       let task = pending.get(target.key);
       if (!task) {
-        root ??= captureDownloadRoot();
-        task = enqueue(playlist, target, root);
+        settings ??= captureDownloadSettings(playlist);
+        task = enqueue(playlist.id, target, settings);
       }
       return progress ? task.finally(() => { progress.completed += 1; }) : task;
     });
     const results = await Promise.allSettled(tasks);
-    const destination = await root;
-    if (destination && "resource" in destination) {
-      await destination.resource.close().catch((error) => console.warn("Failed to release download folder", error));
+    const job = await settings;
+    if (job && "resource" in job) {
+      await job.resource.close().catch((error) => console.warn("Failed to release download settings", error));
     }
     return results;
   };
@@ -261,21 +272,47 @@ export const usePlaylistDownloads = ({
     batchFailures.delete(playlistId);
   };
 
+  const hasPendingDownloads = (playlistId: string): boolean => {
+    for (const key of pending.keys()) {
+      if (playlistIdFromKey(key) === playlistId) return true;
+    }
+    return false;
+  };
+
+  const forgetPlaylist = (playlistId: string) => {
+    forgottenPlaylists.add(playlistId);
+    for (const key of pending.keys()) {
+      if (playlistIdFromKey(key) === playlistId) pending.delete(key);
+    }
+    for (const key of downloaded) {
+      if (playlistIdFromKey(key) === playlistId) downloaded.delete(key);
+    }
+    if (runningDownload.value && playlistIdFromKey(runningDownload.value) === playlistId) {
+      runningDownload.value = undefined;
+      runningProgress.value = undefined;
+    }
+    batches.delete(playlistId);
+    checkingPlaylists.delete(playlistId);
+    failedPlaylistChecks.delete(playlistId);
+    dismissDownloadError(playlistId);
+  };
+
   const downloadEntry = async (entry: PlaylistEntry) => {
     const playlist = activePlaylist.value;
-    if (!supported || !playlist) return;
+    if (!supported || !playlist || forgottenPlaylists.has(playlist.id)) return;
     const playlistId = playlist.id;
     const target = toDownloadTarget(playlistId, entry);
     if (!target || downloaded.has(target.key)) return;
     errors.delete(playlistId);
     const [result] = await enqueueDownloads(playlist, [target]);
-    if (result.status === "rejected") {
+    if (result.status === "rejected" && !forgottenPlaylists.has(playlistId)) {
       errors.set(playlistId, errorMessage(result.reason, "Could not download this video."));
     }
   };
 
   const downloadPlaylist = async (playlistId: string) => {
-    if (!supported || batches.has(playlistId) || checkingPlaylists.has(playlistId)) return;
+    if (!supported || forgottenPlaylists.has(playlistId) ||
+      batches.has(playlistId) || checkingPlaylists.has(playlistId)) return;
     const playlist = findPlaylistById(playlistId);
     if (!playlist) return;
     const remaining = getPlaylistTargets(playlist).filter(({ key }) => !downloaded.has(key));
@@ -285,6 +322,7 @@ export const usePlaylistDownloads = ({
     batches.set(playlistId, { progress, keys: new Set(remaining.map(({ key }) => key)) });
     try {
       const results = await enqueueDownloads(playlist, remaining, progress);
+      if (forgottenPlaylists.has(playlistId)) return;
       const errorsByKey = new Map<string, string>();
       results.forEach((result, index) => {
         const { key } = remaining[index];
@@ -300,11 +338,12 @@ export const usePlaylistDownloads = ({
 
   const revealDownload = async (entry: PlaylistEntry) => {
     const playlistId = activeId.value;
-    if (!playlistId || !supported) return;
+    if (!playlistId || !supported || forgottenPlaylists.has(playlistId)) return;
     errors.delete(playlistId);
     try {
       await invoke("reveal_youtube_download", { playlistId, url: entry.path });
     } catch (error) {
+      if (forgottenPlaylists.has(playlistId)) return;
       errors.set(playlistId, errorMessage(error, "Could not open the download folder."));
       await refreshDownloads();
     }
@@ -314,6 +353,8 @@ export const usePlaylistDownloads = ({
     downloadActions,
     downloadProgress,
     downloadError,
+    hasPendingDownloads,
+    forgetPlaylist,
     getPlaylistDownloadMenu,
     preparePlaylistDownload,
     dismissDownloadError,

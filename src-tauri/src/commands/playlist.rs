@@ -38,6 +38,44 @@ pub(crate) fn create_playlist(
     )
 }
 
+#[cfg(desktop)]
+#[tauri::command]
+pub(crate) async fn delete_playlist_confirmed(
+    app: tauri::AppHandle,
+    playlist_id: String,
+    expected_playlist_revision: u64,
+    expected_collection_revision: u64,
+    download_token: Option<String>,
+) -> Result<usize, String> {
+    use crate::store::media_db;
+    use crate::ytdlp::downloads::{self, deletion::DeletionPlan};
+    use tauri::Manager;
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let failed = {
+            // No download can be published or registered between the final
+            // ownership check and moving the confirmed files to Trash.
+            let _files = downloads::DOWNLOAD_FILES_LOCK.lock().map_err(|error| error.to_string())?;
+            let plan = download_token.map(|token| {
+                DeletionPlan::confirmed(media_db::open_db(&app)?, playlist_id.clone(), &token)
+            }).transpose()?;
+            state.playlist_service.delete_playlist_checked(
+                &app,
+                &playlist_id,
+                revision_to_i64(expected_playlist_revision)?,
+                revision_to_i64(expected_collection_revision)?,
+            )?;
+            downloads::cancel_playlist(&playlist_id);
+            plan.map_or(0, DeletionPlan::move_to_trash)
+        };
+        if let Err(error) = publish_playlist_snapshot(&app, &state, None) {
+            log::warn!("Could not publish the snapshot after playlist deletion: {error}");
+        }
+        Ok(failed)
+    }).await.map_err(|error| error.to_string())?
+}
+
 #[tauri::command]
 pub(crate) fn mutate_playlist(
     app: tauri::AppHandle,

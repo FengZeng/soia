@@ -66,6 +66,36 @@ export const messages: Record<string, string> = {
     "Use the system Downloads folder": "恢复为系统下载文件夹",
     "Each playlist gets its own subfolder.": "下载时会为每个播放列表创建同名子文件夹。",
     "Could not save the download folder. Try again.": "无法保存下载目录，请重试。",
+    "Playlist menu": "播放列表菜单",
+    "Edit Playlist Name": "编辑播放列表名称",
+    "Checking playlist…": "正在检查播放列表…",
+    "Retry checking playlist": "重新检查播放列表",
+    "Playlist downloaded": "播放列表已下载",
+    "Downloading playlist": "正在下载播放列表",
+    "Download playlist": "下载播放列表",
+    "Clear Playlist": "清空播放列表",
+    "Delete Playlist": "删除播放列表",
+    "Deleting this playlist cannot be undone.": "删除此播放列表后无法恢复。",
+    "Unfinished downloads will be canceled.": "未完成的下载将被取消。",
+    "Checking downloads…": "正在检查下载文件…",
+    "Could not check downloads. Your files will be kept.": "无法检查下载文件。删除列表时将保留文件。",
+    "Files kept for other playlists": "保留其他播放列表使用的文件",
+    "Unavailable files skipped": "跳过不可用的文件",
+    "Delete playlist only": "仅删除列表",
+    "Delete playlist and files": "删除列表和文件",
+    "Could not delete the playlist. Please confirm again.": "播放列表删除失败，请重新确认。",
+    "Playlist deleted": "播放列表已删除",
+    Close: "关闭",
+    "Download settings": "下载设置",
+    "Save to": "保存到",
+    "Default folder": "默认目录",
+    "Use default folder": "恢复默认目录",
+    "Max resolution": "最高分辨率",
+    Global: "跟随全局",
+    "Applies to new YouTube downloads in this playlist.": "仅对这个播放列表中新建的 YouTube 下载任务生效。",
+    "Could not load download settings. Try again.": "无法加载下载设置，请重试。",
+    "Could not open the folder picker. Try again.": "无法打开目录选择器，请重试。",
+    "Could not save download settings. Try again.": "无法保存下载设置，请重试。",
     "Browser Cookies": "浏览器 Cookies",
     "Max Stream Resolution": "最高流媒体分辨率",
     "Preferred Video Codec": "首选视频编码",
@@ -275,6 +305,15 @@ export const messages: Record<string, string> = {
 };
 
 export const translateDynamic = (text: string): string | undefined => {
+    const items = text.match(/^(\d+) items?$/);
+    if (items) return `${items[1]} 项`;
+
+    const trashDownloads = text.match(/^Also move (\d+) downloaded files? to Trash$/);
+    if (trashDownloads) return `同时将 ${trashDownloads[1]} 个下载文件移到废纸篓`;
+
+    const trashFailed = text.match(/^(\d+) files? could not be moved to Trash\.$/);
+    if (trashFailed) return `有 ${trashFailed[1]} 个文件未能移到废纸篓。`;
+
     const fileNotFound = text.match(/^File not found: (.+)$/);
     if (fileNotFound) return `文件未找到：${fileNotFound[1]}`;
 

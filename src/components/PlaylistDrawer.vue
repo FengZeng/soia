@@ -13,6 +13,7 @@ import { getPathDisplayName } from "../utils/getPathDisplayName";
 import { getPlaybackDisplayPathWithHomePrefix } from "../utils/playbackDisplay";
 import { formatYoutubeDownloadProgress, type YoutubeDownloadProgress } from "../utils/youtubeDownloadProgress";
 import PlaylistActionsMenu from "./PlaylistActionsMenu.vue";
+import PlaylistDownloadSettingsDialog from "./PlaylistDownloadSettingsDialog.vue";
 
 type PlaylistDrawerEntry = PlaylistEntry & {
     playedRatio?: number;
@@ -75,6 +76,10 @@ const playlistNameEditor = ref<{ playlistId: string; initialName: string; draft:
 const editingPlaylistId = computed(() => playlistNameEditor.value?.playlistId ?? null);
 const preventNextActivatePlaylistId = ref<string | null>(null);
 const openedMenuPlaylistId = ref<string | null>(null);
+const downloadSettingsId = ref<string | null>(null);
+const downloadSettingsPlaylist = computed(() =>
+    props.playlists.find((item) => item.id === downloadSettingsId.value) ?? null,
+);
 const playlistMenuPlacement = ref<{ above: boolean; maxHeight: number }>();
 const collectionErrorStyle = ref<{ top: string; bottom: string; maxHeight?: string }>();
 const draggingPlaylistId = ref<string | null>(null);
@@ -151,7 +156,7 @@ const getItemDownloadProgressLabel = (path: string) => {
 };
 
 const playlistDownloadMenu = computed(() => {
-    const playlist = playlistCollections.value.find(
+    const playlist = props.playlists.find(
         (item) => item.id === openedMenuPlaylistId.value,
     );
     return playlist && props.getPlaylistDownloadMenu?.(playlist);
@@ -174,6 +179,11 @@ const onPlaylistDownload = (playlistId: string) => {
     } else if (playlistDownloadMenu.value?.state === "retry") {
         emit("prepare-playlist-download", playlistId);
     }
+};
+
+const openDownloadSettings = (playlistId: string) => {
+    openedMenuPlaylistId.value = null;
+    downloadSettingsId.value = playlistId;
 };
 
 const onDownloadAction = (action: DownloadAction, entry: PlaylistEntry) => {
@@ -642,7 +652,10 @@ watch(
 
 watch(
     () => [props.open, props.activePlaylistId],
-    () => { openedMenuPlaylistId.value = null; },
+    () => {
+        openedMenuPlaylistId.value = null;
+        downloadSettingsId.value = null;
+    },
 );
 </script>
 
@@ -814,6 +827,7 @@ watch(
                             @close="openedMenuPlaylistId = null"
                             @rename="startEditingPlaylistName(activePlaylist.id)"
                             @download="onPlaylistDownload(activePlaylist.id)"
+                            @download-settings="openDownloadSettings(activePlaylist.id)"
                             @clear="clearPlaylist(activePlaylist.id)"
                             @delete="removePlaylist(activePlaylist.id)"
                         />
@@ -933,6 +947,7 @@ watch(
                                     @close="openedMenuPlaylistId = null"
                                     @rename="startEditingPlaylistName(item.id)"
                                     @download="onPlaylistDownload(item.id)"
+                                    @download-settings="openDownloadSettings(item.id)"
                                     @clear="clearPlaylist(item.id)"
                                     @delete="removePlaylist(item.id)"
                                 />
@@ -1062,6 +1077,10 @@ watch(
             </div>
         </aside>
     </transition>
+    <PlaylistDownloadSettingsDialog
+        :playlist="downloadSettingsPlaylist"
+        @close="downloadSettingsId = null"
+    />
 </template>
 <style scoped>
 .playlist-drawer__backdrop {

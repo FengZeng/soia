@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
 import type { PlaylistDownloadMenu } from "../composables/usePlaylistDownloads";
+import { settingsLocale, translateSettingsText } from "../i18n";
 import { formatYoutubeDownloadProgress } from "../utils/youtubeDownloadProgress";
 
 const props = defineProps<{
@@ -16,27 +17,29 @@ const emit = defineEmits<{
     (e: "close"): void;
     (e: "rename"): void;
     (e: "download"): void;
+    (e: "download-settings"): void;
     (e: "clear"): void;
     (e: "delete"): void;
 }>();
 
 const trigger = ref<HTMLButtonElement | null>(null);
+const tr = (text: string) => translateSettingsText(settingsLocale.value, text);
 
 const downloadLabel = computed(() => {
     const download = props.download;
     switch (download?.state) {
         case "checking":
-            return "Checking playlist…";
+            return tr("Checking playlist…");
         case "retry":
-            return "Retry checking playlist";
+            return tr("Retry checking playlist");
         case "downloaded":
-            return "Playlist downloaded";
+            return tr("Playlist downloaded");
         case "downloading":
             return download.progress
-                ? `Downloading playlist (${download.progress.completed}/${download.progress.total})`
-                : "Downloading playlist";
+                ? `${tr("Downloading playlist")} (${download.progress.completed}/${download.progress.total})`
+                : tr("Downloading playlist");
         case "download":
-            return "Download playlist";
+            return tr("Download playlist");
     }
 });
 
@@ -58,9 +61,19 @@ const onEscape = (event: KeyboardEvent) => {
     trigger.value?.focus();
 };
 
+const onDownloadSettings = () => {
+    trigger.value?.focus();
+    emit("download-settings");
+};
+
 const onClear = () => {
     trigger.value?.focus();
     emit("clear");
+};
+
+const onDelete = () => {
+    trigger.value?.focus();
+    emit("delete");
 };
 </script>
 
@@ -77,8 +90,8 @@ const onClear = () => {
             class="playlist-drawer__playlist-more"
             type="button"
             draggable="false"
-            aria-label="Playlist menu"
-            title="Playlist menu"
+            :aria-label="tr('Playlist menu')"
+            :title="tr('Playlist menu')"
             :aria-expanded="props.open"
             @pointerdown.stop
             @click.stop="emit('toggle')"
@@ -105,10 +118,10 @@ const onClear = () => {
                 type="button"
                 @click="emit('rename')"
             >
-                Edit Playlist Name
+                {{ tr("Edit Playlist Name") }}
             </button>
             <button
-                v-if="!props.isFavorites && props.download"
+                v-if="!props.isFavorites && downloadLabel"
                 class="playlist-drawer__playlist-menu-item playlist-drawer__playlist-menu-download"
                 type="button"
                 :aria-disabled="!canDownload"
@@ -122,20 +135,29 @@ const onClear = () => {
                 >{{ currentDownloadLabel }}</span>
             </button>
             <button
+                v-if="props.download"
+                class="playlist-drawer__playlist-menu-item"
+                type="button"
+                :disabled="props.download.state === 'checking' || props.download.state === 'retry'"
+                @click="onDownloadSettings"
+            >
+                {{ tr("Download settings") }}
+            </button>
+            <button
                 class="playlist-drawer__playlist-menu-item playlist-drawer__playlist-menu-item--danger"
                 type="button"
                 :disabled="!props.canClear"
                 @click="onClear"
             >
-                Clear Playlist
+                {{ tr("Clear Playlist") }}
             </button>
             <button
                 v-if="!props.isFavorites"
                 class="playlist-drawer__playlist-menu-item playlist-drawer__playlist-menu-item--danger"
                 type="button"
-                @click="emit('delete')"
+                @click="onDelete"
             >
-                Delete Playlist
+                {{ tr("Delete Playlist") }}
             </button>
         </div>
     </div>

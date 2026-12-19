@@ -5,12 +5,27 @@ use tauri::{ipc::Channel, AppHandle};
 use tauri::Manager;
 
 #[cfg(desktop)]
+pub(crate) mod deletion;
+#[cfg(desktop)]
 mod destination;
+#[cfg(desktop)]
+pub(crate) mod preferences;
 #[cfg(desktop)]
 mod process;
 mod progress;
 
 use progress::YoutubeDownloadProgress;
+#[cfg(desktop)]
+pub(crate) use desktop::is_media_name;
+
+// Serialize preparation and publication with playlist deletion, but never hold this during yt-dlp.
+#[cfg(desktop)]
+pub(crate) static DOWNLOAD_FILES_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(desktop)]
+pub(crate) fn cancel_playlist(playlist_id: &str) {
+    desktop::cancel_active_download(Some(playlist_id));
+}
 
 #[cfg(desktop)]
 pub(crate) fn reclaim_staging_on_startup(app: &AppHandle) {
@@ -69,47 +84,23 @@ pub(crate) async fn get_youtube_downloads(
     }
 }
 
-// Keep the selected path in Rust. Each queued job holds one resource until
-// all its videos have finished, even if the download setting changes.
-#[cfg(desktop)]
-struct DownloadRoot(PathBuf);
-
-#[cfg(desktop)]
-impl tauri::Resource for DownloadRoot {}
-
-#[tauri::command]
-pub(crate) fn capture_youtube_download_root(webview: tauri::Webview) -> Result<tauri::ResourceId, String> {
-    #[cfg(desktop)]
-    {
-        let root = desktop::download_root(webview.app_handle())?;
-        Ok(webview.resources_table().add(DownloadRoot(root)))
-    }
-    #[cfg(not(desktop))]
-    {
-        let _ = webview;
-        Err("YouTube downloads are available on desktop.".to_string())
-    }
-}
-
 #[tauri::command]
 pub(crate) async fn download_youtube_video(
     webview: tauri::Webview,
     url: String,
-    playlist_id: String,
-    playlist_name: String,
-    download_root_id: tauri::ResourceId,
+    download_settings_id: tauri::ResourceId,
     on_progress: Channel<YoutubeDownloadProgress>,
 ) -> Result<PathBuf, String> {
     #[cfg(desktop)]
     {
-        let root = webview.resources_table().get::<DownloadRoot>(download_root_id)
-            .map_err(|_| "The download folder is no longer available. Try again.".to_string())?;
-        desktop::download(webview.app_handle(), &url, playlist_id, playlist_name, root.0.clone(), on_progress).await
+        let job = webview.resources_table().get::<preferences::DownloadJob>(download_settings_id)
+            .map_err(|_| "The download settings are no longer available. Try again.".to_string())?;
+        desktop::download(webview.app_handle(), &url, job, on_progress).await
     }
 
     #[cfg(not(desktop))]
     {
-        let _ = (webview, url, playlist_id, playlist_name, download_root_id, on_progress);
+        let _ = (webview, url, download_settings_id, on_progress);
         Err("YouTube downloads are available on desktop.".to_string())
     }
 }
@@ -131,9 +122,10 @@ mod desktop {
     use std::io::{self, ErrorKind};
     use std::path::{Path, PathBuf};
     use std::process::Command;
-    use std::sync::LazyLock;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
-    use tauri::{ipc::Channel, AppHandle, Manager};
+    use tauri::{ipc::Channel, AppHandle};
     use tokio::sync::watch;
     use url::Url;
 
@@ -145,16 +137,54 @@ mod desktop {
     use super::process::{download_file, DOWNLOAD_CANCELLED};
     use super::progress::{enable_progress, YoutubeDownloadProgress};
     use super::destination;
-    use crate::store::{json_io, media_db, ui_state_store, youtube_downloads};
+    use super::preferences::DownloadJob;
+    use crate::store::{json_io, media_db, youtube_downloads};
 
     const STAGING_PREFIX: &str = "download-";
     const LEASE_FILE: &str = ".lease";
     const WORKSPACE_PARENT: &str = "workspace.json";
     static DOWNLOAD_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    static SHUTTING_DOWN: LazyLock<watch::Sender<bool>> = LazyLock::new(|| watch::channel(false).0);
+    static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+    static ACTIVE_DOWNLOAD: Mutex<Option<(String, watch::Sender<bool>)>> = Mutex::new(None);
+
+    // DOWNLOAD_LOCK ensures there is only one registration, including during cookie retries.
+    struct ActiveDownload {
+        cancelled: watch::Receiver<bool>,
+    }
+
+    impl ActiveDownload {
+        fn start(playlist_id: &str) -> Result<Self, String> {
+            let mut active = ACTIVE_DOWNLOAD.lock().unwrap_or_else(|error| error.into_inner());
+            if SHUTTING_DOWN.load(Ordering::Relaxed) {
+                return Err(DOWNLOAD_CANCELLED.to_string());
+            }
+            let (cancel, cancelled) = watch::channel(false);
+            *active = Some((playlist_id.to_string(), cancel));
+            Ok(Self { cancelled })
+        }
+    }
+
+    impl Drop for ActiveDownload {
+        fn drop(&mut self) {
+            *ACTIVE_DOWNLOAD.lock().unwrap_or_else(|error| error.into_inner()) = None;
+        }
+    }
+
+    pub(super) fn cancel_active_download(playlist_id: Option<&str>) {
+        let active = ACTIVE_DOWNLOAD.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some((id, cancel)) = active.as_ref() {
+            if playlist_id.is_none_or(|requested| requested == id) {
+                cancel.send_replace(true);
+            }
+        }
+    }
 
     pub(super) fn shutdown() {
-        if SHUTTING_DOWN.send_replace(true) || DOWNLOAD_LOCK.try_lock().is_ok() {
+        if SHUTTING_DOWN.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        cancel_active_download(None);
+        if DOWNLOAD_LOCK.try_lock().is_ok() {
             return;
         }
         // Wait for the downloader to stop and drop its staging directory before Tauri exits.
@@ -200,21 +230,6 @@ mod desktop {
         Ok(crate::store::storage_paths::app_data_dir(app)?.join("downloads").join("youtube"))
     }
 
-    pub(super) fn download_root(app: &AppHandle) -> Result<PathBuf, String> {
-        match ui_state_store::load_youtube_download_dir(app)? {
-            Some(value) => {
-                let path = PathBuf::from(value);
-                if !path.is_absolute() {
-                    return Err("Choose an absolute download folder in Settings > Tools.".to_string());
-                }
-                Ok(path)
-            }
-            None => app.path().download_dir()
-                .or_else(|_| app.path().home_dir().map(|home| home.join("Downloads")))
-                .map_err(|_| "Could not locate Downloads. Choose a folder in Settings > Tools.".to_string()),
-        }
-    }
-
     pub(super) struct Downloads {
         db: rusqlite::Connection,
         local: PathBuf,
@@ -225,22 +240,36 @@ mod desktop {
             Ok(Self { db: media_db::open_db(app)?, local: local_download_dir(app)? })
         }
 
+        fn require_playlist(&self, playlist_id: &str) -> Result<(), String> {
+            let exists: bool = self.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM playlists WHERE id = ?1)",
+                [playlist_id], |row| row.get(0),
+            ).map_err(|error| error.to_string())?;
+            if !exists {
+                return Err(DOWNLOAD_CANCELLED.to_string());
+            }
+            Ok(())
+        }
+
         pub(super) fn lookup(&self, id: &str, playlist_id: Option<&str>) -> Result<Option<PathBuf>, String> {
-            for path in youtube_downloads::paths(&self.db, id, playlist_id)? {
-                if path.is_absolute() && is_media_name(&path, id)
-                    && fs::symlink_metadata(&path).is_ok_and(|file| file.is_file() && file.len() > 0)
-                {
-                    return Ok(Some(path));
-                }
+            if let Some(path) = self.indexed_path(id, playlist_id, None)? {
+                return Ok(Some(path));
             }
             // Downloads made before configurable folders were shared by video ID.
             find_media_file(&self.local.join(storage_key(id)), id)
         }
 
-        fn save_staged(&self, source: &Path, directory: &Path, id: &str, playlist_id: &str) -> Result<PathBuf, String> {
-            let path = destination::publish_staged(source, directory)
-                .map_err(|error| format!("Could not save the video in {}: {error}", directory.display()))?;
-            if let Err(error) = youtube_downloads::register(&self.db, id, playlist_id, &path) {
+        fn indexed_path(&self, id: &str, playlist_id: Option<&str>, format_key: Option<&str>) -> Result<Option<PathBuf>, String> {
+            Ok(youtube_downloads::paths(&self.db, id, playlist_id, format_key)?.into_iter().find(|path| {
+                path.is_absolute() && is_media_name(path, id)
+                    && fs::symlink_metadata(path).is_ok_and(|file| file.is_file() && file.len() > 0)
+            }))
+        }
+
+        fn save_staged(&self, source: &Path, id: &str, job: &DownloadJob) -> Result<PathBuf, String> {
+            let path = destination::publish_staged(source, &job.directory)
+                .map_err(|error| format!("Could not save the video in {}: {error}", job.directory.display()))?;
+            if let Err(error) = youtube_downloads::register(&self.db, id, &job.playlist_id, &path, Some(&job.format_key())) {
                 // Only roll back the new file created by publish_staged, never an existing copy.
                 if let Err(cleanup) = fs::remove_file(&path) {
                     log::warn!("Could not remove an unregistered YouTube download: {cleanup}");
@@ -256,7 +285,7 @@ mod desktop {
         id.bytes().map(|byte| format!("{byte:02x}")).collect()
     }
 
-    fn is_media_name(path: &Path, id: &str) -> bool {
+    pub(crate) fn is_media_name(path: &Path, id: &str) -> bool {
         let extension = path.extension().and_then(|value| value.to_str());
         let stem = path.file_stem().and_then(|value| value.to_str());
         matches!(extension, Some("mp4" | "webm" | "3gp" | "mkv" | "mov" | "flv" | "m4v"))
@@ -419,28 +448,25 @@ mod desktop {
 
     enum DownloadPlan {
         Ready(PathBuf),
-        Fetch { directory: PathBuf, staging: StagingDirectory, workspace: PathBuf },
+        Fetch { staging: StagingDirectory, workspace: PathBuf },
     }
 
-    fn prepare_download(
-        index: &Downloads,
-        id: &str,
-        playlist_id: &str,
-        playlist_name: &str,
-        root: &Path,
-    ) -> Result<DownloadPlan, String> {
-        if let Some(path) = index.lookup(id, Some(playlist_id))? {
+    fn prepare_download(index: &Downloads, id: &str, job: &DownloadJob) -> Result<DownloadPlan, String> {
+        if let Some(path) = index.lookup(id, Some(&job.playlist_id))? {
             return Ok(DownloadPlan::Ready(path));
         }
-        let directory = destination::playlist_directory(root, playlist_name)
-            .map_err(|error| format!("Could not create a playlist folder in {}: {error}", root.display()))?;
-        let existing = index.lookup(id, None)?;
-        if let Some(source) = existing.as_ref().filter(|path| path.parent() == Some(&directory)) {
-            youtube_downloads::register(&index.db, id, playlist_id, source)?;
+        let directory = &job.directory;
+        destination::prepare_directory(directory, job.custom_directory)
+            .map_err(|error| format!("Could not open the download folder {}: {error}", directory.display()))?;
+        // Only reuse another playlist's copy if it was requested with the same format.
+        let format_key = job.format_key();
+        let existing = index.indexed_path(id, None, Some(&format_key))?;
+        if let Some(source) = existing.as_ref().filter(|path| path.parent() == Some(directory)) {
+            youtube_downloads::register(&index.db, id, &job.playlist_id, source, Some(&format_key))?;
             return Ok(DownloadPlan::Ready(source.clone()));
         }
         let staging = StagingDirectory::create(&index.local).map_err(|error| error.to_string())?;
-        let workspace = staging.workspace(&directory)?;
+        let workspace = staging.workspace(directory)?;
         if let Some(source) = existing {
             // Copy into the leased workspace first. An interrupted cross-drive
             // copy must never leave a partial video at its final path.
@@ -450,36 +476,34 @@ mod desktop {
             io::copy(&mut input, &mut output).and_then(|_| output.sync_all())
                 .map_err(|error| format!("Could not copy the downloaded video: {error}"))?;
             drop(output);
-            return index.save_staged(&copied, &directory, id, playlist_id).map(DownloadPlan::Ready);
+            return index.save_staged(&copied, id, job).map(DownloadPlan::Ready);
         }
-        Ok(DownloadPlan::Fetch { directory, staging, workspace })
+        Ok(DownloadPlan::Fetch { staging, workspace })
     }
 
     pub(super) async fn download(
         app: &AppHandle,
         source: &str,
-        playlist_id: String,
-        playlist_name: String,
-        root: PathBuf,
+        job: Arc<DownloadJob>,
         on_progress: Channel<YoutubeDownloadProgress>,
     ) -> Result<PathBuf, String> {
         let id = video_id(source).ok_or_else(|| "Expected a YouTube video URL.".to_string())?;
         let _lock = DOWNLOAD_LOCK.lock().await;
-        if *SHUTTING_DOWN.borrow() {
-            return Err(DOWNLOAD_CANCELLED.to_string());
-        }
+        let active = ActiveDownload::start(&job.playlist_id)?;
         let plan = {
             let app = app.clone();
             let id = id.clone();
-            let playlist_id = playlist_id.clone();
+            let job = job.clone();
             tauri::async_runtime::spawn_blocking(move || {
+                let _files = super::DOWNLOAD_FILES_LOCK.lock().map_err(|error| error.to_string())?;
                 let index = Downloads::open(&app)?;
-                prepare_download(&index, &id, &playlist_id, &playlist_name, &root)
+                index.require_playlist(&job.playlist_id)?;
+                prepare_download(&index, &id, &job)
             }).await.map_err(|error| error.to_string())??
         };
-        let (directory, staging, workspace) = match plan {
+        let (staging, workspace) = match plan {
             DownloadPlan::Ready(path) => return Ok(path),
-            DownloadPlan::Fetch { directory, staging, workspace } => (directory, staging, workspace),
+            DownloadPlan::Fetch { staging, workspace } => (staging, workspace),
         };
 
         let settings = settings::resolve(app);
@@ -487,7 +511,7 @@ mod desktop {
         let binary = std::path::absolute(binary).map_err(|error| error.to_string())?;
         let ffmpeg = ffmpeg_path(&binary);
         let proxy = crate::network::proxy::current_proxy_key(app)?;
-        let format = settings.format.download_selector(ffmpeg.is_some());
+        let format = job.format.download_selector(ffmpeg.is_some());
         let output_template = format!("%(title).120B [{id}].%(ext)s");
         let url = format!("https://www.youtube.com/watch?v={id}");
         run_with_cookie_retry(settings.cookies.browser, |browser| {
@@ -513,12 +537,12 @@ mod desktop {
             }
             command.args(["--", &url]);
             let progress = on_progress.clone();
-            download_file(command, SHUTTING_DOWN.subscribe(), move |event| {
+            download_file(command, active.cancelled.clone(), move |event| {
                 let _ = progress.send(event);
             })
         }).await.map_err(|error| {
-            if error == DOWNLOAD_CANCELLED {
-                return error;
+            if *active.cancelled.borrow() || error == DOWNLOAD_CANCELLED {
+                return DOWNLOAD_CANCELLED.to_string();
             }
             log::warn!("YouTube video download failed: {}", redact_error_for_log(&error));
             download_error(&error)
@@ -527,13 +551,15 @@ mod desktop {
         let app = app.clone();
         tauri::async_runtime::spawn_blocking(move || {
             let _staging = staging;
+            let _files = super::DOWNLOAD_FILES_LOCK.lock().map_err(|error| error.to_string())?;
+            let index = Downloads::open(&app)?;
+            index.require_playlist(&job.playlist_id)?;
             let completed = find_media_file(&workspace, &id)?
                 .ok_or_else(|| "YouTube did not provide a downloadable recording.".to_string())?;
-            let index = Downloads::open(&app)?;
-            if let Some(path) = index.lookup(&id, Some(&playlist_id))? {
+            if let Some(path) = index.lookup(&id, Some(&job.playlist_id))? {
                 return Ok(path);
             }
-            index.save_staged(&completed, &directory, &id, &playlist_id)
+            index.save_staged(&completed, &id, &job)
         }).await.map_err(|error| error.to_string())?
     }
 
@@ -628,20 +654,105 @@ mod desktop {
             Downloads { db, local: root.join("private") }
         }
 
+        fn test_job(playlist_id: &str, name: &str, root: &Path) -> DownloadJob {
+            DownloadJob::resolve(
+                playlist_id.to_string(), Default::default(),
+                || Ok(root.join(destination::playlist_folder_name(name))), Default::default(),
+            ).unwrap()
+        }
+
+        #[tokio::test]
+        async fn cancellation_targets_only_the_current_playlist_and_includes_retries() {
+            let _lock = DOWNLOAD_LOCK.lock().await;
+            let active = ActiveDownload::start("one").unwrap();
+            let running = active.cancelled.clone();
+            super::super::cancel_playlist("two");
+            assert!(!*running.borrow());
+            super::super::cancel_playlist("one");
+            assert!(*running.borrow());
+            let retry = active.cancelled.clone();
+            assert!(*retry.borrow());
+            drop(active);
+            let next = ActiveDownload::start("two").unwrap();
+            assert!(!*next.cancelled.borrow());
+        }
+
+        #[test]
+        fn deleted_playlists_cannot_prepare_or_publish_downloads() {
+            let root = temporary_root();
+            let index = test_downloads(&root.path);
+            index.db.execute(
+                "INSERT INTO playlists (id, name, created_at, updated_at, order_index)
+                 VALUES ('one', 'Music', 1, 1, 1)",
+                [],
+            ).unwrap();
+            index.require_playlist("one").unwrap();
+            index.db.execute("DELETE FROM playlists WHERE id = 'one'", []).unwrap();
+            assert_eq!(index.require_playlist("one").unwrap_err(), DOWNLOAD_CANCELLED);
+        }
+
+        #[test]
+        fn playlist_overrides_are_frozen_and_only_matching_formats_can_be_copied() {
+            use crate::ytdlp::{YtdlpFormatSettings, YtdlpVideoCodec};
+            let root = temporary_root();
+            let index = test_downloads(&root.path);
+            index.db.execute(
+                "INSERT INTO playlists (id, name, created_at, updated_at, order_index)
+                 VALUES ('one', 'Music', 1, 1, 1)",
+                [],
+            ).unwrap();
+            let selected = root.path.join("Selected");
+            fs::create_dir(&selected).unwrap();
+            let overrides = youtube_downloads::PlaylistDownloadSettings {
+                directory: Some(selected.to_string_lossy().into_owned()),
+                max_height: Some(720),
+                video_codec: Some("VP9".into()),
+            };
+            youtube_downloads::save_settings(&index.db, "one", &overrides).unwrap();
+            let capture = || DownloadJob::resolve(
+                "one".to_string(), youtube_downloads::load_settings(&index.db, "one").unwrap(),
+                || Ok(root.path.join("Music")), YtdlpFormatSettings::default(),
+            ).unwrap();
+            let job = capture();
+            youtube_downloads::save_settings(&index.db, "one", &Default::default()).unwrap();
+            assert_eq!(capture().directory, root.path.join("Music"));
+            assert_eq!(capture().format_key(), "1080:Auto");
+            assert_eq!(job.directory, selected);
+            let selector = job.format.download_selector(true);
+            assert!(selector.contains("height<=720") && selector.contains("vp9|vp09"));
+            let DownloadPlan::Fetch { staging, workspace } = prepare_download(&index, VIDEO_ID, &job).unwrap()
+                else { panic!() };
+            let source = workspace.join("Song [X0-3a2B_yZ1].webm");
+            fs::write(&source, b"video").unwrap();
+            let path = index.save_staged(&source, VIDEO_ID, &job).unwrap();
+            drop(staging);
+            assert_eq!(path.parent(), Some(selected.as_path()));
+
+            let mut other = test_job("two", "Other", &root.path);
+            other.format.max_height = 720;
+            assert!(matches!(prepare_download(&index, VIDEO_ID, &other).unwrap(), DownloadPlan::Fetch { .. }));
+            other.format = YtdlpFormatSettings { max_height: 1080, video_codec: YtdlpVideoCodec::Vp9 };
+            assert!(matches!(prepare_download(&index, VIDEO_ID, &other).unwrap(), DownloadPlan::Fetch { .. }));
+            other.format.max_height = 720;
+            assert!(matches!(prepare_download(&index, VIDEO_ID, &other).unwrap(), DownloadPlan::Ready(_)));
+        }
+
         #[test]
         fn playlist_files_survive_restarts_and_folder_changes_and_can_be_reused() {
             let root = temporary_root();
             let index = test_downloads(&root.path);
             let downloads = root.path.join("Downloads");
             let filename = "Song [X0-3a2B_yZ1].mp4";
-            let plan = prepare_download(&index, VIDEO_ID, "one", "音乐", &downloads).unwrap();
-            let DownloadPlan::Fetch { directory, staging, workspace } = plan else { panic!() };
+            let job = test_job("one", "音乐", &downloads);
+            let directory = job.directory.clone();
+            let plan = prepare_download(&index, VIDEO_ID, &job).unwrap();
+            let DownloadPlan::Fetch { staging, workspace } = plan else { panic!() };
             assert_eq!(directory, downloads.join("音乐"));
             assert_eq!(workspace.parent(), Some(directory.as_path()));
             let source = workspace.join(filename);
             fs::write(&source, b"video").unwrap();
             assert!(index.lookup(VIDEO_ID, None).unwrap().is_none());
-            let first = index.save_staged(&source, &directory, VIDEO_ID, "one").unwrap();
+            let first = index.save_staged(&source, VIDEO_ID, &job).unwrap();
             drop(staging);
             assert!(!workspace.exists());
             assert_eq!(first, directory.join(filename));
@@ -652,11 +763,11 @@ mod desktop {
             assert!(index.lookup(VIDEO_ID, Some("two")).unwrap().is_none());
             let other = root.path.join("Other folder");
             let DownloadPlan::Ready(existing) =
-                prepare_download(&index, VIDEO_ID, "one", "Renamed", &other).unwrap() else { panic!() };
+                prepare_download(&index, VIDEO_ID, &test_job("one", "Renamed", &other)).unwrap() else { panic!() };
             assert_eq!(existing, first);
             assert!(!other.exists());
             let DownloadPlan::Ready(second) =
-                prepare_download(&index, VIDEO_ID, "two", "Other", &other).unwrap() else { panic!() };
+                prepare_download(&index, VIDEO_ID, &test_job("two", "Other", &other)).unwrap() else { panic!() };
             assert_eq!(second, other.join("Other").join(filename));
             fs::remove_file(first).unwrap();
             assert_eq!(fs::read(&second).unwrap(), b"video");
@@ -680,15 +791,17 @@ mod desktop {
         fn registry_failure_does_not_leave_a_duplicate_or_delete_an_existing_file() {
             let root = temporary_root();
             let index = test_downloads(&root.path);
-            let plan = prepare_download(&index, VIDEO_ID, "one", "Music", &root.path).unwrap();
-            let DownloadPlan::Fetch { directory, staging: _lease, workspace } = plan else { panic!() };
+            let job = test_job("one", "Music", &root.path);
+            let directory = &job.directory;
+            let plan = prepare_download(&index, VIDEO_ID, &job).unwrap();
+            let DownloadPlan::Fetch { staging: _lease, workspace } = plan else { panic!() };
             let filename = "Song [X0-3a2B_yZ1].mp4";
             let source = workspace.join(filename);
             let original = directory.join(filename);
             fs::write(&source, b"new download").unwrap();
             fs::write(&original, b"original file").unwrap();
             index.db.execute_batch("PRAGMA query_only = ON").unwrap();
-            assert!(index.save_staged(&source, &directory, VIDEO_ID, "one").is_err());
+            assert!(index.save_staged(&source, VIDEO_ID, &job).is_err());
             assert_eq!(fs::read(original).unwrap(), b"original file");
             assert!(!directory.join(format!("(2) {filename}")).exists());
         }

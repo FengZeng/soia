@@ -623,6 +623,10 @@ pub fn run() {
             commands::playlist::play_playlist_entry,
             commands::playlist::create_playlist,
             commands::playlist::mutate_playlist,
+            #[cfg(desktop)]
+            commands::playlist::delete_playlist_confirmed,
+            #[cfg(desktop)]
+            ytdlp::downloads::deletion::preview_playlist_deletion,
             commands::window::set_window_controls_visible,
             commands::window::apply_window_appearance,
             commands::window::set_window_vibrancy_visible,
@@ -643,7 +647,12 @@ pub fn run() {
             commands::playback::parse_playlist_source,
             commands::playback::resolve_youtube_playlist,
             ytdlp::downloads::get_youtube_downloads,
-            ytdlp::downloads::capture_youtube_download_root,
+            #[cfg(desktop)]
+            ytdlp::downloads::preferences::get_playlist_download_settings,
+            #[cfg(desktop)]
+            ytdlp::downloads::preferences::save_playlist_download_settings,
+            #[cfg(desktop)]
+            ytdlp::downloads::preferences::capture_youtube_download_settings,
             ytdlp::downloads::download_youtube_video,
             ytdlp::downloads::reveal_youtube_download,
             commands::network::list_network_connections,

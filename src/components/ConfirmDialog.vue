@@ -12,6 +12,8 @@ const props = withDefaults(
         size?: "normal" | "wide";
         preserveMessageWhitespace?: boolean;
         confirmLoading?: boolean;
+        confirmDisabled?: boolean;
+        hideCancel?: boolean;
         errorMessage?: string;
     }>(),
     {
@@ -130,6 +132,16 @@ watch(
     },
 );
 
+watch(
+    () => props.confirmLoading,
+    async (loading) => {
+        if (!loading && props.open) {
+            await nextTick();
+            if (!modalRef.value?.contains(document.activeElement)) focusPrimaryButton();
+        }
+    },
+);
+
 onBeforeUnmount(() => {
     document.removeEventListener("focusin", onDocumentFocusIn);
 });
@@ -137,7 +149,7 @@ onBeforeUnmount(() => {
 
 <template>
     <Teleport to="body">
-        <div v-if="props.open" class="confirm-dialog" @keydown="onKeydown">
+        <div v-if="props.open" class="confirm-dialog" @keydown.stop="onKeydown" @dblclick.stop>
             <div class="confirm-dialog__backdrop" @click="onBackdropClick"></div>
             <div
                 ref="modalRef"
@@ -169,6 +181,7 @@ onBeforeUnmount(() => {
                 </div>
                 <div class="confirm-dialog__actions">
                     <button
+                        v-if="!props.hideCancel"
                         ref="cancelBtnRef"
                         class="confirm-dialog__btn confirm-dialog__btn--ghost"
                         type="button"
@@ -182,7 +195,7 @@ onBeforeUnmount(() => {
                         class="confirm-dialog__btn"
                         :class="confirmButtonClass"
                         type="button"
-                        :disabled="props.confirmLoading"
+                        :disabled="props.confirmLoading || props.confirmDisabled"
                         @click="emit('confirm')"
                     >
                         {{ props.confirmText }}

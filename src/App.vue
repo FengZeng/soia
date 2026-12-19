@@ -8,6 +8,7 @@ import PlaybackOverlays from "./components/PlaybackOverlays.vue";
 import PlaylistPeekButton from "./components/PlaylistPeekButton.vue";
 import PlaylistDrawer from "./components/PlaylistDrawer.vue";
 import PlaylistCreationDialog from "./components/PlaylistCreationDialog.vue";
+import PlaylistDeleteDialog from "./components/PlaylistDeleteDialog.vue";
 import ConfirmDialog from "./components/ConfirmDialog.vue";
 import ContextMenu from "./components/ContextMenu.vue";
 import OnlineSubtitleDialog from "./components/OnlineSubtitleDialog.vue";
@@ -24,6 +25,7 @@ import { useManualWindowStatePersistence } from "./composables/useManualWindowSt
 import { usePlaybackOverlays } from "./composables/usePlaybackOverlays";
 import { usePlaylistDrawerUi } from "./composables/usePlaylistDrawerUi";
 import { usePlaylistDownloads } from "./composables/usePlaylistDownloads";
+import { usePlaylistDeletion } from "./composables/usePlaylistDeletion";
 import { useUpdateNotePrompt } from "./composables/useUpdateNotePrompt";
 import { useWindowDragRegion } from "./composables/useWindowDragRegion";
 import { useMediaInfo } from "./composables/useMediaInfo";
@@ -252,7 +254,6 @@ const {
     onEnterPlaylist,
     onBackToPlaylists,
     onRenamePlaylist,
-    onDeletePlaylist,
     onMovePlaylist,
     onPrevTrack,
     onNextTrack,
@@ -403,12 +404,20 @@ const {
     downloadEntry,
     downloadPlaylist,
     revealDownload,
+    hasPendingDownloads,
+    forgetPlaylist,
 } = usePlaylistDownloads({
     activePlaylist,
     entries: orderedPlaylist,
     isOpen: isPlaylistOpen,
     findPlaylistById: playlistState.findPlaylistById,
     ensurePlaylistEntries: playlistState.ensurePlaylistEntries,
+});
+const playlistDeletion = usePlaylistDeletion({
+    findPlaylistById: playlistState.findPlaylistById,
+    deletePlaylist: playlistState.deletePlaylist,
+    hasPendingDownloads,
+    forgetPlaylist,
 });
 const {
     isUpdateNotePromptOpen,
@@ -705,10 +714,17 @@ useAppStartupBindings({
             @enter-playlist="onEnterPlaylist"
             @back="onBackToPlaylists"
             @rename-playlist="onRenamePlaylist"
-            @delete-playlist="onDeletePlaylist"
+            @delete-playlist="playlistDeletion.request"
             @move-playlist="onMovePlaylist"
             @width-ratio-change="onPlaylistDrawerWidthRatioChange"
             @scroll-position-change="onPlaylistScrollPositionChange"
+        />
+
+        <PlaylistDeleteDialog
+            v-bind="playlistDeletion.state"
+            @cancel="playlistDeletion.close"
+            @retry="playlistDeletion.reload"
+            @confirm="playlistDeletion.confirm"
         />
 
         <ContextMenu

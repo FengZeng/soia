@@ -14,7 +14,6 @@ type PlaylistApi = {
     enterPlaylist: (playlistId: string) => void;
     backToPlaylistList: () => void;
     renamePlaylist: (playlistId: string, name: string) => Promise<void>;
-    deletePlaylist: (playlistId: string) => Promise<void>;
     movePlaylist: (fromPlaylistId: string, toPlaylistId: string) => Promise<void>;
     markActivePlaylistAsPlayback: () => Promise<void>;
     toggleLoopOne: (setLoopFile: (enabled: boolean) => Promise<void>) => Promise<void>;
@@ -196,10 +195,6 @@ export const useAppUiActions = ({
         await playlistState.renamePlaylist(playlistId, name);
     };
 
-    const onDeletePlaylist = async (playlistId: string) => {
-        await playlistState.deletePlaylist(playlistId);
-    };
-
     const onMovePlaylist = async (fromPlaylistId: string, toPlaylistId: string) => {
         await playlistState.movePlaylist(fromPlaylistId, toPlaylistId);
     };
@@ -237,7 +232,6 @@ export const useAppUiActions = ({
         onEnterPlaylist,
         onBackToPlaylists,
         onRenamePlaylist,
-        onDeletePlaylist,
         onMovePlaylist,
         onPrevTrack,
         onNextTrack,

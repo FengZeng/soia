@@ -459,11 +459,18 @@ export const usePlaylistState = (isDrawerOpen: Readonly<Ref<boolean>>) => {
         await refreshAfterMutation();
     };
 
-    const deletePlaylist = async (playlistId: string) => {
-        const target = findPlaylistById(playlistId);
-        if (isFavoritesPlaylist(playlistId) || !target?.coreRevision) return;
-        await tauriPlaylistClient.mutate({ type: "delete", playlistId, expectedPlaylistRevision: target.coreRevision, expectedCollectionRevision: collectionRevision.value });
-        await refreshAfterMutation();
+    const deletePlaylist = async (playlistId: string, expectedPlaylistRevision: number, downloadToken: string | null) => {
+        if (isFavoritesPlaylist(playlistId) || findPlaylistById(playlistId)?.coreRevision !== expectedPlaylistRevision) {
+            throw new Error("The playlist has changed.");
+        }
+        try {
+            return await tauriPlaylistClient.deleteConfirmed({
+                type: "delete", playlistId, expectedPlaylistRevision, expectedCollectionRevision: collectionRevision.value,
+            }, downloadToken);
+        } finally {
+            // Refresh on conflicts too, without turning a committed deletion into a retry.
+            await refreshAfterMutation().catch((error) => console.warn("Could not refresh playlists", error));
+        }
     };
 
     const movePlaylist = async (fromPlaylistId: string, toPlaylistId: string) => {
