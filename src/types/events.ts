@@ -6,11 +6,13 @@ export type PlaybackEventIdentity = {
 export type PlaybackLoadPreparedPayload = PlaybackEventIdentity & {
   resumePosition: number;
   requestId?: string | null;
+  continuationOf?: number;
 };
 
 export type PlaybackLoadStartedPayload = PlaybackEventIdentity & {
   requestId: string | null;
   revision: number;
+  continuationOf?: number;
 };
 
 export type PlaybackLoadCancelledPayload = {

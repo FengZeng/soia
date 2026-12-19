@@ -11,6 +11,7 @@ pub(crate) struct PreparedPlaybackSource {
     pub title: Option<String>,
     pub is_live_playback: bool,
     pub resolution_error: Option<String>,
+    pub is_downloaded_youtube: bool,
 }
 
 fn local_file_path(source: &str) -> Option<PathBuf> {
@@ -162,10 +163,11 @@ async fn prepare_smb_source(
         title,
         is_live_playback: false,
         resolution_error,
+        is_downloaded_youtube: false,
     })
 }
 
-async fn prepare_direct_source(
+pub(crate) async fn prepare_direct_source(
     app: &tauri::AppHandle,
     url: String,
     resolution_error: Option<String>,
@@ -212,6 +214,7 @@ fn prepare_direct_source_result(
             .map(|resolved| resolved.is_live_playback)
             .unwrap_or(false),
         resolution_error,
+        is_downloaded_youtube: false,
     }
 }
 
@@ -267,6 +270,7 @@ async fn prepare_network_source(
         title,
         is_live_playback: false,
         resolution_error: None,
+        is_downloaded_youtube: false,
     })
 }
 
@@ -277,6 +281,20 @@ pub(crate) async fn prepare(
 ) -> Result<PreparedPlaybackSource, String> {
     match source {
         ResolvedPlaybackSourceResult::Local { file_path, .. } => {
+            // Keep the original URL as the playback key and pass only the local path to mpv.
+            if let Ok(Some(download)) = crate::ytdlp::downloads::find(app, &file_path) {
+                if let Some(path) = download.to_str() {
+                    return Ok(PreparedPlaybackSource {
+                        playback_url: path.to_owned(),
+                        mpv_load_options: Vec::new(),
+                        command_mode: LoadCommandMode::Direct,
+                        title: None,
+                        is_live_playback: false,
+                        resolution_error: None,
+                        is_downloaded_youtube: true,
+                    });
+                }
+            }
             let disc_url = match local_iso_path(&file_path) {
                 Some(path) => {
                     tauri::async_runtime::spawn_blocking(move || disc_image_playback_url(&path))

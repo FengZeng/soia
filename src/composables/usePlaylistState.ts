@@ -346,35 +346,48 @@ export const usePlaylistState = (isDrawerOpen: Readonly<Ref<boolean>>) => {
         return refresh;
     };
 
+    const loadPlaylistEntries = async (
+        playlistId: string,
+        isWanted: () => boolean,
+        isCurrent = isWanted,
+    ): Promise<Playlist | null> => {
+        // A newer summary or a cancelled shared read can invalidate a page request.
+        for (let attempt = 0; attempt < 2 && isCurrent(); attempt += 1) {
+            const entries = await entryCache.load(playlistId, isWanted);
+            if (!isCurrent()) return null;
+            if (entries && entryCache.peek(playlistId) === entries) {
+                const target = findPlaylistById(playlistId);
+                if (target && target.entries.length === 0 && entries.length > 0) {
+                    target.entries = entries.map((entry) => ({
+                        coreEntryId: entry.id, path: entry.playbackKey,
+                        title: entry.title ?? undefined, iconUrl: entry.artworkRef ?? undefined,
+                        addedAt: entry.addedAt,
+                    }));
+                }
+                return target;
+            }
+            refreshRequested = true;
+            await refreshSummaries();
+        }
+        return null;
+    };
+
+    const ensurePlaylistEntries = (playlistId: string) =>
+        loadPlaylistEntries(playlistId, () => !disposed && hasPlaylist(playlistId));
+
     const loadActiveEntries = async () => {
         const playlistId = activePlaylistId.value;
         const generation = ++entryLoadGeneration;
         const isWanted = () => !disposed && isDrawerOpen.value && activePlaylistId.value === playlistId;
+        const isCurrent = () => generation === entryLoadGeneration && isWanted();
         entryLoadError.value = false;
         isLoadingEntries.value = !!playlistId && isWanted() && entryCache.peek(playlistId) === undefined;
         if (!playlistId || !isWanted()) return;
         try {
-            // Retry once if an edit committed between the summary and a page read.
-            for (let attempt = 0; attempt < 2 && isWanted(); attempt += 1) {
-                const entries = await entryCache.load(playlistId, isWanted);
-                if (!isWanted() || generation !== entryLoadGeneration) return;
-                if (entries && entryCache.peek(playlistId) === entries) {
-                    const target = findPlaylistById(playlistId);
-                    if (target && target.entries.length === 0 && entries.length > 0) {
-                        target.entries = entries.map((entry) => ({
-                            coreEntryId: entry.id, path: entry.playbackKey,
-                            title: entry.title ?? undefined, iconUrl: entry.artworkRef ?? undefined,
-                            addedAt: entry.addedAt,
-                        }));
-                    }
-                    return;
-                }
-                refreshRequested = true;
-                await refreshSummaries();
-            }
-            if (generation === entryLoadGeneration && isWanted()) entryLoadError.value = true;
+            const target = await loadPlaylistEntries(playlistId, isWanted, isCurrent);
+            if (!target && isCurrent()) entryLoadError.value = true;
         } catch {
-            if (generation === entryLoadGeneration && isWanted()) entryLoadError.value = true;
+            if (isCurrent()) entryLoadError.value = true;
         } finally {
             if (generation === entryLoadGeneration) isLoadingEntries.value = false;
         }
@@ -423,8 +436,8 @@ export const usePlaylistState = (isDrawerOpen: Readonly<Ref<boolean>>) => {
         await createPlaylistWithPaths(paths, { openInDrawer: true });
     };
 
-    const clearActivePlaylist = async () => {
-        const target = activePlaylist.value;
+    const clearPlaylist = async (playlistId: string) => {
+        const target = findPlaylistById(playlistId);
         if (!target?.coreRevision) return;
         await tauriPlaylistClient.mutate({ type: "clear", playlistId: target.id, expectedPlaylistRevision: target.coreRevision });
         await refreshAfterMutation();
@@ -539,6 +552,8 @@ export const usePlaylistState = (isDrawerOpen: Readonly<Ref<boolean>>) => {
         orderedPlaylist,
         isLoadingEntries,
         entryLoadError,
+        findPlaylistById,
+        ensurePlaylistEntries,
         loadActiveEntries,
         applyPersistedState,
         loadFromCore,
@@ -549,7 +564,7 @@ export const usePlaylistState = (isDrawerOpen: Readonly<Ref<boolean>>) => {
         getDefaultPlaylistNameForEntries,
         addFromDrawerSelection,
         addToFavorites,
-        clearActivePlaylist,
+        clearPlaylist,
         removeFromActivePlaylist,
         renamePlaylist,
         deletePlaylist,

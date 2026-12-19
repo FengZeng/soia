@@ -16,7 +16,6 @@ import { useFullscreenTransition } from "./useFullscreenTransition";
 import type { CoreClient } from "../core-client/CoreClient";
 
 export type SideActionId = "home" | "history" | "network" | "settings";
-export type ClearConfirmTarget = "playlist" | "history" | null;
 
 const detectMacOS = () =>
     typeof navigator !== "undefined" && /mac|darwin/i.test(navigator.userAgent);
@@ -48,7 +47,6 @@ export const useAppBootstrap = (coreClient: CoreClient) => {
         playlists,
         activePlaylistId,
         activePlaylist,
-        playlist,
         loopMode,
         sortMode,
         isLoopOne,
@@ -56,7 +54,6 @@ export const useAppBootstrap = (coreClient: CoreClient) => {
     } = playlistState;
     const isInfoOpen = ref(false);
     const activePanel = ref<SideActionId>("home");
-    const clearConfirmTarget = ref<ClearConfirmTarget>(null);
 
     const pointerUi = usePointerUiState();
     const isPointerOverUi = pointerUi.isPointerOverUi;
@@ -181,7 +178,6 @@ export const useAppBootstrap = (coreClient: CoreClient) => {
         playlists,
         activePlaylistId,
         activePlaylist,
-        playlist,
         loopMode,
         sortMode,
         isLoopOne,
@@ -189,7 +185,6 @@ export const useAppBootstrap = (coreClient: CoreClient) => {
         isInfoOpen,
         isPlaylistOpen,
         activePanel,
-        clearConfirmTarget,
         isPointerOverUi,
         isPointerNearLeft,
         isPipEnabled,

@@ -1,8 +1,9 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use tauri::Emitter;
+use tauri::{Emitter, Manager};
 
+use crate::core::playback_loading::DownloadedPlaybackFallback;
 use crate::core::playback_service::{PlaybackOutputTarget, PlaybackService};
 use crate::protocol::{
     CastSnapshotDto, ContinuePlaylistSourceOperationDto, PlaylistSourceClientActionDto,
@@ -194,6 +195,8 @@ struct PlaybackLoadPreparedPayload {
     playback_key: String,
     resume_position: f64,
     request_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    continuation_of: Option<u64>,
 }
 
 #[derive(Clone, Serialize)]
@@ -203,6 +206,8 @@ struct PlaybackLoadStartedPayload {
     playback_key: String,
     request_id: Option<String>,
     revision: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    continuation_of: Option<u64>,
 }
 
 fn superseded_load_result() -> LoadPlaybackSourceResult {
@@ -258,12 +263,24 @@ pub(crate) fn publish_source_load_started(
     playback_key: &str,
     request_id: Option<&str>,
 ) {
+    publish_source_load_attempt_started(app, state, generation, playback_key, request_id, None);
+}
+
+fn publish_source_load_attempt_started(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    generation: u64,
+    playback_key: &str,
+    request_id: Option<&str>,
+    continuation_of: Option<u64>,
+) {
     let revision = publish_source_load_state(app, state, true, Some(playback_key.to_string()), None);
     let payload = PlaybackLoadStartedPayload {
         generation,
         playback_key: playback_key.to_string(),
         request_id: request_id.map(str::to_string),
         revision,
+        continuation_of,
     };
     if let Err(error) = app.emit("playback-load-started", payload) {
         log::warn!("failed to emit started playback load: {error}");
@@ -878,6 +895,7 @@ pub(crate) struct PreparedSourceLoad {
     prepared: crate::playback_source::load::PreparedPlaybackSource,
     effective_title: Option<String>,
     playlist_id: Option<String>,
+    continuation_of: Option<u64>,
 }
 
 impl PreparedSourceLoad {
@@ -1081,6 +1099,7 @@ async fn prepare_source_load_inner(
         prepared,
         effective_title,
         playlist_id: payload.playback_playlist_id,
+        continuation_of: None,
     }))
 }
 
@@ -1093,7 +1112,17 @@ pub(crate) fn commit_source_load_locked(
 ) -> Result<LoadPlaybackSourceResult, String> {
     let PreparedSourceLoad {
         generation, source_key, request_id, resume_position, auto_play, prepared, effective_title, playlist_id,
+        continuation_of,
     } = source;
+    let download_fallback = (prepared.is_downloaded_youtube && cast.is_none()).then(|| {
+        DownloadedPlaybackFallback {
+            playback_key: source_key.clone(),
+            request_id: request_id.clone(),
+            resume_position,
+            auto_play,
+            title: effective_title.clone(),
+        }
+    });
     let mpv_load_options = prepared.mpv_load_options.clone();
     let track_preferences = crate::store::track_preferences::load(app, &source_key)
         .unwrap_or_else(|error| {
@@ -1104,7 +1133,7 @@ pub(crate) fn commit_source_load_locked(
         .ok().flatten().as_deref() == Some("On");
     let load_result = state
         .playback_load_coordinator
-        .execute_if_current(generation, || {
+        .commit_if_current(generation, download_fallback, || {
             // Disconnect records its intent before acquiring playback admission and can
             // arrive while the local settings and track preferences are being read.
             if cast.is_some() {
@@ -1124,6 +1153,7 @@ pub(crate) fn commit_source_load_locked(
                     playback_key: source_key.clone(),
                     resume_position,
                     request_id: request_id.clone(),
+                    continuation_of,
                 },
             ) {
                 log::warn!("failed to emit prepared playback load: {error}");
@@ -1153,7 +1183,6 @@ pub(crate) fn commit_source_load_locked(
                 )
             }) {
                 Ok(()) => {
-                    let playback_session_id = uuid::Uuid::now_v7().to_string();
                     {
                         let mut current_playback_key = state
                             .current_playback_key
@@ -1168,7 +1197,9 @@ pub(crate) fn commit_source_load_locked(
                         .playlist_navigation_context()
                         .playback_playlist_id;
                     let snapshot = state.playback_state.update(|snapshot| {
-                        snapshot.playback_session_id = Some(playback_session_id);
+                        if continuation_of.is_none() {
+                            snapshot.playback_session_id = Some(uuid::Uuid::now_v7().to_string());
+                        }
                         snapshot.playback_key = Some(source_key.clone());
                         snapshot.playback_playlist_id = playback_playlist_id;
                         snapshot.source_loading = false;
@@ -1215,6 +1246,91 @@ pub(crate) fn commit_source_load_locked(
     load_result.unwrap_or_else(|| Ok(superseded_load_result()))
 }
 
+pub(crate) fn try_download_playback_fallback(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    generation: u64,
+    playback_key: &str,
+    active_position_and_autoplay: Option<(Option<f64>, bool)>,
+) -> bool {
+    if PlaybackService::current_output_target(state) != PlaybackOutputTarget::LocalMpv {
+        return false;
+    }
+    let Some(mut fallback) = state.playback_load_coordinator.take_download_fallback(generation, playback_key) else {
+        return false;
+    };
+    if let Some((position, auto_play)) = active_position_and_autoplay {
+        // A damaged container can emit PLAYBACK_RESTART without delivering a time position.
+        if let Some(position) = position {
+            fallback.resume_position = position;
+        }
+        fallback.auto_play = auto_play;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        retry_download_playback_online(&app, generation, fallback).await;
+    });
+    true
+}
+
+async fn retry_download_playback_online(
+    app: &tauri::AppHandle,
+    failed_generation: u64,
+    fallback: DownloadedPlaybackFallback,
+) {
+    let state = app.state::<AppState>();
+    let DownloadedPlaybackFallback { playback_key, request_id, resume_position, auto_play, title } = fallback;
+    let generation = {
+        let _admission_lock = state.playback_command_lock.lock().await;
+        if PlaybackService::current_output_target(&state) != PlaybackOutputTarget::LocalMpv {
+            return;
+        }
+        let Some(generation) = state.playback_load_coordinator.begin_download_retry(failed_generation, &playback_key, |generation| {
+            publish_source_load_attempt_started(
+                app, &state, generation, &playback_key, request_id.as_deref(), Some(failed_generation),
+            );
+        }) else {
+            return;
+        };
+        generation
+    };
+    // Use the normal network resolver without checking the filesystem cache again.
+    let prepared = state.playback_load_coordinator.run_until_current(
+        generation,
+        crate::playback_source::load::prepare_direct_source(app, playback_key.clone(), None),
+    ).await;
+    let Some(prepared) = prepared else { return; };
+    let _admission_lock = state.playback_command_lock.lock().await;
+    if PlaybackService::current_output_target(&state) != PlaybackOutputTarget::LocalMpv {
+        state.playback_load_coordinator.execute_if_current(generation, || {
+            publish_source_load_state(app, &state, false, None, None);
+        });
+        return;
+    }
+    let prepared = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            let _ = source_load_error_or_superseded(app, &state, generation, &playback_key, error, true);
+            return;
+        }
+    };
+    if let Some(error) = prepared.resolution_error.as_ref() {
+        state.playback_load_coordinator.record_resolution_error(generation, error.clone());
+    }
+    let effective_title = title.or_else(|| prepared.title.clone());
+    let _ = commit_source_load_locked(app, &state, PreparedSourceLoad {
+        generation,
+        source_key: playback_key,
+        request_id,
+        resume_position,
+        auto_play,
+        prepared,
+        effective_title,
+        playlist_id: None,
+        continuation_of: Some(failed_generation),
+    }, None);
+}
+
 #[cfg(test)]
 mod tests {
     use super::{parse_skip_intro_seconds, LoadPlaybackSourcePayload, PlaybackLoadPreparedPayload, PlaybackLoadStartedPayload};
@@ -1227,6 +1343,7 @@ mod tests {
                 playback_key: "https://example.invalid/watch".to_string(),
                 request_id: request_id.clone(),
                 revision: 97,
+                continuation_of: None,
             }).unwrap();
             assert_eq!(payload, serde_json::json!({
                 "generation": 41,
@@ -1248,7 +1365,9 @@ mod tests {
             playback_key: "/media/resolved.mp4".to_string(),
             resume_position: 12.0,
             request_id: payload.request_id,
+            continuation_of: Some(41),
         }).unwrap();
+        assert_eq!(prepared["continuationOf"], 41);
         assert_eq!(prepared["requestId"], "desktop-open-42");
         assert_eq!(prepared["generation"], 42);
         assert_eq!(prepared["playbackKey"], "/media/resolved.mp4");

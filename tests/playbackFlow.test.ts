@@ -1017,6 +1017,96 @@ test("a known external generation completing while a newer local intent awaits a
   } finally { f.dispose(); }
 });
 
+test("an online continuation replaces a failed downloaded playback and keeps its position", () => {
+  for (const preparedFirst of [false, true]) {
+    const f = fixture();
+    try {
+      const playbackKey = "https://www.youtube.com/watch?v=abcdefghijk";
+      const previous = { generation: 110, playbackKey, requestId: null };
+      f.flow.onPlaybackLoadStarted({ ...previous, revision: 310 });
+      f.flow.onPlaybackLoadPrepared({ ...previous, resumePosition: 20 });
+      assert.equal(f.fileLoaded(previous), true);
+
+      const fallback = { ...previous, generation: 111, continuationOf: previous.generation };
+      const start = () => f.flow.onPlaybackLoadStarted({ ...fallback, revision: 320 });
+      const prepare = () => f.flow.onPlaybackLoadPrepared({ ...fallback, resumePosition: 25 });
+      if (preparedFirst) {
+        prepare();
+        start();
+      } else {
+        start();
+        prepare();
+      }
+      assert.equal(f.loading.isLoading.value, true);
+      assert.equal(f.loading.loadingUrl.value, playbackKey);
+      assert.deepEqual(f.flow.pendingResume.value, { url: playbackKey, position: 25 });
+      assert.equal(f.fileLoaded(previous), false);
+      assert.equal(f.fileLoaded(fallback), true);
+      assert.equal(f.loading.isLoading.value, false);
+      assert.equal(f.loading.loadError.value, "");
+    } finally { f.dispose(); }
+  }
+});
+
+test("a prepared-first online continuation reopens loading for the original local request", async () => {
+  const f = fixture();
+  try {
+    const playbackKey = "https://www.youtube.com/watch?v=abcdefghijk";
+    const opening = f.flow.playPath(playbackKey);
+    await settle();
+    const previous = { generation: 114, playbackKey, requestId: f.loads[0].requestId! };
+    f.flow.onPlaybackLoadStarted({ ...previous, revision: 350 });
+    f.flow.onPlaybackLoadPrepared({ ...previous, resumePosition: 10 });
+    assert.equal(f.fileLoaded(previous), true);
+    f.loads[0].resolve(result(playbackKey));
+    await opening;
+
+    const fallback = { ...previous, generation: 115, continuationOf: previous.generation };
+    f.flow.onPlaybackLoadPrepared({ ...fallback, resumePosition: 15 });
+    f.flow.onPlaybackLoadStarted({ ...fallback, revision: 360 });
+    assert.equal(f.loading.isLoading.value, true);
+    assert.equal(f.fileLoaded(previous), false);
+    assert.equal(f.fileLoaded(fallback), true);
+    assert.deepEqual(f.started.at(-1), { url: playbackKey, position: 15 });
+  } finally { f.dispose(); }
+});
+
+test("a failed download's online continuation cannot supersede a local open awaiting admission", async () => {
+  for (const preparedFirst of [false, true]) {
+    const intent = deferred<void>();
+    const f = fixture({ onPlaybackIntent: () => intent.promise });
+    try {
+      const playbackKey = "https://www.youtube.com/watch?v=abcdefghijk";
+      const previous = { generation: 112, playbackKey, requestId: null };
+      f.flow.onPlaybackLoadStarted({ ...previous, revision: 330 });
+      f.flow.onPlaybackLoadPrepared({ ...previous, resumePosition: 10 });
+      assert.equal(f.fileLoaded(previous), true);
+
+      const opening = f.flow.playPath(sourceC);
+      await settle();
+      assert.equal(f.loads.length, 0);
+      const fallback = { ...previous, generation: 113, continuationOf: previous.generation };
+      const start = () => f.flow.onPlaybackLoadStarted({ ...fallback, revision: 340 });
+      const prepare = () => f.flow.onPlaybackLoadPrepared({ ...fallback, resumePosition: 15 });
+      if (preparedFirst) {
+        prepare();
+        start();
+      } else {
+        start();
+        prepare();
+      }
+      assert.equal(f.fileLoaded(fallback), false);
+
+      intent.resolve();
+      await settle();
+      assert.equal(f.loads.length, 1);
+      assert.equal(f.loads[0].key, sourceC);
+      f.loads[0].resolve(result(sourceC));
+      await opening;
+    } finally { f.dispose(); }
+  }
+});
+
 test("same-generation canonical started updates replay a newer canonical preparation failure", async () => {
   const f = fixture();
   try {

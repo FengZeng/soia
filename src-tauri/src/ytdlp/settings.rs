@@ -144,6 +144,25 @@ impl YtdlpFormatSettings {
         )
     }
 
+    #[cfg(desktop)]
+    pub(crate) fn download_selector(&self, allow_merge: bool) -> String {
+        let height = format!("[height<={}]", self.max_height);
+        let select = |filters: &str| {
+            if allow_merge {
+                format!("bv*{filters}+ba/b{filters}")
+            } else {
+                format!("b{filters}[protocol^=http]")
+            }
+        };
+        let codecs = self.video_codec.prefixes();
+        let fallback = select(&height);
+        if codecs.is_empty() {
+            return fallback;
+        }
+        let preferred = select(&format!("{height}[vcodec~='^({})']", codecs.join("|")));
+        format!("{preferred}/{fallback}")
+    }
+
     /// Cast receivers commonly accept AAC in MPEG-TS/fMP4 more reliably than WebM/Opus.
     /// Normal playback can use Opus directly.
     pub(crate) fn cast_selector(&self) -> String {

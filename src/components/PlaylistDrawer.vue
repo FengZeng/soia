@@ -8,12 +8,16 @@ import type {
     PlaylistSortMode,
 } from "../types/playlist";
 import { FAVORITES_PLAYLIST_ID } from "../types/playlist";
+import type { PlaylistDownloadMenu } from "../composables/usePlaylistDownloads";
 import { getPathDisplayName } from "../utils/getPathDisplayName";
 import { getPlaybackDisplayPathWithHomePrefix } from "../utils/playbackDisplay";
+import PlaylistActionsMenu from "./PlaylistActionsMenu.vue";
 
 type PlaylistDrawerEntry = PlaylistEntry & {
     playedRatio?: number;
 };
+
+type DownloadAction = "download" | "queued" | "downloading" | "reveal";
 
 const props = defineProps<{
     open: boolean;
@@ -29,16 +33,24 @@ const props = defineProps<{
     loopMode: PlaylistLoopMode;
     sortMode: PlaylistSortMode;
     isLoopOne: boolean;
+    getPlaylistDownloadMenu?: (playlist: Playlist) => PlaylistDownloadMenu | undefined;
+    downloadActions?: ReadonlyMap<string, DownloadAction>;
+    downloadError?: string;
 }>();
 
 const emit = defineEmits<{
     (e: "close"): void;
     (e: "retry"): void;
     (e: "play", entry: PlaylistEntry): void;
+    (e: "prepare-playlist-download", playlistId: string): void;
+    (e: "download-playlist", playlistId: string): void;
+    (e: "download-entry", entry: PlaylistEntry): void;
+    (e: "reveal-download", entry: PlaylistEntry): void;
+    (e: "dismiss-download-error", playlistId?: string): void;
     (e: "add"): void;
     (e: "toggle-loop"): void;
     (e: "toggle-sort"): void;
-    (e: "clear"): void;
+    (e: "clear", playlistId: string): void;
     (e: "remove", entry: PlaylistEntry): void;
     (e: "enter-playlist", playlistId: string): void;
     (e: "back"): void;
@@ -52,19 +64,20 @@ const emit = defineEmits<{
 const MIN_DRAWER_WIDTH = 260;
 const DEFAULT_DRAWER_WIDTH = 360;
 const PLAYLIST_POINTER_DRAG_THRESHOLD_PX = 6;
+const PLAYLIST_MENU_GAP_PX = 6;
 const drawerWidth = ref(DEFAULT_DRAWER_WIDTH);
 let resizeStartX = 0;
 let resizeStartWidth = DEFAULT_DRAWER_WIDTH;
 let isResizing = false;
-const editingPlaylistId = ref<string | null>(null);
+const playlistNameEditor = ref<{ playlistId: string; initialName: string; draft: string } | null>(null);
+const editingPlaylistId = computed(() => playlistNameEditor.value?.playlistId ?? null);
 const preventNextActivatePlaylistId = ref<string | null>(null);
-const skipPreventOnBlurPlaylistId = ref<string | null>(null);
 const openedMenuPlaylistId = ref<string | null>(null);
+const playlistMenuPlacement = ref<{ above: boolean; maxHeight: number }>();
 const draggingPlaylistId = ref<string | null>(null);
 const dragOverPlaylistId = ref<string | null>(null);
 const swapLockTargetPlaylistId = ref<string | null>(null);
-const playlistNameDrafts = ref<Record<string, string>>({});
-const hasInitializedEditDraftById = ref<Record<string, boolean>>({});
+const drawerRef = ref<HTMLElement | null>(null);
 const contentRef = ref<HTMLElement | null>(null);
 let scrollSyncTimer: number | null = null;
 let isRestoringScroll = false;
@@ -78,13 +91,21 @@ let pendingPointerDragPlaylistId: string | null = null;
 let isPointerSortingActive = false;
 let activeDragSourceElement: HTMLElement | null = null;
 
-const playlistItems = computed(() => props.entries);
+const playlistItems = computed(() =>
+    props.entries.map((entry) => ({
+        entry,
+        downloadAction: props.downloadActions?.get(entry.path),
+    })),
+);
 const favoritesPlaylist = computed(
     () =>
         props.playlists.find((item) => item.id === FAVORITES_PLAYLIST_ID) ?? null,
 );
 const playlistCollections = computed(() =>
     props.playlists.filter((item) => item.id !== FAVORITES_PLAYLIST_ID),
+);
+const activePlaylist = computed(() =>
+    props.playlists.find((item) => item.id === props.activePlaylistId),
 );
 const isInPlaylist = computed(() => !!props.activePlaylistId);
 const isFavoritesActive = computed(
@@ -114,13 +135,51 @@ const addButtonLabel = computed(() =>
     isInPlaylist.value ? "Add to current playlist" : "Create playlist",
 );
 
+const downloadActionLabel: Record<DownloadAction, string> = {
+    download: "Download video",
+    queued: "Queued for download",
+    downloading: "Downloading video",
+    reveal: "Open containing folder",
+};
+
+const playlistDownloadMenu = computed(() => {
+    const playlist = playlistCollections.value.find(
+        (item) => item.id === openedMenuPlaylistId.value,
+    );
+    return playlist && props.getPlaylistDownloadMenu?.(playlist);
+});
+
+const getPlaylistEntryCount = (playlist: Playlist) =>
+    playlist.entryCount ?? playlist.entries.length;
+
+const visibleDownloadError = computed(() =>
+    isInPlaylist.value ? props.downloadError : playlistDownloadMenu.value?.error,
+);
+
+const dismissDownloadError = () => {
+    emit("dismiss-download-error", props.activePlaylistId ?? openedMenuPlaylistId.value ?? undefined);
+};
+
+const onPlaylistDownload = (playlistId: string) => {
+    if (playlistDownloadMenu.value?.state === "download") {
+        emit("download-playlist", playlistId);
+    } else if (playlistDownloadMenu.value?.state === "retry") {
+        emit("prepare-playlist-download", playlistId);
+    }
+};
+
+const onDownloadAction = (action: DownloadAction, entry: PlaylistEntry) => {
+    if (action === "reveal") emit("reveal-download", entry);
+    if (action === "download") emit("download-entry", entry);
+};
+
 const titleLabel = computed(() =>
     isInPlaylist.value ? "Playlist" : "Playlists",
 );
 
 const metaLabel = computed(() =>
     isInPlaylist.value
-        ? `${props.playlists.find((item) => item.id === props.activePlaylistId)?.entryCount ?? playlistItems.value.length} items`
+        ? `${activePlaylist.value ? getPlaylistEntryCount(activePlaylist.value) : playlistItems.value.length} items`
         : `${playlistCollections.value.length} playlists`,
 );
 
@@ -198,79 +257,42 @@ const applyDrawerWidthFromRatio = (ratio: number | null) => {
 const handleWindowResize = () => {
     if (isResizing) return;
     applyDrawerWidthFromRatio(props.widthRatio);
-};
-
-const getParentPathWithoutItemName = (path: string) => {
-    const normalized = path.trim().replace(/[\\/]+$/, "");
-    if (!normalized) return "";
-    const separatorIndex = Math.max(
-        normalized.lastIndexOf("/"),
-        normalized.lastIndexOf("\\"),
-    );
-    if (separatorIndex < 0) return "";
-    if (separatorIndex === 0) return normalized.slice(0, 1);
-    return normalized.slice(0, separatorIndex);
+    if (openedMenuPlaylistId.value) void nextTick(positionPlaylistMenu);
 };
 
 const formatPathForDrawerDisplay = (path: string) =>
     getPlaybackDisplayPathWithHomePrefix(path);
 
-const commitPlaylistName = (playlistId: string, target: HTMLInputElement | null) => {
-    if (!target) return;
-    const currentName =
-        playlistCollections.value.find((item) => item.id === playlistId)?.name ??
-        "Playlist";
-    const nextName = target.value.trim();
+const commitPlaylistName = (playlistId: string) => {
+    const editor = playlistNameEditor.value;
+    if (editor?.playlistId !== playlistId) return;
+    playlistNameEditor.value = null;
 
-    if (!nextName) {
-        target.value = currentName;
-        playlistNameDrafts.value = {
-            ...playlistNameDrafts.value,
-            [playlistId]: currentName,
-        };
-        return;
-    }
-
-    target.value = nextName;
-    playlistNameDrafts.value = {
-        ...playlistNameDrafts.value,
-        [playlistId]: nextName,
-    };
-    if (nextName === currentName) return;
+    const nextName = editor.draft.trim();
+    if (!nextName || nextName === editor.initialName.trim()) return;
+    const playlist = playlistCollections.value.find((item) => item.id === playlistId);
+    if (!playlist || nextName === playlist.name.trim()) return;
     emit("rename-playlist", playlistId, nextName);
 };
 
 const onPlaylistNameEnter = (playlistId: string, event: KeyboardEvent) => {
-    skipPreventOnBlurPlaylistId.value = playlistId;
-    editingPlaylistId.value = null;
+    commitPlaylistName(playlistId);
     const target = event.target as HTMLInputElement | null;
     target?.blur();
 };
 
 const onPlaylistNameInput = (playlistId: string, event: Event) => {
+    const editor = playlistNameEditor.value;
     const target = event.target as HTMLInputElement | null;
-    if (!target) return;
-    playlistNameDrafts.value = {
-        ...playlistNameDrafts.value,
-        [playlistId]: target.value,
-    };
+    if (editor?.playlistId === playlistId && target) editor.draft = target.value;
 };
 
-const onPlaylistNameFocus = (playlistId: string) => {
-    openedMenuPlaylistId.value = null;
-    editingPlaylistId.value = playlistId;
-};
-
-const onPlaylistNameBlur = (playlistId: string, event: FocusEvent) => {
-    commitPlaylistName(playlistId, event.target as HTMLInputElement | null);
-    if (editingPlaylistId.value === playlistId) {
-        editingPlaylistId.value = null;
+const onPlaylistNameBlur = (playlistId: string) => {
+    if (editingPlaylistId.value !== playlistId) return;
+    commitPlaylistName(playlistId);
+    if (props.activePlaylistId !== playlistId) {
+        preventNextActivatePlaylistId.value = playlistId;
     }
-    if (skipPreventOnBlurPlaylistId.value === playlistId) {
-        skipPreventOnBlurPlaylistId.value = null;
-        return;
-    }
-    preventNextActivatePlaylistId.value = playlistId;
 };
 
 const focusPlaylistNameInput = (playlistId: string) => {
@@ -288,42 +310,33 @@ const focusPlaylistNameInput = (playlistId: string) => {
 };
 
 const startEditingPlaylistName = (playlistId: string) => {
-    const targetPlaylist =
-        playlistCollections.value.find((item) => item.id === playlistId) ?? null;
-    const currentName = targetPlaylist?.name ?? "Playlist";
-    const isFirstEdit = !hasInitializedEditDraftById.value[playlistId];
-    const firstEntryPath = targetPlaylist?.entries[0]?.path ?? "";
-    const firstEditDraft =
-        formatPathForDrawerDisplay(getParentPathWithoutItemName(firstEntryPath)) ||
-        currentName;
-    const nextDraft = isFirstEdit
-        ? firstEditDraft
-        : playlistNameDrafts.value[playlistId] ?? currentName;
-    playlistNameDrafts.value = {
-        ...playlistNameDrafts.value,
-        [playlistId]: nextDraft,
-    };
-    if (isFirstEdit) {
-        hasInitializedEditDraftById.value = {
-            ...hasInitializedEditDraftById.value,
-            [playlistId]: true,
-        };
-    };
-    preventNextActivatePlaylistId.value = playlistId;
+    const playlist = playlistCollections.value.find((item) => item.id === playlistId);
+    if (!playlist) return;
+    if (props.activePlaylistId !== playlistId) {
+        preventNextActivatePlaylistId.value = playlistId;
+    }
     openedMenuPlaylistId.value = null;
-    editingPlaylistId.value = playlistId;
+    playlistNameEditor.value = { playlistId, initialName: playlist.name, draft: playlist.name };
     focusPlaylistNameInput(playlistId);
 };
 
 const togglePlaylistMenu = (playlistId: string) => {
     openedMenuPlaylistId.value =
         openedMenuPlaylistId.value === playlistId ? null : playlistId;
+    if (openedMenuPlaylistId.value && playlistId !== FAVORITES_PLAYLIST_ID) {
+        emit("prepare-playlist-download", playlistId);
+    }
+};
+
+const clearPlaylist = (playlistId: string) => {
+    openedMenuPlaylistId.value = null;
+    emit("clear", playlistId);
 };
 
 const removePlaylist = (playlistId: string) => {
     openedMenuPlaylistId.value = null;
     if (editingPlaylistId.value === playlistId) {
-        editingPlaylistId.value = null;
+        playlistNameEditor.value = null;
     }
     emit("delete-playlist", playlistId);
 };
@@ -459,8 +472,26 @@ const onPlaylistCardPointerDown = (playlistId: string, event: PointerEvent) => {
 const closeMenuByOutsidePointer = (event: PointerEvent) => {
     if (!openedMenuPlaylistId.value) return;
     const target = event.target as HTMLElement | null;
-    if (target?.closest(".playlist-drawer__playlist-actions")) return;
+    if (target?.closest(".playlist-drawer__playlist-actions, .playlist-drawer__download-error")) return;
     openedMenuPlaylistId.value = null;
+};
+
+const positionPlaylistMenu = () => {
+    const container = isInPlaylist.value ? drawerRef.value : contentRef.value;
+    const menu = container?.querySelector<HTMLElement>(".playlist-drawer__playlist-menu");
+    const anchor = menu?.parentElement;
+    if (!container || !menu || !anchor) return;
+    const viewport = container.getBoundingClientRect();
+    const trigger = anchor.getBoundingClientRect();
+    const spaceBelow = viewport.bottom - trigger.bottom - PLAYLIST_MENU_GAP_PX;
+    const spaceAbove = trigger.top - viewport.top - PLAYLIST_MENU_GAP_PX;
+    const menuHeight = menu.scrollHeight + menu.offsetHeight - menu.clientHeight;
+    const above = menuHeight > spaceBelow && spaceAbove > spaceBelow;
+    const maxHeight = Math.max(0, Math.floor(above ? spaceAbove : spaceBelow));
+    const current = playlistMenuPlacement.value;
+    if (current?.above !== above || current.maxHeight !== maxHeight) {
+        playlistMenuPlacement.value = { above, maxHeight };
+    }
 };
 
 const normalizeScrollTop = (value: number) => {
@@ -504,6 +535,7 @@ const restoreScrollPosition = async (playlistId: string | null) => {
 };
 
 const onContentScroll = () => {
+    if (openedMenuPlaylistId.value) positionPlaylistMenu();
     if (isRestoringScroll) return;
     if (scrollSyncTimer) {
         window.clearTimeout(scrollSyncTimer);
@@ -513,27 +545,6 @@ const onContentScroll = () => {
         flushScrollPosition();
     }, 120);
 };
-
-watch(
-    playlistCollections,
-    (items) => {
-        const nextDrafts: Record<string, string> = {};
-        const nextInitialized: Record<string, boolean> = {};
-        items.forEach((item) => {
-            if (editingPlaylistId.value === item.id) {
-                nextDrafts[item.id] = playlistNameDrafts.value[item.id] ?? item.name;
-            } else {
-                nextDrafts[item.id] = item.name;
-            }
-            if (hasInitializedEditDraftById.value[item.id]) {
-                nextInitialized[item.id] = true;
-            }
-        });
-        playlistNameDrafts.value = nextDrafts;
-        hasInitializedEditDraftById.value = nextInitialized;
-    },
-    { immediate: true, deep: true },
-);
 
 watch(
     () => [props.open, props.activePlaylistId, props.isReady, props.loadError] as const,
@@ -582,6 +593,26 @@ watch(
         window.removeEventListener("pointerdown", closeMenuByOutsidePointer);
     },
 );
+
+watch(
+    [
+        openedMenuPlaylistId,
+        playlistDownloadMenu,
+        () => playlistDownloadMenu.value?.progress?.completed,
+        visibleDownloadError,
+        drawerWidth,
+    ],
+    () => {
+        if (openedMenuPlaylistId.value) positionPlaylistMenu();
+        else playlistMenuPlacement.value = undefined;
+    },
+    { flush: "post" },
+);
+
+watch(
+    () => [props.open, props.activePlaylistId],
+    () => { openedMenuPlaylistId.value = null; },
+);
 </script>
 
 <template>
@@ -596,6 +627,7 @@ watch(
     <transition name="playlist-slide">
         <aside
             v-if="props.open"
+            ref="drawerRef"
             class="playlist-drawer ui-surface"
             :style="{ width: drawerWidth + 'px', maxWidth: '86vw' }"
         >
@@ -605,7 +637,10 @@ watch(
             >
                 <span class="playlist-drawer__resize-grip"></span>
             </div>
-            <header class="playlist-drawer__header">
+            <header
+                class="playlist-drawer__header"
+                :class="{ 'playlist-drawer__header--editing': activePlaylist && editingPlaylistId === activePlaylist.id }"
+            >
                 <div class="playlist-drawer__header-main">
                     <button
                         v-if="isInPlaylist"
@@ -627,10 +662,22 @@ watch(
                             />
                         </svg>
                     </button>
-                    <div>
+                    <div class="playlist-drawer__header-text">
                         <div v-if="!isInPlaylist" class="playlist-drawer__title">
                             {{ titleLabel }}
                         </div>
+                        <input
+                            v-else-if="activePlaylist && editingPlaylistId === activePlaylist.id"
+                            class="playlist-drawer__playlist-name-input playlist-drawer__active-name-input"
+                            type="text"
+                            :value="playlistNameEditor?.draft"
+                            aria-label="Playlist name"
+                            :data-playlist-id="activePlaylist.id"
+                            @keydown.stop
+                            @keydown.enter.prevent.stop="onPlaylistNameEnter(activePlaylist.id, $event)"
+                            @input="onPlaylistNameInput(activePlaylist.id, $event)"
+                            @blur="onPlaylistNameBlur(activePlaylist.id)"
+                        />
                         <div
                             v-else
                             class="playlist-drawer__active-name"
@@ -741,28 +788,47 @@ watch(
                                 />
                             </svg>
                         </button>
-                        <button
-                            class="playlist-drawer__tool playlist-drawer__tool--clear"
-                            type="button"
-                            aria-label="Clear playlist"
-                            title="Clear"
-                            @click="emit('clear')"
-                        >
-                            <svg
-                                xmlns="http://www.w3.org/2000/svg"
-                                height="24px"
-                                viewBox="0 -960 960 960"
-                                width="24px"
-                                fill="#e3e3e3"
-                            >
-                                <path
-                                    d="m576-80-56-56 104-104-104-104 56-56 104 104 104-104 56 56-104 104 104 104-56 56-104-104L576-80ZM120-320v-80h280v80H120Zm0-160v-80h440v80H120Zm0-160v-80h440v80H120Z"
-                                />
-                            </svg>
-                        </button>
+                        <PlaylistActionsMenu
+                            v-if="activePlaylist"
+                            :open="openedMenuPlaylistId === activePlaylist.id"
+                            :is-favorites="isFavoritesActive"
+                            :can-clear="getPlaylistEntryCount(activePlaylist) > 0"
+                            :download="playlistDownloadMenu"
+                            :placement="playlistMenuPlacement"
+                            @toggle="togglePlaylistMenu(activePlaylist.id)"
+                            @close="openedMenuPlaylistId = null"
+                            @rename="startEditingPlaylistName(activePlaylist.id)"
+                            @download="onPlaylistDownload(activePlaylist.id)"
+                            @clear="clearPlaylist(activePlaylist.id)"
+                            @delete="removePlaylist(activePlaylist.id)"
+                        />
                     </template>
                 </div>
             </header>
+
+            <div v-if="visibleDownloadError" class="playlist-drawer__download-error">
+                <p role="alert">{{ visibleDownloadError }}</p>
+                <button
+                    class="playlist-drawer__download-error-dismiss"
+                    type="button"
+                    aria-label="Dismiss download error"
+                    title="Dismiss"
+                    @click="dismissDownloadError"
+                    @dblclick.stop
+                    @keydown.space.stop
+                >
+                    <svg
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="2"
+                        stroke-linecap="round"
+                        aria-hidden="true"
+                    >
+                        <path d="M6 6l12 12M18 6l-12 12" />
+                    </svg>
+                </button>
+            </div>
 
             <div
                 ref="contentRef"
@@ -801,6 +867,8 @@ watch(
                             :key="item.id"
                             class="playlist-drawer__playlist"
                             :class="{
+                                'playlist-drawer__playlist--menu-open':
+                                    openedMenuPlaylistId === item.id,
                                 'playlist-drawer__playlist--dragging':
                                     draggingPlaylistId === item.id,
                                 'playlist-drawer__playlist--drag-over':
@@ -822,7 +890,7 @@ watch(
                                     v-if="editingPlaylistId === item.id"
                                     class="playlist-drawer__playlist-name-input"
                                     type="text"
-                                    :value="playlistNameDrafts[item.id] ?? item.name"
+                                    :value="playlistNameEditor?.draft"
                                     aria-label="Playlist name"
                                     :data-playlist-id="item.id"
                                     @keydown.stop
@@ -830,54 +898,27 @@ watch(
                                         onPlaylistNameEnter(item.id, $event)
                                     "
                                     @input="onPlaylistNameInput(item.id, $event)"
-                                    @focus="onPlaylistNameFocus(item.id)"
-                                    @blur="onPlaylistNameBlur(item.id, $event)"
+                                    @blur="onPlaylistNameBlur(item.id)"
                                 />
                                 <span v-else class="playlist-drawer__playlist-name">
                                     {{ formatPathForDrawerDisplay(item.name) }}
                                 </span>
-                                <div class="playlist-drawer__playlist-actions">
-                                    <button
-                                        class="playlist-drawer__playlist-more"
-                                        type="button"
-                                        draggable="false"
-                                        aria-label="Playlist menu"
-                                        title="Playlist menu"
-                                        @pointerdown.stop
-                                        @click.stop="togglePlaylistMenu(item.id)"
-                                    >
-                                        <svg viewBox="0 0 24 24" fill="currentColor">
-                                            <circle cx="12" cy="6" r="1.8" />
-                                            <circle cx="12" cy="12" r="1.8" />
-                                            <circle cx="12" cy="18" r="1.8" />
-                                        </svg>
-                                    </button>
-                                    <div
-                                        v-if="openedMenuPlaylistId === item.id"
-                                        class="playlist-drawer__playlist-menu"
-                                        @click.stop
-                                    >
-                                        <button
-                                            class="playlist-drawer__playlist-menu-item"
-                                            type="button"
-                                            @click.stop="
-                                                startEditingPlaylistName(item.id)
-                                            "
-                                        >
-                                            Edit Playlist Name
-                                        </button>
-                                        <button
-                                            class="playlist-drawer__playlist-menu-item playlist-drawer__playlist-menu-item--danger"
-                                            type="button"
-                                            @click.stop="removePlaylist(item.id)"
-                                        >
-                                            Delete Playlist
-                                        </button>
-                                    </div>
-                                </div>
+                                <PlaylistActionsMenu
+                                    class="playlist-drawer__playlist-actions--card"
+                                    :open="openedMenuPlaylistId === item.id"
+                                    :can-clear="getPlaylistEntryCount(item) > 0"
+                                    :download="openedMenuPlaylistId === item.id ? playlistDownloadMenu : undefined"
+                                    :placement="openedMenuPlaylistId === item.id ? playlistMenuPlacement : undefined"
+                                    @toggle="togglePlaylistMenu(item.id)"
+                                    @close="openedMenuPlaylistId = null"
+                                    @rename="startEditingPlaylistName(item.id)"
+                                    @download="onPlaylistDownload(item.id)"
+                                    @clear="clearPlaylist(item.id)"
+                                    @delete="removePlaylist(item.id)"
+                                />
                             </div>
                             <div class="playlist-drawer__playlist-meta">
-                                {{ item.entryCount ?? item.entries.length }} items
+                                {{ getPlaylistEntryCount(item) }} items
                             </div>
                         </div>
                     </transition-group>
@@ -896,19 +937,20 @@ watch(
                     </div>
                     <div v-else class="playlist-drawer__list">
                         <div
-                            v-for="entry in playlistItems"
+                            v-for="{ entry, downloadAction } in playlistItems"
                             :key="entry.path"
                             class="playlist-drawer__item"
                             :class="{
                                 'playlist-drawer__item--active':
                                     entry.path === props.currentUrl,
+                                'playlist-drawer__item--downloadable': downloadAction,
                             }"
                             :style="getItemStyle(entry)"
                             role="button"
                             tabindex="0"
                             @click="emit('play', entry)"
-                            @keydown.enter="emit('play', entry)"
-                            @keydown.space.prevent="emit('play', entry)"
+                            @keydown.enter.self="emit('play', entry)"
+                            @keydown.space.self.prevent="emit('play', entry)"
                         >
                             <div class="playlist-drawer__item-title">
                                 {{
@@ -920,7 +962,47 @@ watch(
                                 {{ formatPathForDrawerDisplay(entry.path) }}
                             </div>
                             <button
-                                class="playlist-drawer__remove"
+                                v-if="downloadAction"
+                                class="playlist-drawer__item-action playlist-drawer__item-download"
+                                type="button"
+                                :aria-label="downloadActionLabel[downloadAction]"
+                                :title="downloadActionLabel[downloadAction]"
+                                :disabled="downloadAction === 'queued' || downloadAction === 'downloading'"
+                                :aria-busy="downloadAction === 'downloading'"
+                                @click.stop="onDownloadAction(downloadAction, entry)"
+                                @dblclick.stop
+                                @keydown.space.stop
+                            >
+                                <svg
+                                    :class="{
+                                        'playlist-drawer__download-spinner':
+                                            downloadAction === 'downloading',
+                                    }"
+                                    viewBox="0 0 24 24"
+                                    fill="none"
+                                    stroke="currentColor"
+                                    stroke-width="2"
+                                    stroke-linecap="round"
+                                    stroke-linejoin="round"
+                                    aria-hidden="true"
+                                >
+                                    <path
+                                        v-if="downloadAction === 'reveal'"
+                                        d="M3 18V6a1 1 0 0 1 1-1h5l2 2h8a1 1 0 0 1 1 1v2M3 18l3-8h15a1 1 0 0 1 1 1.4l-2.5 6.9a1 1 0 0 1-.9.7H4a1 1 0 0 1-1-1Z"
+                                    />
+                                    <path
+                                        v-else-if="downloadAction === 'downloading'"
+                                        d="M12 3a9 9 0 1 1-9 9"
+                                    />
+                                    <path
+                                        v-else-if="downloadAction === 'queued'"
+                                        d="M12 8v4l3 2m6-2a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z"
+                                    />
+                                    <path v-else d="M12 3v12m-4-4 4 4 4-4M4 16v4h16v-4" />
+                                </svg>
+                            </button>
+                            <button
+                                class="playlist-drawer__item-action playlist-drawer__remove"
                                 type="button"
                                 aria-label="Remove from playlist"
                                 @click.stop="emit('remove', entry)"
@@ -1002,6 +1084,26 @@ watch(
     min-width: 0;
 }
 
+.playlist-drawer__header-text {
+    min-width: 0;
+}
+
+.playlist-drawer__header--editing {
+    flex-wrap: wrap;
+}
+
+.playlist-drawer__header--editing .playlist-drawer__header-main {
+    flex: 1 0 126px;
+}
+
+.playlist-drawer__header--editing .playlist-drawer__header-text {
+    flex: 1;
+}
+
+.playlist-drawer__header--editing .playlist-drawer__actions {
+    margin-left: auto;
+}
+
 .playlist-drawer__back {
     border: none;
     background: rgba(255, 255, 255, 0.7);
@@ -1041,7 +1143,7 @@ watch(
         border-color 0.15s ease;
 }
 
-.playlist-drawer__tool:hover,
+.playlist-drawer__tool:not(:disabled):hover,
 .playlist-drawer__back:hover {
     transform: translateY(-1px);
     border-color: rgba(0, 0, 0, 0.2);
@@ -1061,6 +1163,76 @@ watch(
 
 .playlist-drawer__tool--favorites {
     color: rgba(213, 46, 89, 0.95);
+}
+
+.playlist-drawer__item-download:disabled {
+    cursor: default;
+}
+
+.playlist-drawer__download-spinner {
+    animation: playlist-download-spin 0.85s linear infinite;
+}
+
+@keyframes playlist-download-spin {
+    to {
+        transform: rotate(360deg);
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .playlist-drawer__download-spinner {
+        animation: none;
+    }
+}
+
+.playlist-drawer__download-error {
+    display: flex;
+    align-items: start;
+    gap: 6px;
+    margin: 0 12px 8px 20px;
+    padding: 6px 8px;
+    border: 1px solid rgba(192, 66, 66, 0.32);
+    border-radius: 8px;
+    background: rgba(192, 66, 66, 0.12);
+}
+
+.playlist-drawer__download-error p {
+    flex: 1;
+    min-width: 0;
+    margin: 2px 0;
+    max-height: 20vh;
+    overflow: auto;
+    overflow-wrap: anywhere;
+    white-space: pre-line;
+    font-size: 12px;
+}
+
+.playlist-drawer__download-error-dismiss {
+    display: grid;
+    place-items: center;
+    width: 24px;
+    height: 24px;
+    flex: none;
+    padding: 0;
+    color: inherit;
+    border: none;
+    border-radius: 5px;
+    background: transparent;
+    cursor: pointer;
+}
+
+.playlist-drawer__download-error-dismiss svg {
+    width: 16px;
+    height: 16px;
+}
+
+.playlist-drawer__download-error-dismiss:hover,
+.playlist-drawer__item-download:not(:disabled):hover {
+    background: rgba(128, 128, 128, 0.16);
+}
+
+.playlist-drawer__download-error-dismiss:focus-visible {
+    outline: 2px solid var(--focus-color);
 }
 
 .playlist-drawer__title {
@@ -1149,6 +1321,10 @@ watch(
     box-shadow: 0 6px 16px rgba(0, 0, 0, 0.15);
 }
 
+.playlist-drawer__playlist--menu-open {
+    z-index: 4;
+}
+
 .playlist-drawer__playlist--dragging {
     opacity: 0.46;
     transform: none;
@@ -1202,75 +1378,16 @@ watch(
     border-radius: 4px;
 }
 
-.playlist-drawer__playlist-actions {
+.playlist-drawer__active-name-input {
+    width: 100%;
+    box-sizing: border-box;
+}
+
+.playlist-drawer__playlist-actions.playlist-drawer__playlist-actions--card {
     position: absolute;
     right: 8px;
     top: 50%;
     transform: translateY(-50%);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    z-index: 3;
-}
-
-.playlist-drawer__playlist-more {
-    width: 28px;
-    height: 28px;
-    border: none;
-    background: transparent;
-    border-radius: 8px;
-    color: inherit;
-    cursor: pointer;
-    display: grid;
-    place-items: center;
-}
-
-.playlist-drawer__playlist-more:hover {
-    background: rgba(0, 0, 0, 0.08);
-}
-
-.playlist-drawer__playlist-more:focus-visible {
-    outline: 2px solid rgba(57, 108, 216, 0.6);
-    outline-offset: 1px;
-}
-
-.playlist-drawer__playlist-more svg {
-    width: 18px;
-    height: 18px;
-}
-
-.playlist-drawer__playlist-menu {
-    position: absolute;
-    top: calc(100% + 6px);
-    right: 0;
-    min-width: 170px;
-    border-radius: 10px;
-    border: 1px solid rgba(0, 0, 0, 0.12);
-    background: rgba(255, 255, 255, 0.98);
-    box-shadow: 0 10px 24px rgba(0, 0, 0, 0.18);
-    padding: 4px;
-    z-index: 8;
-}
-
-.playlist-drawer__playlist-menu-item {
-    width: 100%;
-    border: none;
-    background: transparent;
-    color: inherit;
-    border-radius: 7px;
-    text-align: left;
-    font-size: 12px;
-    font-weight: 600;
-    padding: 8px 10px;
-    cursor: pointer;
-}
-
-.playlist-drawer__playlist-menu-item:hover {
-    background: rgba(0, 0, 0, 0.08);
-}
-
-.playlist-drawer__playlist-menu-item--danger {
-    color: rgba(168, 35, 35, 0.95);
 }
 
 .playlist-drawer__playlist-meta {
@@ -1299,6 +1416,10 @@ watch(
         transform 0.15s ease,
         box-shadow 0.15s ease,
         border-color 0.15s ease;
+}
+
+.playlist-drawer__item--downloadable {
+    padding-right: 76px;
 }
 
 .playlist-drawer__item::before {
@@ -1335,16 +1456,15 @@ watch(
 }
 
 .playlist-drawer__item-title,
-.playlist-drawer__item-sub,
-.playlist-drawer__remove {
+.playlist-drawer__item-sub {
     position: relative;
     z-index: 1;
 }
 
-.playlist-drawer__remove {
+.playlist-drawer__item-action {
     position: absolute;
-    right: 6px;
     top: 50%;
+    z-index: 1;
     width: 32px;
     height: 32px;
     border: none;
@@ -1365,21 +1485,41 @@ watch(
         opacity 0.3s ease;
 }
 
-.playlist-drawer__item:hover .playlist-drawer__remove,
-.playlist-drawer__remove:focus-visible {
+.playlist-drawer__remove {
+    right: 6px;
+}
+
+.playlist-drawer__item-download {
+    right: 40px;
+}
+
+.playlist-drawer__item:hover .playlist-drawer__item-action,
+.playlist-drawer__item:focus-within .playlist-drawer__item-action,
+.playlist-drawer__item-download[aria-busy="true"] {
     opacity: 1;
     pointer-events: auto;
 }
 
-.playlist-drawer__remove:focus-visible {
+@media (hover: none) {
+    .playlist-drawer__item-download {
+        opacity: 1;
+        pointer-events: auto;
+    }
+}
+
+.playlist-drawer__item-action:focus-visible {
     transform: translateY(-50%);
-    outline: 2px solid rgba(57, 108, 216, 0.5);
-    outline-offset: 1px;
+    outline: 2px solid var(--focus-color);
+    outline-offset: -1px;
+}
+
+.playlist-drawer__item-action svg {
+    width: 20px;
+    height: 20px;
+    pointer-events: none;
 }
 
 .playlist-drawer__remove-icon {
-    width: 20px;
-    height: 20px;
     fill: currentColor;
 }
 
@@ -1508,23 +1648,10 @@ watch(
         background: rgba(26, 26, 26, 0.7);
     }
 
-    :root:not([data-theme]) .playlist-drawer__tool:hover,
+    :root:not([data-theme]) .playlist-drawer__tool:not(:disabled):hover,
     :root:not([data-theme]) .playlist-drawer__back:hover {
         border-color: rgba(255, 255, 255, 0.3);
         box-shadow: 0 6px 16px rgba(0, 0, 0, 0.4);
-    }
-
-    :root:not([data-theme]) .playlist-drawer__playlist-more:hover {
-        background: rgba(255, 255, 255, 0.1);
-    }
-
-    :root:not([data-theme]) .playlist-drawer__playlist-menu {
-        border-color: rgba(255, 255, 255, 0.2);
-        background: rgba(26, 26, 26, 0.96);
-    }
-
-    :root:not([data-theme]) .playlist-drawer__playlist-menu-item:hover {
-        background: rgba(255, 255, 255, 0.1);
     }
 
     :root:not([data-theme]) .playlist-drawer__remove:hover {
@@ -1595,23 +1722,10 @@ watch(
     background: rgba(26, 26, 26, 0.7);
 }
 
-:root:is([data-theme="dark"], [data-theme="graphite"]) .playlist-drawer__tool:hover,
+:root:is([data-theme="dark"], [data-theme="graphite"]) .playlist-drawer__tool:not(:disabled):hover,
 :root:is([data-theme="dark"], [data-theme="graphite"]) .playlist-drawer__back:hover {
     border-color: rgba(255, 255, 255, 0.3);
     box-shadow: 0 6px 16px rgba(0, 0, 0, 0.4);
-}
-
-:root:is([data-theme="dark"], [data-theme="graphite"]) .playlist-drawer__playlist-more:hover {
-    background: rgba(255, 255, 255, 0.1);
-}
-
-:root:is([data-theme="dark"], [data-theme="graphite"]) .playlist-drawer__playlist-menu {
-    border-color: rgba(255, 255, 255, 0.2);
-    background: rgba(26, 26, 26, 0.96);
-}
-
-:root:is([data-theme="dark"], [data-theme="graphite"]) .playlist-drawer__playlist-menu-item:hover {
-    background: rgba(255, 255, 255, 0.1);
 }
 
 :root:is([data-theme="dark"], [data-theme="graphite"]) .playlist-drawer__remove:hover {

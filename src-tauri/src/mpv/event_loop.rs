@@ -831,6 +831,7 @@ pub(super) fn mpv_event_loop(
     const AUDIO_DECODER_ID: u64 = 24;
 
     let mut last_time_pos: f64 = 0.0;
+    let mut has_observed_time_pos = false;
     let mut last_duration: f64 = 0.0;
     let mut last_is_paused: bool = false;
     let mut last_video_bitrate: f64 = 0.0;
@@ -1060,6 +1061,7 @@ pub(super) fn mpv_event_loop(
                     pending_seek_cache_range_check = false;
                     last_seekable_ranges.clear();
                     last_time_pos = 0.0;
+                    has_observed_time_pos = false;
                     last_duration = 0.0;
                     last_buffered_pos = 0.0;
                     last_is_buffering = false;
@@ -1260,6 +1262,7 @@ pub(super) fn mpv_event_loop(
                                     && !value_ptr.is_null()
                                 {
                                     last_time_pos = *(value_ptr as *mut f64);
+                                    has_observed_time_pos = last_time_pos.is_finite() && last_time_pos >= 0.0;
                                     if freeze_buffered_pos_until_cache_refresh {
                                         let safe_time_pos =
                                             sanitize_non_negative_f64(last_time_pos);
@@ -1937,12 +1940,21 @@ pub(super) fn mpv_event_loop(
                     } else {
                         (-1, 0)
                     };
-                    if let Some((generation, key)) = failed_playback_for_end_file(
+                    let failed_playback = failed_playback_for_end_file(
                         reason,
                         starting_playback.as_ref(),
                         loaded_playback.as_ref(),
                         redirected_playback.as_ref(),
-                    ) {
+                    );
+                    let retrying_download = failed_playback.is_some_and(|identity| {
+                        let state: tauri::State<'_, AppState> = app_handle.state();
+                        let resumed = (!notify_start && loaded_playback.as_ref() == Some(identity))
+                            .then_some((has_observed_time_pos.then_some(last_time_pos), !last_is_paused));
+                        crate::commands::playback::try_download_playback_fallback(
+                            &app_handle, &state, identity.0, &identity.1, resumed,
+                        )
+                    });
+                    if let Some((generation, key)) = failed_playback.filter(|_| !retrying_download) {
                         let state: tauri::State<'_, AppState> = app_handle.state();
                         // Read before taking the coordinator's current-generation guard.
                         let resolution_error = state.playback_load_coordinator.resolution_error(*generation);
@@ -1963,7 +1975,7 @@ pub(super) fn mpv_event_loop(
                         debug!(
                             "MPV Event Loop: Skipping duplicate EOF end event from MPV_EVENT_END_FILE."
                         );
-                    } else {
+                    } else if !retrying_download {
                         emit_end_file_and_progress(
                             &app_handle,
                             reason,

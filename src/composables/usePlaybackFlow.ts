@@ -449,14 +449,17 @@ export const usePlaybackFlow = ({
         generation < highestPlaybackGeneration || generation <= cancelledGeneration ||
         (generation === highestPlaybackGeneration && currentLoadGeneration !== generation);
 
-    const onPlaybackLoadStarted = ({ generation, playbackKey, requestId, revision }: PlaybackLoadStartedPayload) => {
-        if (isRetiredLoadGeneration(generation)) return;
+    const isUnrelatedContinuation = (generation: number, continuationOf?: number) =>
+        continuationOf !== undefined && currentLoadGeneration !== continuationOf && currentLoadGeneration !== generation;
+
+    const onPlaybackLoadStarted = ({ generation, playbackKey, requestId, revision, continuationOf }: PlaybackLoadStartedPayload) => {
+        if (isRetiredLoadGeneration(generation) || isUnrelatedContinuation(generation, continuationOf)) return;
         const isLocalRequest = requestId?.startsWith(`${playlistSourceClientId}-`);
         if (isLocalRequest && requestId !== currentLoadContextId) return;
         const isCurrentGeneration = generation === currentLoadGeneration;
         if (isCurrentGeneration && minimumSourceRevision !== null && revision < minimumSourceRevision) return;
         if (!isCurrentGeneration) {
-            if (!isLocalRequest) {
+            if (!isLocalRequest && continuationOf === undefined) {
                 loadRequestId += 1;
                 pendingLoadRequest = null;
                 currentLoadContextId = null;
@@ -488,8 +491,8 @@ export const usePlaybackFlow = ({
         }
     };
 
-    const onPlaybackLoadPrepared = ({ playbackKey, resumePosition, requestId, generation }: PlaybackLoadPreparedPayload) => {
-        if (isRetiredLoadGeneration(generation)) return;
+    const onPlaybackLoadPrepared = ({ playbackKey, resumePosition, requestId, generation, continuationOf }: PlaybackLoadPreparedPayload) => {
+        if (isRetiredLoadGeneration(generation) || isUnrelatedContinuation(generation, continuationOf)) return;
         const isLocalRequest = requestId?.startsWith(`${playlistSourceClientId}-`);
         if (isLocalRequest) {
             if (requestId !== currentLoadContextId) return;
@@ -501,7 +504,7 @@ export const usePlaybackFlow = ({
         } else {
             // Core has accepted an external playback task. Its actual source must also
             // own file-loaded/history, and a pending local confirmation cannot override it.
-            if (currentLoadGeneration !== generation) {
+            if (currentLoadGeneration !== generation && continuationOf === undefined) {
                 loadRequestId += 1;
                 pendingLoadRequest = null;
                 currentLoadContextId = null;
@@ -512,6 +515,7 @@ export const usePlaybackFlow = ({
         if (currentLoadGeneration !== generation) {
             minimumSourceRevision = null;
             completedLoadGeneration = null;
+            if (continuationOf !== undefined) beginLoading(playbackKey);
         }
         cancelledSourceKeys.clear();
         highestPlaybackGeneration = Math.max(highestPlaybackGeneration, generation);

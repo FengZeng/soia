@@ -68,6 +68,15 @@ struct PlaybackLoadAttempt {
     target_key: Option<String>,
     navigation_epoch: Option<u64>,
     request_id: Option<String>,
+    download_fallback: Option<DownloadedPlaybackFallback>,
+}
+
+pub(crate) struct DownloadedPlaybackFallback {
+    pub playback_key: String,
+    pub request_id: Option<String>,
+    pub resume_position: f64,
+    pub auto_play: bool,
+    pub title: Option<String>,
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -90,6 +99,7 @@ impl PlaybackLoadCoordinator {
                 target_key: None,
                 navigation_epoch: None,
                 request_id: None,
+                download_fallback: None,
             }),
         }
     }
@@ -114,6 +124,7 @@ impl PlaybackLoadCoordinator {
         attempt.resolution_error = None;
         attempt.target_key = None;
         attempt.navigation_epoch = None;
+        attempt.download_fallback = None;
         self.changed.send_replace(attempt.generation);
         (attempt.generation, cancelled)
     }
@@ -140,6 +151,7 @@ impl PlaybackLoadCoordinator {
         attempt.target_key = Some(key);
         attempt.navigation_epoch = None;
         attempt.request_id = request_id;
+        attempt.download_fallback = None;
         self.changed.send_replace(attempt.generation);
         Some(attempt.generation)
     }
@@ -152,6 +164,7 @@ impl PlaybackLoadCoordinator {
         attempt.target_key = Some(key);
         attempt.navigation_epoch = None;
         attempt.request_id = request_id;
+        attempt.download_fallback = None;
         self.changed.send_replace(attempt.generation);
         attempt.generation
     }
@@ -162,6 +175,7 @@ impl PlaybackLoadCoordinator {
         attempt.generation = attempt.generation.saturating_add(1);
         attempt.resolution_error = None;
         attempt.request_id = None;
+        attempt.download_fallback = None;
         let generation = attempt.generation;
         let epoch = *attempt.navigation_epoch.get_or_insert(generation);
         self.changed.send_replace(generation);
@@ -174,6 +188,7 @@ impl PlaybackLoadCoordinator {
         attempt.generation = attempt.generation.saturating_add(1);
         attempt.resolution_error = None;
         attempt.request_id = None;
+        attempt.download_fallback = None;
         let generation = attempt.generation;
         let epoch = *attempt.navigation_epoch.get_or_insert(generation);
         self.changed.send_replace(generation);
@@ -186,6 +201,7 @@ impl PlaybackLoadCoordinator {
         attempt.generation = attempt.generation.saturating_add(1);
         attempt.resolution_error = None;
         attempt.request_id = None;
+        attempt.download_fallback = None;
         let generation = attempt.generation;
         attempt.target_key = Some(ended_key.to_string());
         attempt.navigation_epoch = Some(generation);
@@ -271,6 +287,56 @@ impl PlaybackLoadCoordinator {
         }
         attempt.resolution_error = None;
         true
+    }
+
+    pub(crate) fn commit_if_current<T>(
+        &self,
+        generation: u64,
+        download_fallback: Option<DownloadedPlaybackFallback>,
+        commit: impl FnOnce() -> Result<T, String>,
+    ) -> Option<Result<T, String>> {
+        let mut attempt = self.attempt.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if attempt.generation != generation {
+            return None;
+        }
+        let result = commit();
+        // mpv can report an open failure immediately after receiving the command.
+        // Arm the retry under the same guard as the commit so the event sees it.
+        attempt.download_fallback = if result.is_ok() { download_fallback } else { None };
+        Some(result)
+    }
+
+    pub(crate) fn take_download_fallback(
+        &self,
+        generation: u64,
+        playback_key: &str,
+    ) -> Option<DownloadedPlaybackFallback> {
+        let mut attempt = self.attempt.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if attempt.generation != generation
+            || attempt.download_fallback.as_ref()?.playback_key != playback_key
+        {
+            return None;
+        }
+        attempt.download_fallback.take()
+    }
+
+    pub(crate) fn begin_download_retry(
+        &self,
+        generation: u64,
+        playback_key: &str,
+        on_started: impl FnOnce(u64),
+    ) -> Option<u64> {
+        let mut attempt = self.attempt.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if attempt.generation != generation || attempt.target_key.as_deref() != Some(playback_key) {
+            return None;
+        }
+        // The same playlist target and request remain active. Retire just the failed mpv load.
+        attempt.generation = attempt.generation.saturating_add(1);
+        attempt.resolution_error = None;
+        attempt.download_fallback = None;
+        self.changed.send_replace(attempt.generation);
+        on_started(attempt.generation);
+        Some(attempt.generation)
     }
 
     pub(crate) fn execute_if_current<T>(
@@ -379,7 +445,7 @@ pub(crate) fn load(
 
 #[cfg(test)]
 mod tests {
-    use super::{build_load_file_command_args, CommandResultFlights, PlaybackLoadCoordinator, PlaybackLoadOptions};
+    use super::{build_load_file_command_args, CommandResultFlights, DownloadedPlaybackFallback, PlaybackLoadCoordinator, PlaybackLoadOptions};
     use std::sync::Arc;
 
     #[test]
@@ -417,6 +483,83 @@ mod tests {
                 "start=42.5,force-media-title=Example",
             ],
         );
+    }
+
+    fn download_fallback(playback_key: &str) -> DownloadedPlaybackFallback {
+        DownloadedPlaybackFallback {
+            playback_key: playback_key.to_string(),
+            request_id: Some("open-1".to_string()),
+            resume_position: 12.5,
+            auto_play: false,
+            title: Some("Video".to_string()),
+        }
+    }
+
+    #[test]
+    fn downloaded_playback_retry_can_be_taken_once_for_the_committed_source() {
+        let coordinator = PlaybackLoadCoordinator::new();
+        let key = "https://www.youtube.com/watch?v=X0-3a2B_yZ1";
+        let generation = coordinator.begin_target(key.to_string());
+        coordinator.commit_if_current(generation, Some(download_fallback(key)), || Ok(()))
+            .unwrap().unwrap();
+
+        assert!(coordinator.take_download_fallback(generation, "other").is_none());
+        assert!(coordinator.take_download_fallback(generation - 1, key).is_none());
+        let fallback = coordinator.take_download_fallback(generation, key).unwrap();
+        assert_eq!(fallback.playback_key, key);
+        assert_eq!(fallback.request_id.as_deref(), Some("open-1"));
+        assert_eq!(fallback.resume_position, 12.5);
+        assert!(!fallback.auto_play);
+        assert_eq!(fallback.title.as_deref(), Some("Video"));
+        assert!(coordinator.take_download_fallback(generation, key).is_none());
+    }
+
+    #[test]
+    fn failed_commits_and_retired_generations_cannot_retry_downloaded_playback() {
+        let coordinator = PlaybackLoadCoordinator::new();
+        let key = "https://www.youtube.com/watch?v=X0-3a2B_yZ1";
+        let generation = coordinator.begin_target(key.to_string());
+        let result = coordinator.commit_if_current(generation, Some(download_fallback(key)), || {
+            Err::<(), _>("command failed".to_string())
+        });
+        assert!(result.unwrap().is_err());
+        assert!(coordinator.take_download_fallback(generation, key).is_none());
+
+        coordinator.commit_if_current(generation, Some(download_fallback(key)), || Ok(()))
+            .unwrap().unwrap();
+        let new_generation = coordinator.begin_target(key.to_string());
+        assert!(coordinator.take_download_fallback(generation, key).is_none());
+        assert!(coordinator.take_download_fallback(new_generation, key).is_none());
+
+        coordinator.commit_if_current(new_generation, Some(download_fallback(key)), || Ok(()))
+            .unwrap().unwrap();
+        let (cancelled_generation, _) = coordinator.cancel();
+        assert!(coordinator.take_download_fallback(new_generation, key).is_none());
+        assert!(coordinator.take_download_fallback(cancelled_generation, key).is_none());
+        assert!(coordinator.begin_download_retry(new_generation, key, |_| panic!("cancelled retry")).is_none());
+    }
+
+    #[test]
+    fn playlist_navigation_keeps_its_target_when_retrying_a_download_online() {
+        let coordinator = PlaybackLoadCoordinator::new();
+        let ended = "previous.mp4";
+        let key = "https://www.youtube.com/watch?v=X0-3a2B_yZ1";
+        let previous = coordinator.begin_target(ended.to_string());
+        let (generation, epoch) = coordinator.begin_navigation_from_eof(previous, ended).unwrap();
+        assert!(coordinator.advance_navigation_target(epoch, key.to_string()));
+        coordinator.commit_if_current(generation, Some(download_fallback(key)), || Ok(()))
+            .unwrap().unwrap();
+
+        let fallback = coordinator.take_download_fallback(generation, key).unwrap();
+        let mut announced = None;
+        let retry = coordinator.begin_download_retry(generation, key, |generation| announced = Some(generation)).unwrap();
+        assert_eq!(announced, Some(retry));
+        assert!(retry > generation);
+        assert!(coordinator.begin_download_retry(generation, key, |_| panic!("duplicate retry")).is_none());
+        coordinator.commit_if_current(retry, None, || Ok(())).unwrap().unwrap();
+        assert_eq!(coordinator.current(), retry);
+        assert_eq!(coordinator.navigation_target(epoch), Some(Some(fallback.playback_key)));
+        assert!(coordinator.take_download_fallback(retry, key).is_none());
     }
 
     #[test]

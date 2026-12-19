@@ -502,7 +502,12 @@ fn queue_open_media_paths(app: &tauri::AppHandle, paths: Vec<String>, emit_event
 
 fn handle_run_event(app_handle: &tauri::AppHandle, event: tauri::RunEvent) {
     match event {
-        tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit => {
+        tauri::RunEvent::ExitRequested { .. } => {
+            cleanup_casting_on_exit(app_handle);
+        }
+        tauri::RunEvent::Exit => {
+            #[cfg(desktop)]
+            ytdlp::downloads::shutdown();
             cleanup_casting_on_exit(app_handle);
         }
         #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -574,6 +579,8 @@ pub fn run() {
         .setup(|app| {
             store::media_db::initialize_db(app.handle())?;
             #[cfg(desktop)]
+            ytdlp::downloads::reclaim_staging_on_startup(app.handle());
+            #[cfg(desktop)]
             app.handle()
                 .plugin(tauri_plugin_updater::Builder::new().build())?;
 
@@ -635,6 +642,9 @@ pub fn run() {
             commands::playback::parse_playlist_file,
             commands::playback::parse_playlist_source,
             commands::playback::resolve_youtube_playlist,
+            ytdlp::downloads::get_youtube_downloads,
+            ytdlp::downloads::download_youtube_video,
+            ytdlp::downloads::reveal_youtube_download,
             commands::network::list_network_connections,
             commands::network::save_network_connection,
             commands::network::delete_network_connection,

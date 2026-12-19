@@ -23,6 +23,7 @@ import { useAppBootstrap } from "./composables/useAppBootstrap";
 import { useManualWindowStatePersistence } from "./composables/useManualWindowStatePersistence";
 import { usePlaybackOverlays } from "./composables/usePlaybackOverlays";
 import { usePlaylistDrawerUi } from "./composables/usePlaylistDrawerUi";
+import { usePlaylistDownloads } from "./composables/usePlaylistDownloads";
 import { useUpdateNotePrompt } from "./composables/useUpdateNotePrompt";
 import { useWindowDragRegion } from "./composables/useWindowDragRegion";
 import { useMediaInfo } from "./composables/useMediaInfo";
@@ -52,7 +53,6 @@ const {
     playlists,
     activePlaylistId,
     activePlaylist,
-    playlist,
     loopMode,
     sortMode,
     isLoopOne,
@@ -60,7 +60,6 @@ const {
     isInfoOpen,
     isPlaylistOpen,
     activePanel,
-    clearConfirmTarget,
     isPointerNearLeft,
     isPointerOverUi,
     isPipEnabled,
@@ -234,6 +233,7 @@ const onToggleMuted = async () => {
 
 const {
     isClearConfirmOpen,
+    isClearConfirmLoading,
     clearConfirmTitle,
     clearConfirmMessage,
     toggleInfo,
@@ -268,8 +268,6 @@ const {
     hideHistory,
     isInfoOpen,
     isPlaylistOpen,
-    clearConfirmTarget,
-    playlist,
     hideAllMenus,
     schedulePointerRefresh,
     onStopPlayback,
@@ -395,6 +393,22 @@ const {
     onPlaylistScrollPositionChange,
     onPlaylistDrawerWidthRatioChange,
 } = usePlaylistDrawerUi();
+const {
+    downloadActions,
+    downloadError,
+    getPlaylistDownloadMenu,
+    preparePlaylistDownload,
+    dismissDownloadError,
+    downloadEntry,
+    downloadPlaylist,
+    revealDownload,
+} = usePlaylistDownloads({
+    activePlaylist,
+    entries: orderedPlaylist,
+    isOpen: isPlaylistOpen,
+    findPlaylistById: playlistState.findPlaylistById,
+    ensurePlaylistEntries: playlistState.ensurePlaylistEntries,
+});
 const {
     isUpdateNotePromptOpen,
     updateNotePromptTitle,
@@ -670,6 +684,9 @@ useAppStartupBindings({
             :loop-mode="loopMode"
             :sort-mode="sortMode"
             :is-loop-one="isLoopOne"
+            :get-playlist-download-menu="getPlaylistDownloadMenu"
+            :download-actions="downloadActions"
+            :download-error="downloadError"
             @retry="playlistState.loadFromCore"
             @close="closePlaylist"
             @add="requestAddPlaylistItem"
@@ -678,6 +695,11 @@ useAppStartupBindings({
             @clear="onClearPlaylist"
             @remove="onRemovePlaylistItem"
             @play="onPlayPlaylist"
+            @prepare-playlist-download="preparePlaylistDownload"
+            @download-playlist="downloadPlaylist"
+            @download-entry="downloadEntry"
+            @reveal-download="revealDownload"
+            @dismiss-download-error="dismissDownloadError"
             @enter-playlist="onEnterPlaylist"
             @back="onBackToPlaylists"
             @rename-playlist="onRenamePlaylist"
@@ -833,6 +855,7 @@ useAppStartupBindings({
             :open="isClearConfirmOpen"
             :title="clearConfirmTitle"
             :message="clearConfirmMessage"
+            :confirm-loading="isClearConfirmLoading"
             confirm-text="Clear"
             @cancel="closeClearConfirm"
             @confirm="onConfirmClear"

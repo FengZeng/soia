@@ -1,14 +1,15 @@
-import { computed, type Ref } from "vue";
+import { computed, ref, type Ref } from "vue";
 import type { HistoryEntry } from "../types/history";
-import type { PlaylistEntry } from "../types/playlist";
+import type { Playlist, PlaylistEntry } from "../types/playlist";
 import type { PlayerApi } from "./usePlaybackController";
 
 type SideActionId = "home" | "history" | "network" | "settings";
-type ClearConfirmTarget = "playlist" | "history" | null;
+type ClearConfirmTarget = "history" | { playlistId: string; playlistName: string } | null;
 
 type PlaylistApi = {
     addFromDrawerSelection: (paths: string[]) => Promise<void>;
-    clearActivePlaylist: () => Promise<void>;
+    findPlaylistById: (playlistId: string) => Playlist | null;
+    clearPlaylist: (playlistId: string) => Promise<void>;
     removeFromActivePlaylist: (entry: PlaylistEntry) => Promise<void>;
     enterPlaylist: (playlistId: string) => void;
     backToPlaylistList: () => void;
@@ -36,8 +37,6 @@ type UseAppUiActionsOptions = {
     hideHistory: Ref<boolean>;
     isInfoOpen: Ref<boolean>;
     isPlaylistOpen: Ref<boolean>;
-    clearConfirmTarget: Ref<ClearConfirmTarget>;
-    playlist: Ref<PlaylistEntry[]>;
     hideAllMenus: () => void;
     schedulePointerRefresh: () => void;
     onStopPlayback: () => Promise<boolean>;
@@ -56,8 +55,6 @@ export const useAppUiActions = ({
     hideHistory,
     isInfoOpen,
     isPlaylistOpen,
-    clearConfirmTarget,
-    playlist,
     hideAllMenus,
     schedulePointerRefresh,
     onStopPlayback,
@@ -65,14 +62,17 @@ export const useAppUiActions = ({
     playPreviousTrack,
     playNextTrack,
 }: UseAppUiActionsOptions) => {
+    const clearConfirmTarget = ref<ClearConfirmTarget>(null);
+    const isClearConfirmLoading = ref(false);
     const isClearConfirmOpen = computed(() => clearConfirmTarget.value !== null);
     const clearConfirmTitle = computed(() => {
         if (clearConfirmTarget.value === "history") return "Clear History";
         return "Clear Playlist";
     });
     const clearConfirmMessage = computed(() => {
-        if (clearConfirmTarget.value === "history") return "Clear history?";
-        return "Clear the playlist?";
+        const target = clearConfirmTarget.value;
+        if (target === "history") return "Clear history?";
+        return target ? `Clear all items from “${target.playlistName}”?` : "";
     });
 
     const onShowPanel = (panel: SideActionId) => {
@@ -148,9 +148,10 @@ export const useAppUiActions = ({
         history.togglePinned(entry.path);
     };
 
-    const onClearPlaylist = () => {
-        if (!playlist.value.length) return;
-        clearConfirmTarget.value = "playlist";
+    const onClearPlaylist = (playlistId: string) => {
+        const playlist = playlistState.findPlaylistById(playlistId);
+        if (!playlist || !(playlist.entryCount ?? playlist.entries.length)) return;
+        clearConfirmTarget.value = { playlistId, playlistName: playlist.name };
     };
 
     const closeClearConfirm = () => {
@@ -158,13 +159,19 @@ export const useAppUiActions = ({
     };
 
     const onConfirmClear = async () => {
-        if (clearConfirmTarget.value === "history") {
-            history.clearHistory();
+        const target = clearConfirmTarget.value;
+        if (!target || isClearConfirmLoading.value) return;
+        isClearConfirmLoading.value = true;
+        try {
+            if (target === "history") {
+                history.clearHistory();
+            } else {
+                await playlistState.clearPlaylist(target.playlistId);
+            }
+            if (clearConfirmTarget.value === target) closeClearConfirm();
+        } finally {
+            isClearConfirmLoading.value = false;
         }
-        if (clearConfirmTarget.value === "playlist") {
-            await playlistState.clearActivePlaylist();
-        }
-        clearConfirmTarget.value = null;
     };
 
     const onRemovePlaylistItem = async (entry: PlaylistEntry) => {
@@ -211,6 +218,7 @@ export const useAppUiActions = ({
 
     return {
         isClearConfirmOpen,
+        isClearConfirmLoading,
         clearConfirmTitle,
         clearConfirmMessage,
         toggleInfo,

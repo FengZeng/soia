@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use tauri::AppHandle;
 use url::Url;
 
+pub(crate) mod downloads;
 mod error;
 mod settings;
 
