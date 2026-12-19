@@ -21,6 +21,7 @@ import {
     SUBSOURCE_ENABLED_SETTING_LABEL,
     SUBSOURCE_LANGUAGES_SETTING_LABEL,
     WALLPAPER_MODE_SETTING_LABEL,
+    YOUTUBE_DOWNLOAD_DIR_SETTING_LABEL,
     type SettingItem,
     type SettingGroup,
 } from "../mock/settings";
@@ -60,6 +61,7 @@ const {
     isClearingOnlineSubtitleCache,
     onlineSubtitleCacheStatus,
     browseForPath,
+    setDownloadFolder,
     browseForCustomShaders,
     selectedShaderFiles,
     activeShaderFiles,
@@ -165,10 +167,13 @@ const isLinuxPlatform =
     typeof navigator !== "undefined" && /\blinux\b/i.test(navigator.userAgent);
 const isWindowsPlatform =
     typeof navigator !== "undefined" && /\bwindows\b/i.test(navigator.userAgent);
+const isMobilePlatform =
+    typeof navigator !== "undefined" && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
 
 const shouldShowSettingItem = (item: SettingItem): boolean =>
     !(
         (isLinuxPlatform && item.label === ENABLE_COMPACT_MODE_SETTING_LABEL) ||
+        (isMobilePlatform && item.label === YOUTUBE_DOWNLOAD_DIR_SETTING_LABEL) ||
         (!isWindowsPlatform && item.label === WALLPAPER_MODE_SETTING_LABEL)
     );
 
@@ -549,6 +554,12 @@ onBeforeUnmount(() => {
                             <div class="panel__card-title">
                                 {{ itemLabel(item) }}
                             </div>
+                            <div
+                                v-if="item.label === YOUTUBE_DOWNLOAD_DIR_SETTING_LABEL"
+                                class="panel__card-subtitle"
+                            >
+                                {{ tr("Each playlist gets its own subfolder.") }}
+                            </div>
                         </div>
                         <div class="panel__control panel__control--card">
                             <template v-if="item.type === 'path'">
@@ -558,6 +569,24 @@ onBeforeUnmount(() => {
                                             <span class="panel__value-text panel__path-text panel__path-text--log">
                                                 {{ item.value || itemPlaceholder(item) || tr("Unavailable") }}
                                             </span>
+                                        </template>
+                                        <template v-else-if="item.label === YOUTUBE_DOWNLOAD_DIR_SETTING_LABEL">
+                                            <span
+                                                class="panel__value-text panel__path-text"
+                                                :title="item.value || itemPlaceholder(item)"
+                                            >
+                                                {{ item.value || itemPlaceholder(item) }}
+                                            </span>
+                                            <button
+                                                v-if="item.value"
+                                                class="panel__action panel__action--ghost panel__action--compact"
+                                                type="button"
+                                                :title="tr('Use the system Downloads folder')"
+                                                :aria-label="tr('Use the system Downloads folder')"
+                                                @click="setDownloadFolder(item, '')"
+                                            >
+                                                {{ tr("Reset") }}
+                                            </button>
                                         </template>
                                         <template v-else>
                                             <input

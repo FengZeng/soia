@@ -282,7 +282,7 @@ pub(crate) async fn prepare(
     match source {
         ResolvedPlaybackSourceResult::Local { file_path, .. } => {
             // Keep the original URL as the playback key and pass only the local path to mpv.
-            if let Ok(Some(download)) = crate::ytdlp::downloads::find(app, &file_path) {
+            if let Ok(Some(download)) = crate::ytdlp::downloads::find(app, &file_path, None).await {
                 if let Some(path) = download.to_str() {
                     return Ok(PreparedPlaybackSource {
                         playback_url: path.to_owned(),

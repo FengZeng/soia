@@ -75,7 +75,7 @@ pub fn local_device_id(conn: &Connection) -> Result<String, String> {
     .map_err(|e| e.to_string())
 }
 
-pub(super) fn ensure_schema(conn: &mut Connection) -> Result<(), String> {
+pub(crate) fn ensure_schema(conn: &mut Connection) -> Result<(), String> {
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
@@ -114,6 +114,8 @@ pub(super) fn ensure_schema(conn: &mut Connection) -> Result<(), String> {
     ensure_local_device_record(&tx)?;
     ensure_sync_state_rows(&tx)?;
     ensure_playlist_state(&tx)?;
+    #[cfg(desktop)]
+    super::youtube_downloads::ensure_index(&tx)?;
     if version != SCHEMA_VERSION {
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
             .map_err(|e| e.to_string())?;

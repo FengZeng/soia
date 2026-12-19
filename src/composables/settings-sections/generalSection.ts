@@ -1,6 +1,6 @@
-import { confirm } from "@tauri-apps/plugin-dialog";
+import { downloadDir } from "@tauri-apps/api/path";
+import { confirm, open } from "@tauri-apps/plugin-dialog";
 import { relaunch } from "@tauri-apps/plugin-process";
-import { open } from "@tauri-apps/plugin-dialog";
 import { ref } from "vue";
 import {
     defaultSettingGroups,
@@ -14,6 +14,7 @@ import {
     PROXY_ADDRESS_SETTING_LABEL,
     PROXY_MODE_SETTING_LABEL,
     WALLPAPER_MODE_SETTING_LABEL,
+    YOUTUBE_DOWNLOAD_DIR_SETTING_LABEL,
     YTDL_COOKIES_FROM_BROWSER_SETTING_LABEL,
     YTDL_MAX_RESOLUTION_SETTING_LABEL,
     YTDL_PATH_SETTING_LABEL,
@@ -674,6 +675,21 @@ export const useGeneralSettingsSection = (isWindowsPlatform: boolean) => {
         }
     };
 
+    const setDownloadFolder = async (item: SettingItem, folder: string) => {
+        if (item.type !== "path" || item.label !== YOUTUBE_DOWNLOAD_DIR_SETTING_LABEL) return;
+        const previous = item.value;
+        item.value = folder;
+        item.validationMessage = undefined;
+        try {
+            // Downloads read the saved location directly, even while Settings is open.
+            await saveUiState({ settings: { groups: toPersistedGroups(settingGroups.value) } });
+        } catch {
+            if (item.value !== folder) return;
+            item.value = previous;
+            item.validationMessage = "Could not save the download folder. Try again.";
+        }
+    };
+
     const browseForPath = async (item: SettingItem) => {
         if (item.type !== "path") return;
         if (isFixedLogPathItem(item)) {
@@ -684,9 +700,13 @@ export const useGeneralSettingsSection = (isWindowsPlatform: boolean) => {
             }
             return;
         }
+        const directory = item.label === YOUTUBE_DOWNLOAD_DIR_SETTING_LABEL;
         const selected = await open({
             multiple: false,
-            directory: false,
+            directory,
+            defaultPath: directory
+                ? item.value || await downloadDir().catch(() => undefined)
+                : undefined,
             title: translateSettingsText(
                 getSettingsLocale(),
                 item.browseTitle ?? "Select file",
@@ -696,12 +716,10 @@ export const useGeneralSettingsSection = (isWindowsPlatform: boolean) => {
                     ? [{ name: "mpv config", extensions: ["conf"] }]
                     : undefined,
         });
-        if (selected) {
-            item.value = selected as string;
-            if (item.label === YTDL_PATH_SETTING_LABEL) {
-                item.validationMessage = undefined;
-            }
-        }
+        if (!selected) return;
+        if (directory) return setDownloadFolder(item, selected);
+        item.value = selected;
+        if (item.label === YTDL_PATH_SETTING_LABEL) item.validationMessage = undefined;
     };
 
     const applySectionSideEffects = () => {
@@ -764,6 +782,7 @@ export const useGeneralSettingsSection = (isWindowsPlatform: boolean) => {
         settingGroups,
         isFixedLogPathItem,
         browseForPath,
+        setDownloadFolder,
         applySectionSideEffects,
         resetGeneralSettings,
         loadGeneralSettings,

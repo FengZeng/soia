@@ -243,6 +243,7 @@ export const useSettingsPanel = () => {
         isClearingOnlineSubtitleCache,
         onlineSubtitleCacheStatus,
         browseForPath: general.browseForPath,
+        setDownloadFolder: general.setDownloadFolder,
         browseForCustomShaders: rendering.browseForCustomShaders,
         selectedShaderFiles: rendering.selectedShaderFiles,
         activeShaderFiles: rendering.activeShaderFiles,

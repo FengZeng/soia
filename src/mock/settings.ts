@@ -71,6 +71,7 @@ export type SettingItem =
 export type SettingGroup = { title: string; items: SettingItem[] };
 
 export const YTDL_PATH_SETTING_LABEL = "SOIA_YTDL_PATH";
+export const YOUTUBE_DOWNLOAD_DIR_SETTING_LABEL = "SOIA_YOUTUBE_DOWNLOAD_DIR";
 export const YTDL_COOKIES_FROM_BROWSER_SETTING_LABEL =
     "SOIA_YTDL_COOKIES_FROM_BROWSER";
 export const YTDL_COOKIES_FROM_BROWSER_OPTIONS = [
@@ -430,6 +431,14 @@ export const defaultSettingGroups: SettingGroup[] = [
                 type: "path",
                 placeholder: "Select the yt-dlp executable...",
                 browseTitle: "Select yt-dlp executable",
+            },
+            {
+                label: YOUTUBE_DOWNLOAD_DIR_SETTING_LABEL,
+                displayLabel: "Playlist Download Folder",
+                value: "",
+                type: "path",
+                placeholder: "System Downloads folder",
+                browseTitle: "Select playlist download folder",
             },
             {
                 label: YTDL_COOKIES_FROM_BROWSER_SETTING_LABEL,

@@ -8,3 +8,5 @@ pub mod playback_store;
 pub(crate) mod track_preferences;
 pub mod storage_paths;
 pub mod ui_state_store;
+#[cfg(desktop)]
+pub(crate) mod youtube_downloads;

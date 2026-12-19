@@ -62,6 +62,7 @@ tauri-plugin-dialog = "2.6.0"
 [target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))'.dependencies]
 tauri-plugin-updater = "2"
 keepawake = "0.6.0"
+tempfile = "3.23"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.1"

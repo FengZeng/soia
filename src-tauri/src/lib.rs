@@ -643,6 +643,7 @@ pub fn run() {
             commands::playback::parse_playlist_source,
             commands::playback::resolve_youtube_playlist,
             ytdlp::downloads::get_youtube_downloads,
+            ytdlp::downloads::capture_youtube_download_root,
             ytdlp::downloads::download_youtube_video,
             ytdlp::downloads::reveal_youtube_download,
             commands::network::list_network_connections,

@@ -11,10 +11,19 @@ const previousPath = "/previous/yt-dlp";
 const discoveredPath = "/default/yt-dlp";
 const pathLabel = "SOIA_YTDL_PATH";
 const cookiesLabel = "SOIA_YTDL_COOKIES_FROM_BROWSER";
+const folderLabel = "SOIA_YOUTUBE_DOWNLOAD_DIR";
 
 const fixture = async (hasStoredPath = true) => {
   const requests: Array<{ path: string | undefined; cookies: string | undefined; discover: boolean | undefined }> = [];
   const persisted = { path: hasStoredPath ? previousPath : undefined, cookies: "chrome" };
+  const picker = {
+    selection: null as string | null,
+    requests: [] as Array<{ directory: boolean; defaultPath?: string }>,
+  };
+  const storage = {
+    fail: false,
+    groups: [] as import("../src/composables/settings-sections/generalSection.ts").StoredSettingGroup[],
+  };
   const runtime: { path: string | null; cookies: string | null } = {
     path: persisted.path ?? discoveredPath, cookies: persisted.cookies,
   };
@@ -50,7 +59,10 @@ const fixture = async (hasStoredPath = true) => {
     applyImageDisplayDuration: async () => null,
     applyStreamProxySettings: async () => null,
     openLogDirectory: async () => {},
-    saveUiState: async () => {},
+    saveUiState: async ({ settings }: { settings: { groups: typeof storage.groups } }) => {
+      if (storage.fail) throw new Error("Could not save");
+      storage.groups = settings.groups;
+    },
   };
   const moduleCache = new Map<string, { exports: unknown }>();
   const loadModule = (file: string): unknown => {
@@ -66,7 +78,14 @@ const fixture = async (hasStoredPath = true) => {
       if (name === "../useUiStateStore") return io;
       if (name === "../../constants/windowDecorations") return { applyWindowDecorationsFromSettingGroups: async () => {} };
       if (name === "../../i18n") return { getSettingsLocale: () => "en", translateSettingsText: (_locale: string, text: string) => text };
-      if (name === "@tauri-apps/plugin-dialog") return { confirm: async () => false, open: async () => null };
+      if (name === "@tauri-apps/api/path") return { downloadDir: async () => "/home/test/Downloads" };
+      if (name === "@tauri-apps/plugin-dialog") return {
+        confirm: async () => false,
+        open: async (options: typeof picker.requests[number]) => {
+          picker.requests.push(options);
+          return picker.selection;
+        },
+      };
       if (name === "@tauri-apps/plugin-process") return { relaunch: async () => {} };
       if (name.startsWith(".")) return loadModule(path.resolve(path.dirname(file), `${name}.ts`));
       return require(name);
@@ -87,6 +106,9 @@ const fixture = async (hasStoredPath = true) => {
   }]);
 
   return {
+    section,
+    picker,
+    storage,
     runtime,
     persisted,
     requests,
@@ -113,6 +135,52 @@ const fixture = async (hasStoredPath = true) => {
     },
   };
 };
+
+test("playlist downloads default to system Downloads and save folder choices independently of yt-dlp", async () => {
+  const f = await fixture();
+  try {
+    const folder = f.setting(folderLabel);
+    assert.equal(folder.value, "");
+    assert.equal(f.storage.groups.length, 0);
+    f.picker.selection = "/Volumes/Media/视频 下载";
+    await f.section.browseForPath(folder);
+    assert.equal(f.picker.requests[0].directory, true);
+    assert.equal(f.picker.requests[0].defaultPath, "/home/test/Downloads");
+    assert.equal(folder.value, f.picker.selection);
+    const saved = () => f.storage.groups.find((group) => group.title === "Tools")?.items;
+    assert.equal(saved()?.find((item) => item.label === folderLabel)?.value, folder.value);
+    assert.equal(saved()?.find((item) => item.label === pathLabel)?.value, previousPath);
+    await f.section.loadGeneralSettings(f.storage.groups);
+    const reloaded = f.setting(folderLabel);
+    assert.equal(reloaded.value, folder.value);
+    f.picker.selection = null;
+    await f.section.browseForPath(reloaded);
+    assert.equal(f.picker.requests[1].defaultPath, folder.value);
+    assert.equal(reloaded.value, folder.value);
+    await f.section.browseForPath(f.setting(pathLabel));
+    assert.equal(f.picker.requests[2].directory, false);
+    await f.section.setDownloadFolder(reloaded, "");
+    assert.equal(saved()?.find((item) => item.label === folderLabel)?.value, "");
+    assert.equal(reloaded.value, "");
+  } finally { f.dispose(); }
+});
+
+test("a failed download folder save keeps the last working location and allows retry", async () => {
+  const f = await fixture();
+  try {
+    const folder = f.setting(folderLabel);
+    assert.equal(folder.type, "path");
+    f.storage.fail = true;
+    f.picker.selection = "/Volumes/Media";
+    await f.section.browseForPath(folder);
+    assert.equal(folder.value, "");
+    assert.match(folder.validationMessage ?? "", /could not save/i);
+    f.storage.fail = false;
+    await f.section.browseForPath(folder);
+    assert.equal(folder.value, f.picker.selection);
+    assert.equal(folder.validationMessage, undefined);
+  } finally { f.dispose(); }
+});
 
 test("Browser Cookies Off clears runtime cookies before the old persisted value is saved", async () => {
   const f = await fixture();

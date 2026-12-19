@@ -21,13 +21,23 @@ class MockChannel<T> {
   }
 }
 
+type DownloadArgs = {
+  playlistId: string;
+  playlistName: string;
+  downloadRootId: number;
+  url: string;
+  onProgress: MockChannel<YoutubeDownloadProgress>;
+};
+
 const createHarness = (context: TestContext, playlists: Playlist[]) => {
-  const pendingCalls: Array<{
-    url: string;
-    onProgress: MockChannel<YoutubeDownloadProgress>;
+  const pendingCalls: Array<DownloadArgs & {
     resolve: (path: string) => void;
     reject: (message: string) => void;
   }> = [];
+  const checks: Array<{ playlistId: string; urls: string[] }> = [];
+  const reveals: Array<{ playlistId: string; url: string }> = [];
+  const files = new Map<string, Record<string, string>>();
+  const roots = { current: "/downloads", captured: [] as string[], closed: [] as number[], fail: false };
   const module = { exports: {} };
   const loadDependency = (name: string) => {
     if (name === "vue") return { ...require(name), onMounted: () => {}, onUnmounted: () => {} };
@@ -36,9 +46,29 @@ const createHarness = (context: TestContext, playlists: Playlist[]) => {
       return {
         isTauri: () => true,
         Channel: MockChannel,
-        invoke: (command: string, args: { url: string; onProgress: MockChannel<YoutubeDownloadProgress> }) => {
+        Resource: class {
+          rid: number;
+          constructor(id: number) { this.rid = id; }
+          async close() { roots.closed.push(this.rid); }
+        },
+        invoke: (command: string, args: DownloadArgs | typeof checks[number] | typeof reveals[number]) => {
+          if (command === "capture_youtube_download_root") {
+            if (roots.fail) return Promise.reject("Could not resolve download folder");
+            return Promise.resolve(roots.captured.push(roots.current));
+          }
+          if (command === "get_youtube_downloads" && "urls" in args) {
+            checks.push(args);
+            return Promise.resolve(files.get(args.playlistId) ?? {});
+          }
+          if (command === "reveal_youtube_download" && "url" in args) {
+            reveals.push(args);
+            return Promise.resolve();
+          }
           assert.equal(command, "download_youtube_video");
+          assert.ok("onProgress" in args);
           assert.ok(args.onProgress instanceof MockChannel);
+          assert.ok(roots.captured[args.downloadRootId - 1]);
+          assert.ok(!roots.closed.includes(args.downloadRootId));
           return new Promise<string>((resolve, reject) => pendingCalls.push({ ...args, resolve, reject }));
         },
       };
@@ -70,8 +100,66 @@ const createHarness = (context: TestContext, playlists: Playlist[]) => {
     return call;
   };
 
-  return { downloads, activePlaylist, nextCall };
+  return { downloads, activePlaylist, nextCall, checks, reveals, files, roots };
 };
+
+test("queued batches and single downloads keep the folder selected at enqueue time", async (context) => {
+  const entries = ["abcdefghijk", "lmnopqrstuv", "12345678901", "ABCDEFGHIJK"].map((id) => ({
+    path: `https://youtu.be/${id}`, addedAt: 0,
+  }));
+  const singles: Playlist = { id: "a", name: "Music", entries: entries.slice(0, 2), createdAt: 0 };
+  const playlist: Playlist = { id: "b", name: "Talks", entries: entries.slice(2), createdAt: 0 };
+  const { downloads, nextCall, roots } = createHarness(context, [singles, playlist]);
+
+  const first = downloads.downloadEntry(entries[0]);
+  const running = await nextCall(entries[0].path);
+  roots.current = "/media";
+  const batch = downloads.downloadPlaylist(playlist.id);
+  roots.current = "/archive";
+  const queued = downloads.downloadEntry(entries[1]);
+  const joined = downloads.downloadEntry(entries[1]);
+  roots.current = "/changed";
+  running.resolve("/downloads/Music/first.mp4");
+
+  const second = await nextCall(entries[2].path);
+  roots.current = "/changed-again";
+  second.resolve("/media/Talks/second.mp4");
+  const third = await nextCall(entries[3].path);
+  assert.equal(third.downloadRootId, second.downloadRootId);
+  third.resolve("/media/Talks/third.mp4");
+  const last = await nextCall(entries[1].path);
+  assert.deepEqual(roots.captured, ["/downloads", "/media", "/archive"]);
+  assert.deepEqual([running.downloadRootId, second.downloadRootId, last.downloadRootId], [1, 2, 3]);
+  last.resolve("/archive/Music/last.mp4");
+  await Promise.all([first, batch, queued, joined]);
+  assert.deepEqual(roots.closed.sort(), [1, 2, 3]);
+});
+
+test("a failed folder lookup stays with its queued task and a retry captures the new folder", async (context) => {
+  const entries = ["abcdefghijk", "lmnopqrstuv"].map((id) => ({ path: `https://youtu.be/${id}`, addedAt: 0 }));
+  const playlist: Playlist = { id: "a", name: "Music", entries, createdAt: 0 };
+  const { downloads, nextCall, roots } = createHarness(context, [playlist]);
+  const first = downloads.downloadEntry(entries[0]);
+  const running = await nextCall(entries[0].path);
+  roots.fail = true;
+  const queued = downloads.downloadEntry(entries[1]);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  roots.fail = false;
+  roots.current = "/retry";
+  running.resolve("/downloads/Music/first.mp4");
+  await Promise.all([first, queued]);
+  assert.equal(downloads.downloadError.value, "Could not resolve download folder");
+  assert.equal(downloads.downloadActions.value.get(entries[1].path), "download");
+  assert.deepEqual(roots.closed, [running.downloadRootId]);
+
+  const retry = downloads.downloadEntry(entries[1]);
+  const retryCall = await nextCall(entries[1].path);
+  assert.equal(roots.captured[retryCall.downloadRootId - 1], "/retry");
+  retryCall.resolve("/retry/Music/second.mp4");
+  await retry;
+  assert.equal(downloads.downloadError.value, undefined);
+  assert.deepEqual(roots.closed, [running.downloadRootId, retryCall.downloadRootId]);
+});
 
 test("batch failures clear individually when queued retries eventually succeed", async (context) => {
   const entries = ["abcdefghijk", "lmnopqrstuv", "12345678901"].map((id) => ({
@@ -101,7 +189,65 @@ test("batch failures clear individually when queued retries eventually succeed",
   const retryAlias = downloads.downloadEntry(alias);
   (await nextCall(alias.path)).resolve("/downloads/second.mp4");
   await retryAlias;
+  assert.equal(downloads.getPlaylistDownloadMenu(otherPlaylist)?.state, "downloaded");
+  activePlaylist.value = playlist;
+  assert.equal(downloads.downloadError.value, "1 of 3 videos could not be downloaded. Second failed");
+  const retrySecond = downloads.downloadEntry(entries[1]);
+  (await nextCall(entries[1].path)).resolve("/downloads/Original/second.mp4");
+  await retrySecond;
   assert.deepEqual(downloads.getPlaylistDownloadMenu(playlist), { state: "downloaded", error: undefined });
+});
+
+test("queued downloads keep their source playlist and isolate shared videos across folders", async (context) => {
+  const entry = { path: "https://youtu.be/abcdefghijk", addedAt: 0 };
+  const alias = { path: "https://www.youtube.com/watch?v=abcdefghijk", addedAt: 0 };
+  const first: Playlist = { id: "a", name: "Music", entries: [entry], createdAt: 0 };
+  const second: Playlist = { id: "b", name: "演唱会", entries: [entry, alias], createdAt: 0 };
+  const { downloads, activePlaylist, nextCall } = createHarness(context, [first, second]);
+
+  const batch = downloads.downloadPlaylist(second.id);
+  const secondCall = await nextCall(alias.path);
+  assert.equal(secondCall.playlistId, "b");
+  assert.equal(secondCall.playlistName, "演唱会");
+  assert.equal(downloads.downloadActions.value.get(entry.path), "download");
+  const queued = downloads.downloadEntry(entry);
+  const joined = downloads.downloadPlaylist(first.id);
+  assert.equal(downloads.downloadActions.value.get(entry.path), "queued");
+  assert.equal(downloads.getPlaylistDownloadMenu(first)?.currentVideo, undefined);
+  assert.equal(downloads.downloadProgress.value.size, 0);
+  first.name = "Renamed";
+  activePlaylist.value = second;
+  assert.equal(downloads.downloadActions.value.get(entry.path), "downloading");
+  secondCall.resolve("/downloads/演唱会/song.mp4");
+  await batch;
+  const firstCall = await nextCall(entry.path);
+  assert.equal(firstCall.playlistId, "a");
+  assert.equal(firstCall.playlistName, "Music");
+  assert.equal(downloads.downloadActions.value.get(entry.path), "reveal");
+  assert.equal(downloads.downloadProgress.value.size, 0);
+  firstCall.resolve("/downloads/Music/song.mp4");
+  await Promise.all([queued, joined]);
+  assert.equal(downloads.getPlaylistDownloadMenu(first)?.state, "downloaded");
+  assert.equal(downloads.getPlaylistDownloadMenu(second)?.state, "downloaded");
+});
+
+test("lookup and reveal use the requesting playlist ID even for identical URLs", async (context) => {
+  const entry = { path: "https://youtu.be/abcdefghijk", addedAt: 0 };
+  const first: Playlist = { id: "a", name: "Music", entries: [entry], createdAt: 0 };
+  const second: Playlist = { id: "b", name: "Talks", entries: [entry], createdAt: 0 };
+  const { downloads, activePlaylist, checks, reveals, files } = createHarness(context, [first, second]);
+  files.set(second.id, { [entry.path]: "/downloads/Talks/song.mp4" });
+  await downloads.preparePlaylistDownload(second.id);
+  await downloads.preparePlaylistDownload(first.id);
+  assert.deepEqual(checks, [
+    { playlistId: "b", urls: [entry.path] },
+    { playlistId: "a", urls: [entry.path] },
+  ]);
+  assert.equal(downloads.downloadActions.value.get(entry.path), "download");
+  activePlaylist.value = second;
+  assert.equal(downloads.downloadActions.value.get(entry.path), "reveal");
+  await downloads.revealDownload(entry);
+  assert.deepEqual(reveals, [{ playlistId: "b", url: entry.path }]);
 });
 
 test("only the active batch member reports progress, including matching URL aliases", async (context) => {
@@ -159,26 +305,30 @@ test("late progress from a failed attempt cannot update its retry or revive a fi
   const entry = { path: "https://www.youtube.com/watch?v=abcdefghijk", addedAt: 0 };
   const alias = { path: "https://youtu.be/abcdefghijk", addedAt: 0 };
   const playlist: Playlist = { id: "original", name: "Original", entries: [entry, alias], createdAt: 0 };
-  const { downloads, nextCall } = createHarness(context, [playlist]);
+  const { downloads, nextCall, roots } = createHarness(context, [playlist]);
 
   const failure = downloads.downloadEntry(entry);
   const failedCall = await nextCall(entry.path);
   const lateProgress = failedCall.onProgress.onmessage;
   failedCall.reject("First attempt failed");
   await failure;
+  assert.deepEqual(roots.closed, [failedCall.downloadRootId]);
   assert.equal(downloads.downloadProgress.value.size, 0);
   assert.equal(downloads.downloadActions.value.get(entry.path), "download");
 
+  roots.current = "/retry";
   const retry = downloads.downloadEntry(alias);
   const retryCall = await nextCall(alias.path);
+  assert.equal(roots.captured[retryCall.downloadRootId - 1], "/retry");
   const completedProgress = retryCall.onProgress.onmessage;
   retryCall.onProgress.onmessage({ stage: "merging" });
   lateProgress({ stage: "downloading", downloadedBytes: 90, totalBytes: 100 });
   assert.deepEqual(downloads.downloadProgress.value.get(entry.path), { stage: "merging" });
   assert.deepEqual(downloads.downloadProgress.value.get(alias.path), { stage: "merging" });
 
-  retryCall.resolve("/downloads/video.mp4");
+  retryCall.resolve("/retry/video.mp4");
   await retry;
+  assert.deepEqual(roots.closed, [failedCall.downloadRootId, retryCall.downloadRootId]);
   completedProgress({ stage: "merging" });
   assert.equal(downloads.downloadProgress.value.size, 0);
   assert.equal(downloads.downloadActions.value.get(entry.path), "reveal");

@@ -461,6 +461,11 @@ pub(crate) fn load_ytdl_path(app: &tauri::AppHandle) -> Result<Option<String>, S
     load_stored_setting_value(app, "SOIA_YTDL_PATH")
 }
 
+#[cfg(desktop)]
+pub(crate) fn load_youtube_download_dir(app: &tauri::AppHandle) -> Result<Option<String>, String> {
+    load_setting_value(app, "SOIA_YOUTUBE_DOWNLOAD_DIR")
+}
+
 const YTDL_COOKIES_FROM_BROWSER_LABEL: &str = "SOIA_YTDL_COOKIES_FROM_BROWSER";
 
 pub fn load_ytdl_cookies_from_browser(app: &tauri::AppHandle) -> Option<String> {
