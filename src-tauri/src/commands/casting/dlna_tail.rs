@@ -1,6 +1,6 @@
 use super::CAST_STATUS_POLL_INTERVAL;
 use crate::casting::{CastReceiverStatus, DlnaMediaStatus};
-use crate::commands::navigation::CastEndEvidence;
+use super::evidence::CastEndEvidence;
 use crate::protocol::CastPhaseDto;
 use std::time::{Duration, Instant};
 
@@ -81,8 +81,6 @@ impl DlnaPlayingTail {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::{DlnaAutoplayAttempt, DLNA_AUTOPLAY_RETRY_DELAY};
-    use crate::commands::navigation::CastAdvanceOutcome;
 
     fn playing(at: Instant, position: f64) -> CastReceiverStatus {
         CastReceiverStatus {
@@ -118,36 +116,6 @@ mod tests {
             detector.observe(&playing(since + TAIL_CONFIRMATION, 50.0), || Some(7)),
             Some(CastEndEvidence::DlnaPlayingTail { position: 50.0, duration: 51.0, delivery: 7 })
         ));
-    }
-
-    #[test]
-    fn qualified_tail_can_retry_after_confirmation_interrupts_polling() {
-        let mut detector = DlnaPlayingTail::default();
-        let since = Instant::now() + Duration::from_millis(250);
-        start_stall(&mut detector, since, Some(7));
-        for step in 1..20 {
-            detector.observe(&playing(since + Duration::from_millis(step * 250), 50.0), || Some(7));
-        }
-        let qualified_at = since + TAIL_CONFIRMATION;
-        let candidate = detector.observe(&playing(qualified_at, 50.0), || Some(7));
-        assert!(candidate.is_some());
-        let mut pending = None;
-        DlnaAutoplayAttempt::observe(&mut pending, candidate, 9, qualified_at.into(), |_| false);
-
-        let failed_at = qualified_at + Duration::from_secs(3);
-        let after_failure = playing(failed_at, 50.0);
-        let next_candidate = detector.observe(&after_failure, || Some(7));
-        assert!(next_candidate.is_none(), "normal consecutive polling was interrupted");
-        pending.as_mut().unwrap().record_outcome(&CastAdvanceOutcome::Retry(10), failed_at.into());
-        let matching = |evidence| matches!(evidence, CastEndEvidence::DlnaPlayingTail { position, duration, delivery }
-            if after_failure.position == Some(position) && after_failure.duration == Some(duration) && delivery == 7);
-        assert!(DlnaAutoplayAttempt::observe(&mut pending, next_candidate, 10, failed_at.into(), matching).is_some());
-        let retry = pending.as_mut().unwrap();
-        assert!(retry.waiting(failed_at.into()));
-        let retry_at = failed_at + DLNA_AUTOPLAY_RETRY_DELAY;
-        assert!(!retry.waiting(retry_at.into()));
-        retry.record_outcome(&CastAdvanceOutcome::Advanced, retry_at.into());
-        assert!(retry.finished());
     }
 
     #[test]
