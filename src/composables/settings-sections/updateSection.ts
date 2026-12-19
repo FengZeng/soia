@@ -5,6 +5,7 @@ import { relaunch } from "@tauri-apps/plugin-process";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { check, type DownloadEvent, type Update } from "@tauri-apps/plugin-updater";
+import { formatByteSize } from "../../utils/formatByteSize";
 import {
     getSettingsLocale,
     translateSettingsText,
@@ -18,20 +19,6 @@ type UpdateButtonPhase =
     | "failed";
 
 const PROJECT_RELEASES_URL = "https://github.com/FengZeng/soia/releases";
-
-const formatByteSize = (bytes: number): string => {
-    if (!Number.isFinite(bytes) || bytes < 0) return "0 B";
-    if (bytes < 1024) return `${Math.floor(bytes)} B`;
-    const units = ["KB", "MB", "GB", "TB"];
-    let value = bytes / 1024;
-    let unitIndex = 0;
-    while (value >= 1024 && unitIndex < units.length - 1) {
-        value /= 1024;
-        unitIndex += 1;
-    }
-    const precision = value >= 10 ? 1 : 2;
-    return `${value.toFixed(precision)} ${units[unitIndex]}`;
-};
 
 const isUpdateBusyPhase = (phase: UpdateButtonPhase): boolean =>
     phase === "checking" || phase === "downloading" || phase === "installing";

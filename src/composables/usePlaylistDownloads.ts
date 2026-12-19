@@ -1,14 +1,17 @@
-import { computed, onMounted, onUnmounted, reactive, ref, watch, type Ref } from "vue";
-import { invoke, isTauri } from "@tauri-apps/api/core";
+import { computed, onMounted, onUnmounted, reactive, ref, shallowRef, watch, type Ref } from "vue";
+import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
 import { FAVORITES_PLAYLIST_ID, type Playlist, type PlaylistEntry } from "../types/playlist";
+import type { YoutubeDownloadProgress } from "../utils/youtubeDownloadProgress";
 
 type DownloadTarget = { id: string; url: string };
 type DownloadAction = "download" | "queued" | "downloading" | "reveal";
 type DownloadProgress = { completed: number; total: number };
+type DownloadBatch = { progress: DownloadProgress; videoIds: ReadonlySet<string> };
 type BatchDownloadFailure = { total: number; errorsByVideoId: Map<string, string> };
 export type PlaylistDownloadMenu = {
   state: "checking" | "download" | "downloading" | "downloaded" | "retry";
   progress?: DownloadProgress;
+  currentVideo?: YoutubeDownloadProgress;
   error?: string;
 };
 
@@ -78,7 +81,8 @@ export const usePlaylistDownloads = ({
   const downloaded = reactive(new Set<string>());
   const pending = reactive(new Map<string, Promise<void>>());
   const runningDownload = ref<string>();
-  const batches = reactive(new Map<string, DownloadProgress>());
+  const runningProgress = shallowRef<YoutubeDownloadProgress>();
+  const batches = reactive(new Map<string, DownloadBatch>());
   const checkingPlaylists = reactive(new Set<string>());
   const failedPlaylistChecks = reactive(new Set<string>());
   const errors = reactive(new Map<string, string>());
@@ -115,14 +119,24 @@ export const usePlaylistDownloads = ({
       return [url, pending.has(id) ? "queued" : "download"];
     }),
   ));
+  const downloadProgress = computed<ReadonlyMap<string, YoutubeDownloadProgress>>(() => {
+    const id = runningDownload.value;
+    const progress = runningProgress.value;
+    return new Map(progress ? targets.value.filter((target) => target.id === id)
+      .map(({ url }) => [url, progress]) : []);
+  });
   const downloadError = computed(() => activeId.value ? getDownloadError(activeId.value) : undefined);
 
   const getPlaylistDownloadMenu = (playlist: Playlist): PlaylistDownloadMenu | undefined => {
     if (!supported) return undefined;
     const { id } = playlist;
     const error = getDownloadError(id);
-    const progress = batches.get(id);
-    if (progress) return { state: "downloading", progress, error };
+    const batch = batches.get(id);
+    if (batch) {
+      const videoId = runningDownload.value;
+      const currentVideo = videoId && batch.videoIds.has(videoId) ? runningProgress.value : undefined;
+      return { state: "downloading", progress: batch.progress, currentVideo, error };
+    }
     if (checkingPlaylists.has(id)) return { state: "checking" };
     if (failedPlaylistChecks.has(id)) return { state: "retry", error };
     const playlistTargets = getPlaylistTargets(playlist);
@@ -187,12 +201,20 @@ export const usePlaylistDownloads = ({
     const existing = pending.get(id);
     if (existing) return existing;
     const task = queue.then(async () => {
+      let acceptingProgress = true;
       try {
         if (downloaded.has(id)) return;
+        const onProgress = new Channel<YoutubeDownloadProgress>();
+        onProgress.onmessage = (progress) => {
+          if (acceptingProgress) runningProgress.value = progress;
+        };
         runningDownload.value = id;
-        await invoke<string>("download_youtube_video", { url });
+        runningProgress.value = { stage: "preparing" };
+        await invoke<string>("download_youtube_video", { url, onProgress });
         markDownloaded(id);
       } finally {
+        acceptingProgress = false;
+        runningProgress.value = undefined;
         runningDownload.value = undefined;
         pending.delete(id);
       }
@@ -227,7 +249,7 @@ export const usePlaylistDownloads = ({
     if (!remaining.length) return;
     dismissDownloadError(playlistId);
     const progress = reactive({ completed: 0, total: remaining.length });
-    batches.set(playlistId, progress);
+    batches.set(playlistId, { progress, videoIds: new Set(remaining.map(({ id }) => id)) });
     try {
       const results = await Promise.allSettled(remaining.map((target) => enqueue(target).finally(() => {
         progress.completed += 1;
@@ -259,6 +281,7 @@ export const usePlaylistDownloads = ({
 
   return {
     downloadActions,
+    downloadProgress,
     downloadError,
     getPlaylistDownloadMenu,
     preparePlaylistDownload,

@@ -11,6 +11,7 @@ import { FAVORITES_PLAYLIST_ID } from "../types/playlist";
 import type { PlaylistDownloadMenu } from "../composables/usePlaylistDownloads";
 import { getPathDisplayName } from "../utils/getPathDisplayName";
 import { getPlaybackDisplayPathWithHomePrefix } from "../utils/playbackDisplay";
+import { formatYoutubeDownloadProgress, type YoutubeDownloadProgress } from "../utils/youtubeDownloadProgress";
 import PlaylistActionsMenu from "./PlaylistActionsMenu.vue";
 
 type PlaylistDrawerEntry = PlaylistEntry & {
@@ -35,6 +36,7 @@ const props = defineProps<{
     isLoopOne: boolean;
     getPlaylistDownloadMenu?: (playlist: Playlist) => PlaylistDownloadMenu | undefined;
     downloadActions?: ReadonlyMap<string, DownloadAction>;
+    downloadProgress?: ReadonlyMap<string, YoutubeDownloadProgress>;
     downloadError?: string;
 }>();
 
@@ -74,6 +76,7 @@ const editingPlaylistId = computed(() => playlistNameEditor.value?.playlistId ??
 const preventNextActivatePlaylistId = ref<string | null>(null);
 const openedMenuPlaylistId = ref<string | null>(null);
 const playlistMenuPlacement = ref<{ above: boolean; maxHeight: number }>();
+const collectionErrorStyle = ref<{ top: string; bottom: string; maxHeight?: string }>();
 const draggingPlaylistId = ref<string | null>(null);
 const dragOverPlaylistId = ref<string | null>(null);
 const swapLockTargetPlaylistId = ref<string | null>(null);
@@ -142,6 +145,11 @@ const downloadActionLabel: Record<DownloadAction, string> = {
     reveal: "Open containing folder",
 };
 
+const getItemDownloadProgressLabel = (path: string) => {
+    const progress = props.downloadProgress?.get(path);
+    return progress ? formatYoutubeDownloadProgress(progress) : "Downloading video…";
+};
+
 const playlistDownloadMenu = computed(() => {
     const playlist = playlistCollections.value.find(
         (item) => item.id === openedMenuPlaylistId.value,
@@ -174,14 +182,19 @@ const onDownloadAction = (action: DownloadAction, entry: PlaylistEntry) => {
 };
 
 const titleLabel = computed(() =>
-    isInPlaylist.value ? "Playlist" : "Playlists",
+    isInPlaylist.value ? props.activePlaylistName || "Playlist" : "Playlists",
 );
 
-const metaLabel = computed(() =>
-    isInPlaylist.value
-        ? `${activePlaylist.value ? getPlaylistEntryCount(activePlaylist.value) : playlistItems.value.length} items`
-        : `${playlistCollections.value.length} playlists`,
-);
+const formatCount = (count: number, noun: "item" | "playlist") =>
+    `${count} ${noun}${count === 1 ? "" : "s"}`;
+
+const metaLabel = computed(() => {
+    if (!isInPlaylist.value) return formatCount(playlistCollections.value.length, "playlist");
+    const count = activePlaylist.value
+        ? getPlaylistEntryCount(activePlaylist.value)
+        : playlistItems.value.length;
+    return formatCount(count, "item");
+});
 
 const clampRatio = (value: number | undefined) => {
     if (!Number.isFinite(value)) return 0;
@@ -476,6 +489,9 @@ const closeMenuByOutsidePointer = (event: PointerEvent) => {
     openedMenuPlaylistId.value = null;
 };
 
+const fullHeightWithBorders = (element: HTMLElement) =>
+    element.scrollHeight + element.offsetHeight - element.clientHeight;
+
 const positionPlaylistMenu = () => {
     const container = isInPlaylist.value ? drawerRef.value : contentRef.value;
     const menu = container?.querySelector<HTMLElement>(".playlist-drawer__playlist-menu");
@@ -485,9 +501,24 @@ const positionPlaylistMenu = () => {
     const trigger = anchor.getBoundingClientRect();
     const spaceBelow = viewport.bottom - trigger.bottom - PLAYLIST_MENU_GAP_PX;
     const spaceAbove = trigger.top - viewport.top - PLAYLIST_MENU_GAP_PX;
-    const menuHeight = menu.scrollHeight + menu.offsetHeight - menu.clientHeight;
+    const menuHeight = fullHeightWithBorders(menu);
     const above = menuHeight > spaceBelow && spaceAbove > spaceBelow;
     const maxHeight = Math.max(0, Math.floor(above ? spaceAbove : spaceBelow));
+    // Keep errors out of the list layout so they cannot move an open menu.
+    if (!isInPlaylist.value && visibleDownloadError.value) {
+        const freeAbove = spaceAbove - (above ? menuHeight : 0);
+        const freeBelow = spaceBelow - (above ? 0 : menuHeight);
+        const banner = drawerRef.value?.querySelector<HTMLElement>(".playlist-drawer__download-error");
+        const height = banner ? fullHeightWithBorders(banner) : 0;
+        const headerHeight = container.offsetTop;
+        if (freeBelow >= height + 2 * PLAYLIST_MENU_GAP_PX) {
+            collectionErrorStyle.value = undefined;
+        } else if (freeAbove >= height + PLAYLIST_MENU_GAP_PX) {
+            collectionErrorStyle.value = { top: headerHeight + "px", bottom: "auto" };
+        } else {
+            collectionErrorStyle.value = { top: "0", bottom: "auto", maxHeight: headerHeight + "px" };
+        }
+    }
     const current = playlistMenuPlacement.value;
     if (current?.above !== above || current.maxHeight !== maxHeight) {
         playlistMenuPlacement.value = { above, maxHeight };
@@ -637,37 +668,39 @@ watch(
             >
                 <span class="playlist-drawer__resize-grip"></span>
             </div>
-            <header
-                class="playlist-drawer__header"
-                :class="{ 'playlist-drawer__header--editing': activePlaylist && editingPlaylistId === activePlaylist.id }"
-            >
-                <div class="playlist-drawer__header-main">
-                    <button
-                        v-if="isInPlaylist"
-                        class="playlist-drawer__back"
-                        type="button"
-                        aria-label="Back to playlists"
-                        title="Back"
-                        @click="emit('back')"
-                    >
+            <header class="playlist-drawer__header">
+                <button
+                    v-if="isInPlaylist"
+                    class="playlist-drawer__back"
+                    type="button"
+                    aria-label="Back to playlists"
+                    title="Back"
+                    @click="emit('back')"
+                >
+                    <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true">
+                        <path
+                            d="m313-440 224 224-57 56-320-320 320-320 57 56-224 224h487v80H313Z"
+                        />
+                    </svg>
+                </button>
+                <div class="playlist-drawer__header-text">
+                    <div v-if="!isInPlaylist" class="playlist-drawer__title">
+                        {{ titleLabel }}
+                    </div>
+                    <div v-else class="playlist-drawer__active-name">
                         <svg
-                            xmlns="http://www.w3.org/2000/svg"
-                            height="24px"
-                            viewBox="0 -960 960 960"
-                            width="24px"
-                            fill="#e3e3e3"
+                            v-if="isFavoritesActive"
+                            class="playlist-drawer__active-name-icon"
+                            viewBox="0 0 24 24"
+                            fill="currentColor"
+                            aria-hidden="true"
                         >
                             <path
-                                d="m313-440 224 224-57 56-320-320 320-320 57 56-224 224h487v80H313Z"
+                                d="M12 21.35 10.55 20.03C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.08C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35Z"
                             />
                         </svg>
-                    </button>
-                    <div class="playlist-drawer__header-text">
-                        <div v-if="!isInPlaylist" class="playlist-drawer__title">
-                            {{ titleLabel }}
-                        </div>
                         <input
-                            v-else-if="activePlaylist && editingPlaylistId === activePlaylist.id"
+                            v-if="activePlaylist && editingPlaylistId === activePlaylist.id"
                             class="playlist-drawer__playlist-name-input playlist-drawer__active-name-input"
                             type="text"
                             :value="playlistNameEditor?.draft"
@@ -678,30 +711,12 @@ watch(
                             @input="onPlaylistNameInput(activePlaylist.id, $event)"
                             @blur="onPlaylistNameBlur(activePlaylist.id)"
                         />
-                        <div
-                            v-else
-                            class="playlist-drawer__active-name"
-                            :class="{
-                                'playlist-drawer__active-name--favorites':
-                                    isFavoritesActive,
-                            }"
-                        >
-                            <svg
-                                v-if="isFavoritesActive"
-                                class="playlist-drawer__active-name-icon"
-                                viewBox="0 0 24 24"
-                                fill="currentColor"
-                                aria-hidden="true"
-                            >
-                                <path
-                                    d="M12 21.35 10.55 20.03C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.08C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35Z"
-                                />
-                            </svg>
-                            {{ props.activePlaylistName || titleLabel }}
-                        </div>
-                        <div class="playlist-drawer__meta">
-                            {{ metaLabel }}
-                        </div>
+                        <span v-else class="playlist-drawer__playlist-name" :title="titleLabel">
+                            {{ titleLabel }}
+                        </span>
+                    </div>
+                    <div class="playlist-drawer__meta">
+                        {{ metaLabel }}
                     </div>
                 </div>
                 <div class="playlist-drawer__actions">
@@ -806,7 +821,12 @@ watch(
                 </div>
             </header>
 
-            <div v-if="visibleDownloadError" class="playlist-drawer__download-error">
+            <div
+                v-if="visibleDownloadError"
+                class="playlist-drawer__download-error"
+                :class="{ 'playlist-drawer__download-error--collection': !isInPlaylist }"
+                :style="!isInPlaylist ? collectionErrorStyle : undefined"
+            >
                 <p role="alert">{{ visibleDownloadError }}</p>
                 <button
                     class="playlist-drawer__download-error-dismiss"
@@ -918,7 +938,7 @@ watch(
                                 />
                             </div>
                             <div class="playlist-drawer__playlist-meta">
-                                {{ getPlaylistEntryCount(item) }} items
+                                {{ formatCount(getPlaylistEntryCount(item), "item") }}
                             </div>
                         </div>
                     </transition-group>
@@ -943,7 +963,6 @@ watch(
                             :class="{
                                 'playlist-drawer__item--active':
                                     entry.path === props.currentUrl,
-                                'playlist-drawer__item--downloadable': downloadAction,
                             }"
                             :style="getItemStyle(entry)"
                             role="button"
@@ -958,66 +977,85 @@ watch(
                                     getPathDisplayName(entry.path, "Untitled")
                                 }}
                             </div>
-                            <div class="playlist-drawer__item-sub">
-                                {{ formatPathForDrawerDisplay(entry.path) }}
-                            </div>
-                            <button
-                                v-if="downloadAction"
-                                class="playlist-drawer__item-action playlist-drawer__item-download"
-                                type="button"
-                                :aria-label="downloadActionLabel[downloadAction]"
-                                :title="downloadActionLabel[downloadAction]"
-                                :disabled="downloadAction === 'queued' || downloadAction === 'downloading'"
-                                :aria-busy="downloadAction === 'downloading'"
-                                @click.stop="onDownloadAction(downloadAction, entry)"
-                                @dblclick.stop
-                                @keydown.space.stop
-                            >
-                                <svg
+                            <div class="playlist-drawer__item-footer">
+                                <div
+                                    class="playlist-drawer__item-sub"
+                                    :class="{ 'playlist-drawer__item-download-status': downloadAction === 'downloading' }"
+                                    :title="downloadAction === 'downloading' ? getItemDownloadProgressLabel(entry.path) : undefined"
+                                >
+                                    {{
+                                        downloadAction === 'downloading'
+                                            ? getItemDownloadProgressLabel(entry.path)
+                                            : formatPathForDrawerDisplay(entry.path)
+                                    }}
+                                </div>
+                                <div
+                                    class="playlist-drawer__item-actions"
                                     :class="{
-                                        'playlist-drawer__download-spinner':
+                                        'playlist-drawer__item-actions--downloadable': downloadAction,
+                                        'playlist-drawer__item-actions--downloading':
                                             downloadAction === 'downloading',
                                     }"
-                                    viewBox="0 0 24 24"
-                                    fill="none"
-                                    stroke="currentColor"
-                                    stroke-width="2"
-                                    stroke-linecap="round"
-                                    stroke-linejoin="round"
-                                    aria-hidden="true"
+                                    @dblclick.stop
+                                    @keydown.space.stop
                                 >
-                                    <path
-                                        v-if="downloadAction === 'reveal'"
-                                        d="M3 18V6a1 1 0 0 1 1-1h5l2 2h8a1 1 0 0 1 1 1v2M3 18l3-8h15a1 1 0 0 1 1 1.4l-2.5 6.9a1 1 0 0 1-.9.7H4a1 1 0 0 1-1-1Z"
-                                    />
-                                    <path
-                                        v-else-if="downloadAction === 'downloading'"
-                                        d="M12 3a9 9 0 1 1-9 9"
-                                    />
-                                    <path
-                                        v-else-if="downloadAction === 'queued'"
-                                        d="M12 8v4l3 2m6-2a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z"
-                                    />
-                                    <path v-else d="M12 3v12m-4-4 4 4 4-4M4 16v4h16v-4" />
-                                </svg>
-                            </button>
-                            <button
-                                class="playlist-drawer__item-action playlist-drawer__remove"
-                                type="button"
-                                aria-label="Remove from playlist"
-                                @click.stop="emit('remove', entry)"
-                            >
-                                <svg
-                                    class="playlist-drawer__remove-icon"
-                                    viewBox="0 0 24 24"
-                                    fill="none"
-                                    stroke="currentColor"
-                                    stroke-width="2"
-                                    stroke-linecap="round"
-                                >
-                                    <path d="M6 6l12 12M18 6l-12 12" />
-                                </svg>
-                            </button>
+                                    <button
+                                        v-if="downloadAction"
+                                        class="playlist-drawer__item-action playlist-drawer__item-download"
+                                        type="button"
+                                        :aria-label="downloadActionLabel[downloadAction]"
+                                        :title="downloadActionLabel[downloadAction]"
+                                        :disabled="downloadAction === 'queued' || downloadAction === 'downloading'"
+                                        :aria-busy="downloadAction === 'downloading'"
+                                        @click.stop="onDownloadAction(downloadAction, entry)"
+                                    >
+                                        <svg
+                                            :class="{
+                                                'playlist-drawer__download-spinner':
+                                                    downloadAction === 'downloading',
+                                            }"
+                                            viewBox="0 0 24 24"
+                                            fill="none"
+                                            stroke="currentColor"
+                                            stroke-width="2"
+                                            stroke-linecap="round"
+                                            stroke-linejoin="round"
+                                            aria-hidden="true"
+                                        >
+                                            <path
+                                                v-if="downloadAction === 'reveal'"
+                                                d="M3 18V6a1 1 0 0 1 1-1h5l2 2h8a1 1 0 0 1 1 1v2M3 18l3-8h15a1 1 0 0 1 1 1.4l-2.5 6.9a1 1 0 0 1-.9.7H4a1 1 0 0 1-1-1Z"
+                                            />
+                                            <path
+                                                v-else-if="downloadAction === 'downloading'"
+                                                d="M12 3a9 9 0 1 1-9 9"
+                                            />
+                                            <path
+                                                v-else-if="downloadAction === 'queued'"
+                                                d="M12 8v4l3 2m6-2a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z"
+                                            />
+                                            <path v-else d="M12 3v12m-4-4 4 4 4-4M4 16v4h16v-4" />
+                                        </svg>
+                                    </button>
+                                    <button
+                                        class="playlist-drawer__item-action playlist-drawer__remove"
+                                        type="button"
+                                        aria-label="Remove from playlist"
+                                        @click.stop="emit('remove', entry)"
+                                    >
+                                        <svg
+                                            class="playlist-drawer__remove-icon"
+                                            viewBox="0 0 24 24"
+                                            fill="none"
+                                            stroke="currentColor"
+                                            stroke-width="2"
+                                            stroke-linecap="round"
+                                        >
+                                            <path d="M6 6l12 12M18 6l-12 12" />
+                                        </svg>
+                                    </button>
+                                </div>
+                            </div>
                         </div>
                     </div>
                 </template>
@@ -1070,50 +1108,19 @@ watch(
 }
 
 .playlist-drawer__header {
-    padding: 16px 16px 10px 20px;
+    padding: 16px 12px 10px 20px;
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-}
-
-.playlist-drawer__header-main {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    min-width: 0;
+    gap: 6px 8px;
 }
 
 .playlist-drawer__header-text {
+    flex: 1 1 76px;
     min-width: 0;
 }
 
-.playlist-drawer__header--editing {
-    flex-wrap: wrap;
-}
-
-.playlist-drawer__header--editing .playlist-drawer__header-main {
-    flex: 1 0 126px;
-}
-
-.playlist-drawer__header--editing .playlist-drawer__header-text {
-    flex: 1;
-}
-
-.playlist-drawer__header--editing .playlist-drawer__actions {
-    margin-left: auto;
-}
-
 .playlist-drawer__back {
-    border: none;
-    background: rgba(255, 255, 255, 0.7);
-    color: inherit;
-    width: 36px;
-    height: 36px;
-    border-radius: 999px;
-    cursor: pointer;
-    display: grid;
-    place-items: center;
     flex-shrink: 0;
 }
 
@@ -1124,11 +1131,16 @@ watch(
 
 .playlist-drawer__actions {
     display: flex;
+    flex: none;
     align-items: center;
-    gap: 8px;
+    gap: 6px;
+    margin-inline-start: auto;
 }
 
+.playlist-drawer__back,
 .playlist-drawer__tool {
+    display: inline-grid;
+    place-items: center;
     border: 1px solid rgba(0, 0, 0, 0.12);
     background: rgba(255, 255, 255, 0.7);
     color: inherit;
@@ -1165,6 +1177,10 @@ watch(
     color: rgba(213, 46, 89, 0.95);
 }
 
+.playlist-drawer__tool--add:first-child {
+    margin-inline-start: 4px;
+}
+
 .playlist-drawer__item-download:disabled {
     cursor: default;
 }
@@ -1194,6 +1210,17 @@ watch(
     border: 1px solid rgba(192, 66, 66, 0.32);
     border-radius: 8px;
     background: rgba(192, 66, 66, 0.12);
+}
+
+.playlist-drawer__download-error--collection {
+    position: absolute;
+    inset-inline: 0;
+    bottom: 6px;
+    margin-bottom: 0;
+    box-sizing: border-box;
+    overflow: auto;
+    z-index: 4;
+    background: linear-gradient(rgba(192, 66, 66, 0.12), rgba(192, 66, 66, 0.12)), var(--ui-bg);
 }
 
 .playlist-drawer__download-error p {
@@ -1242,21 +1269,10 @@ watch(
 }
 
 .playlist-drawer__active-name {
-    margin-top: 2px;
-    font-size: 12px;
-    font-weight: 600;
-    opacity: 0.85;
-    max-width: 220px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-}
-
-.playlist-drawer__active-name--favorites {
     display: flex;
     align-items: center;
-    gap: 7px;
-    opacity: 1;
+    gap: 4px;
+    line-height: 18px;
 }
 
 .playlist-drawer__active-name-icon {
@@ -1270,6 +1286,9 @@ watch(
     margin-top: 4px;
     font-size: 12px;
     color: rgba(0, 0, 0, 0.6);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
 }
 
 .playlist-drawer__close {
@@ -1379,8 +1398,8 @@ watch(
 }
 
 .playlist-drawer__active-name-input {
-    width: 100%;
-    box-sizing: border-box;
+    font-family: inherit;
+    line-height: inherit;
 }
 
 .playlist-drawer__playlist-actions.playlist-drawer__playlist-actions--card {
@@ -1400,15 +1419,14 @@ watch(
     --played-ratio: 0%;
     border: 1px solid rgba(0, 0, 0, 0.1);
     border-radius: 12px;
-    padding: 10px 12px;
-    padding-right: 42px;
+    padding: 8px 12px 4px;
     text-align: left;
     background: rgba(255, 255, 255, 0.7);
     color: inherit;
     cursor: pointer;
     display: flex;
     flex-direction: column;
-    gap: 4px;
+    gap: 2px;
     min-width: 0;
     position: relative;
     overflow: hidden;
@@ -1416,10 +1434,6 @@ watch(
         transform 0.15s ease,
         box-shadow 0.15s ease,
         border-color 0.15s ease;
-}
-
-.playlist-drawer__item--downloadable {
-    padding-right: 76px;
 }
 
 .playlist-drawer__item::before {
@@ -1456,17 +1470,37 @@ watch(
 }
 
 .playlist-drawer__item-title,
-.playlist-drawer__item-sub {
+.playlist-drawer__item-footer {
     position: relative;
     z-index: 1;
 }
 
+.playlist-drawer__item-footer {
+    display: flex;
+    align-items: center;
+    min-width: 0;
+}
+
+.playlist-drawer__item-actions {
+    --item-action-size: 32px;
+    position: relative;
+    inset-inline-start: 6px;
+    display: flex;
+    flex: none;
+    gap: 2px;
+    width: 0;
+}
+
+.playlist-drawer__item-actions--downloading,
+.playlist-drawer__item:is(:hover, :focus-within) .playlist-drawer__item-actions {
+    width: auto;
+    margin-inline-start: 6px;
+}
+
 .playlist-drawer__item-action {
-    position: absolute;
-    top: 50%;
-    z-index: 1;
-    width: 32px;
-    height: 32px;
+    flex: none;
+    width: var(--item-action-size);
+    height: var(--item-action-size);
     border: none;
     background: transparent;
     color: inherit;
@@ -1477,20 +1511,10 @@ watch(
     place-items: center;
     opacity: 0;
     pointer-events: none;
-    transform: translateY(-50%);
     transition:
         color 0.2s ease,
         background-color 0.2s ease,
-        transform 0.2s ease,
-        opacity 0.3s ease;
-}
-
-.playlist-drawer__remove {
-    right: 6px;
-}
-
-.playlist-drawer__item-download {
-    right: 40px;
+        transform 0.2s ease;
 }
 
 .playlist-drawer__item:hover .playlist-drawer__item-action,
@@ -1501,6 +1525,11 @@ watch(
 }
 
 @media (hover: none) {
+    .playlist-drawer__item-actions--downloadable {
+        width: auto;
+        margin-inline-start: 6px;
+    }
+
     .playlist-drawer__item-download {
         opacity: 1;
         pointer-events: auto;
@@ -1508,7 +1537,6 @@ watch(
 }
 
 .playlist-drawer__item-action:focus-visible {
-    transform: translateY(-50%);
     outline: 2px solid var(--focus-color);
     outline-offset: -1px;
 }
@@ -1526,7 +1554,7 @@ watch(
 .playlist-drawer__remove:hover {
     background: rgba(0, 0, 0, 0.06);
     color: rgba(168, 35, 35, 0.95);
-    transform: translateY(calc(-50% - 1px));
+    transform: translateY(-1px);
 }
 
 .playlist-drawer__item-title {
@@ -1543,10 +1571,16 @@ watch(
     font-size: 11px;
     color: rgba(0, 0, 0, 0.55);
     display: block;
-    max-width: 100%;
+    flex: 1;
+    min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+}
+
+.playlist-drawer__item-download-status {
+    color: inherit;
+    font-variant-numeric: tabular-nums;
 }
 
 .playlist-drawer__empty {
@@ -1617,7 +1651,7 @@ watch(
 
     :root:not([data-theme]) .playlist-drawer__meta,
     :root:not([data-theme]) .playlist-drawer__playlist-meta,
-    :root:not([data-theme]) .playlist-drawer__item-sub,
+    :root:not([data-theme]) .playlist-drawer__item-sub:not(.playlist-drawer__item-download-status),
     :root:not([data-theme]) .playlist-drawer__empty-body {
         color: rgba(255, 255, 255, 0.65);
     }
@@ -1657,7 +1691,6 @@ watch(
     :root:not([data-theme]) .playlist-drawer__remove:hover {
         background: rgba(255, 255, 255, 0.1);
         color: rgba(255, 177, 177, 0.95);
-        transform: translateY(calc(-50% - 1px));
     }
 
     :root:not([data-theme]) .playlist-drawer__resize-grip {
@@ -1683,7 +1716,7 @@ watch(
 
 :root:is([data-theme="dark"], [data-theme="graphite"]) .playlist-drawer__meta,
 :root:is([data-theme="dark"], [data-theme="graphite"]) .playlist-drawer__playlist-meta,
-:root:is([data-theme="dark"], [data-theme="graphite"]) .playlist-drawer__item-sub,
+:root:is([data-theme="dark"], [data-theme="graphite"]) .playlist-drawer__item-sub:not(.playlist-drawer__item-download-status),
 :root:is([data-theme="dark"], [data-theme="graphite"]) .playlist-drawer__empty-body {
     color: rgba(255, 255, 255, 0.65);
 }
@@ -1731,7 +1764,6 @@ watch(
 :root:is([data-theme="dark"], [data-theme="graphite"]) .playlist-drawer__remove:hover {
     background: rgba(255, 255, 255, 0.1);
     color: rgba(255, 177, 177, 0.95);
-    transform: translateY(calc(-50% - 1px));
 }
 
 :root:is([data-theme="dark"], [data-theme="graphite"]) .playlist-drawer__resize-grip {

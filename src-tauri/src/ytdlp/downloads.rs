@@ -1,12 +1,15 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use tauri::AppHandle;
+use tauri::{ipc::Channel, AppHandle};
 
 #[cfg(desktop)]
 use desktop::{download, find_media_file, local_download_dir, storage_key, video_id};
 
 #[cfg(desktop)]
 mod process;
+mod progress;
+
+use progress::YoutubeDownloadProgress;
 
 #[cfg(desktop)]
 pub(crate) fn reclaim_staging_on_startup(app: &AppHandle) {
@@ -48,13 +51,17 @@ pub(crate) async fn get_youtube_downloads(
 }
 
 #[tauri::command]
-pub(crate) async fn download_youtube_video(app: AppHandle, url: String) -> Result<PathBuf, String> {
+pub(crate) async fn download_youtube_video(
+    app: AppHandle,
+    url: String,
+    on_progress: Channel<YoutubeDownloadProgress>,
+) -> Result<PathBuf, String> {
     #[cfg(desktop)]
-    return download(&app, &url).await;
+    return download(&app, &url, on_progress).await;
 
     #[cfg(not(desktop))]
     {
-        let _ = (app, url);
+        let _ = (app, url, on_progress);
         Err("YouTube downloads are available on desktop.".to_string())
     }
 }
@@ -74,7 +81,7 @@ mod desktop {
     use std::process::Command;
     use std::sync::LazyLock;
     use std::time::Duration;
-    use tauri::{AppHandle, Manager};
+    use tauri::{ipc::Channel, AppHandle, Manager};
     use tokio::sync::watch;
     use url::Url;
 
@@ -84,6 +91,7 @@ mod desktop {
     };
 
     use super::process::{download_file, DOWNLOAD_CANCELLED};
+    use super::progress::{enable_progress, YoutubeDownloadProgress};
 
     const STAGING_PREFIX: &str = "download-";
     const LEASE_FILE: &str = ".lease";
@@ -261,7 +269,11 @@ mod desktop {
         Ok(())
     }
 
-    pub(super) async fn download(app: &AppHandle, source: &str) -> Result<PathBuf, String> {
+    pub(super) async fn download(
+        app: &AppHandle,
+        source: &str,
+        on_progress: Channel<YoutubeDownloadProgress>,
+    ) -> Result<PathBuf, String> {
         let id = video_id(source).ok_or_else(|| "Expected a YouTube video URL.".to_string())?;
         let root = local_download_dir(app)?;
         let destination = root.join(storage_key(&id));
@@ -286,11 +298,12 @@ mod desktop {
             let mut command = Command::new(&binary);
             hide_windows_console(&mut command);
             command.current_dir(&staging.path).args([
-                "--ignore-config", "--no-playlist", "--no-progress", "--windows-filenames",
+                "--ignore-config", "--no-playlist", "--windows-filenames",
                 "--match-filters", "!is_live", "--socket-timeout", "30", "--retries", "3",
                 "--fragment-retries", "3", "--abort-on-unavailable-fragments",
                 "--format", &format, "--output", &output_template,
             ]);
+            enable_progress(&mut command);
             if let Some(ffmpeg) = &ffmpeg {
                 command.arg("--ffmpeg-location").arg(ffmpeg);
             } else {
@@ -303,7 +316,10 @@ mod desktop {
                 command.arg("--cookies-from-browser").arg(browser);
             }
             command.args(["--", &url]);
-            download_file(command, SHUTTING_DOWN.subscribe())
+            let progress = on_progress.clone();
+            download_file(command, SHUTTING_DOWN.subscribe(), move |event| {
+                let _ = progress.send(event);
+            })
         }).await.map_err(|error| {
             if error == DOWNLOAD_CANCELLED {
                 return error;
@@ -424,7 +440,7 @@ mod desktop {
             assert!(!cancelled_path.exists());
 
             // Simulate the OS releasing the lease without running the cleanup destructor.
-            drop(interrupted.lease.take());
+            interrupted.lease.take().unwrap().unlock().unwrap();
             let abandoned = abandoned_staging(&partial).unwrap();
             assert_eq!(abandoned, [interrupted.path.clone()]);
             for path in abandoned {
@@ -433,6 +449,33 @@ mod desktop {
             assert!(live.path.exists());
             assert!(legacy.exists());
             assert!(!interrupted.path.exists());
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn forwards_progress_while_the_process_is_running_and_preserves_diagnostics() {
+            let root = temporary_root();
+            let staging = StagingDirectory::create(&root.path).unwrap();
+            let mut command = Command::new("/bin/sh");
+            command.current_dir(&staging.path).args(["-c", concat!(
+                "printf '%s\\n' 'Not a progress line' ",
+                r#"'__SOIA_YTDLP_PROGRESS__ {"type":"download","status":"downloading","downloadedBytes":512}'"#,
+                "; printf '%s\\n' 'Downloader diagnostic' >&2; ",
+                "until test -f finished; do sleep 0.05; done; exit 3",
+            )]);
+            let (_shutdown, signal) = watch::channel(false);
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let task = tokio::spawn(download_file(command, signal, move |progress| {
+                let _ = tx.send(progress);
+            }));
+
+            let progress = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap();
+            assert!(matches!(progress, Some(YoutubeDownloadProgress::Downloading { downloaded_bytes: Some(512), .. })));
+            assert!(!task.is_finished());
+            fs::write(staging.path.join("finished"), []).unwrap();
+            let output = tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap().unwrap();
+            assert_eq!(output.status.code(), Some(3));
+            assert_eq!(output.stderr, b"Downloader diagnostic\n");
         }
 
         #[cfg(unix)]
@@ -446,7 +489,7 @@ mod desktop {
             command.current_dir(&staging.path)
                 .args(["-c", "(sleep 2; touch survived) & touch ready; wait"]);
             let (shutdown, signal) = watch::channel(false);
-            let download = tokio::spawn(download_file(command, signal));
+            let download = tokio::spawn(download_file(command, signal, |_| {}));
             tokio::time::timeout(Duration::from_secs(5), async {
                 while !ready.exists() {
                     tokio::time::sleep(Duration::from_millis(10)).await;

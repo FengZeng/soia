@@ -13,11 +13,6 @@
     gap: 8px;
 }
 
-:root[data-platform="android"] .playlist-drawer__header-main,
-:root[data-platform="android"] .playlist-drawer__actions {
-    gap: 6px;
-}
-
 :root[data-platform="android"] .playlist-drawer__back,
 :root[data-platform="android"] .playlist-drawer__tool {
     width: 44px;
@@ -34,7 +29,6 @@
     font-size: 13px;
 }
 
-:root[data-platform="android"] .playlist-drawer__active-name,
 :root[data-platform="android"] .playlist-drawer__meta {
     font-size: 10px;
 }
@@ -59,6 +53,7 @@
 }
 
 :root[data-platform="android"] .playlist-drawer__playlist-name,
+:root[data-platform="android"] .playlist-drawer__active-name-input,
 :root[data-platform="android"] .playlist-drawer__item-title {
     font-size: 11px;
 }

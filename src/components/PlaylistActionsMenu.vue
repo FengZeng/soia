@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
 import type { PlaylistDownloadMenu } from "../composables/usePlaylistDownloads";
+import { formatYoutubeDownloadProgress } from "../utils/youtubeDownloadProgress";
 
 const props = defineProps<{
     open: boolean;
@@ -37,6 +38,13 @@ const downloadLabel = computed(() => {
         case "download":
             return "Download playlist";
     }
+});
+
+const currentDownloadLabel = computed(() => {
+    const download = props.download;
+    return download?.state === "downloading" && download.currentVideo
+        ? formatYoutubeDownloadProgress(download.currentVideo)
+        : "";
 });
 
 const canDownload = computed(() =>
@@ -84,7 +92,10 @@ const onClear = () => {
         <div
             v-if="props.open"
             class="playlist-drawer__playlist-menu"
-            :class="{ 'playlist-drawer__playlist-menu--above': props.placement?.above }"
+            :class="{
+                'playlist-drawer__playlist-menu--above': props.placement?.above,
+                'playlist-drawer__playlist-menu--downloadable': props.download,
+            }"
             :style="{ maxHeight: props.placement && `${props.placement.maxHeight}px` }"
             @click.stop
         >
@@ -98,12 +109,17 @@ const onClear = () => {
             </button>
             <button
                 v-if="!props.isFavorites && props.download"
-                class="playlist-drawer__playlist-menu-item"
+                class="playlist-drawer__playlist-menu-item playlist-drawer__playlist-menu-download"
                 type="button"
                 :aria-disabled="!canDownload"
                 @click="canDownload && emit('download')"
             >
-                <span aria-live="polite">{{ downloadLabel }}</span>
+                <span aria-live="polite" :title="downloadLabel">{{ downloadLabel }}</span>
+                <span
+                    v-if="currentDownloadLabel"
+                    class="playlist-drawer__playlist-menu-download-progress"
+                    :title="currentDownloadLabel"
+                >{{ currentDownloadLabel }}</span>
             </button>
             <button
                 class="playlist-drawer__playlist-menu-item playlist-drawer__playlist-menu-item--danger"
@@ -180,6 +196,10 @@ const onClear = () => {
     bottom: calc(100% + 6px);
 }
 
+.playlist-drawer__playlist-menu--downloadable {
+    width: min(216px, calc(86vw - 48px));
+}
+
 .playlist-drawer__playlist-menu-item {
     width: 100%;
     border: none;
@@ -200,6 +220,28 @@ const onClear = () => {
 .playlist-drawer__playlist-menu-item:is(:disabled, [aria-disabled="true"]) {
     opacity: 0.7;
     cursor: default;
+}
+
+/* Keep Clear and Delete in place throughout the download, including completion. */
+.playlist-drawer__playlist-menu-download {
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 2px;
+    height: 40px;
+    padding-block: 0;
+    font-variant-numeric: tabular-nums;
+}
+
+.playlist-drawer__playlist-menu-download > span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.playlist-drawer__playlist-menu-download-progress {
+    font-size: 11px;
+    font-weight: 400;
 }
 
 .playlist-drawer__playlist-menu-item--danger {

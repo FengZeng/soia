@@ -395,6 +395,7 @@ const {
 } = usePlaylistDrawerUi();
 const {
     downloadActions,
+    downloadProgress,
     downloadError,
     getPlaylistDownloadMenu,
     preparePlaylistDownload,
@@ -686,6 +687,7 @@ useAppStartupBindings({
             :is-loop-one="isLoopOne"
             :get-playlist-download-menu="getPlaylistDownloadMenu"
             :download-actions="downloadActions"
+            :download-progress="downloadProgress"
             :download-error="downloadError"
             @retry="playlistState.loadFromCore"
             @close="closePlaylist"

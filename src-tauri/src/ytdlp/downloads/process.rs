@@ -4,6 +4,8 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Child;
 use tokio::sync::watch;
 
+use super::progress::{read_progress, YoutubeDownloadProgress};
+
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(4 * 60 * 60);
 const STOP_TIMEOUT: Duration = Duration::from_secs(2);
 pub(super) const DOWNLOAD_CANCELLED: &str = "The YouTube download was cancelled.";
@@ -11,23 +13,25 @@ pub(super) const DOWNLOAD_CANCELLED: &str = "The YouTube download was cancelled.
 pub(super) async fn download_file(
     mut command: Command,
     mut shutting_down: watch::Receiver<bool>,
+    on_progress: impl FnMut(YoutubeDownloadProgress),
 ) -> Result<Output, String> {
     if *shutting_down.borrow() {
         return Err(DOWNLOAD_CANCELLED.to_string());
     }
-    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut command = tokio::process::Command::from(command);
     command.kill_on_drop(true);
     #[cfg(unix)]
     command.process_group(0);
     let mut child = command.spawn().map_err(|error| format!("yt-dlp failed to start: {error}"))?;
     let mut process_tree = ProcessTree::new(&child);
+    let stdout = child.stdout.take().expect("yt-dlp stdout was piped");
     let mut stderr = child.stderr.take().expect("yt-dlp stderr was piped");
     let mut error_output = Vec::new();
     let collect_output = async {
-        // Drain the pipe before reaping the child, so its process ID remains reserved while
+        // Drain both pipes before reaping the child, so its process ID remains reserved while
         // descendants might still be writing to stderr.
-        stderr.read_to_end(&mut error_output).await?;
+        tokio::try_join!(read_progress(stdout, on_progress), stderr.read_to_end(&mut error_output))?;
         let status = child.wait().await?;
         Ok::<_, std::io::Error>(Output { status, stdout: Vec::new(), stderr: error_output })
     };
