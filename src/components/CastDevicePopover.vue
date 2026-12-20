@@ -58,15 +58,7 @@ const deviceCapabilityHint = (device: CastDeviceDto) => {
     if (!device.capabilities.volume) unavailable.push("volume");
     return unavailable.length ? `No ${unavailable.join(" or ")}` : "Playback controls ready";
 };
-const isCurrentDevice = (device: CastDeviceDto) => {
-    const active = casting.snapshot.value.device;
-    return Boolean(
-        casting.isActive.value &&
-        active &&
-        active.id === device.id &&
-        active.protocol === device.protocol,
-    );
-};
+const { isCurrentDevice } = casting;
 
 const closeOnOutsidePointer = (event: PointerEvent) => {
     const target = event.target as Node | null;
@@ -125,7 +117,7 @@ onUnmounted(() => {
                     class="cast-popover__scan"
                     type="button"
                     :disabled="casting.isDiscovering.value"
-                    @click="casting.discover"
+                    @click="casting.discover()"
                 >
                     {{ casting.isDiscovering.value ? "Scanning…" : "Scan" }}
                 </button>
@@ -133,7 +125,7 @@ onUnmounted(() => {
 
             <div v-if="hasError" class="cast-popover__error">
                 {{ errorMessage }}
-                <button type="button" @click="casting.discover">Retry</button>
+                <button type="button" @click="casting.discover()">Retry</button>
             </div>
 
             <div v-if="casting.isActive.value" class="cast-popover__active">
@@ -161,8 +153,9 @@ onUnmounted(() => {
                 <li v-for="device in casting.devices.value" :key="`${device.protocol}:${device.id}`">
                     <button
                         type="button"
-                        :disabled="!props.isFileLoaded || casting.isConnecting.value"
-                        @click="casting.connect(device.id)"
+                        :aria-current="isCurrentDevice(device) ? 'true' : undefined"
+                        :disabled="!props.isFileLoaded || casting.isConnecting.value || isCurrentDevice(device)"
+                        @click="casting.connect(device)"
                     >
                         <span class="cast-popover__device-icon" :class="{ 'cast-popover__device-icon--active': isCurrentDevice(device) }" aria-hidden="true">
                             <svg v-if="!isCurrentDevice(device)" viewBox="0 -960 960 960"><path d="M320-120v-80H160q-33 0-56.5-23.5T80-280v-480q0-33 23.5-56.5T160-840h640q33 0 56.5 23.5T880-760v480q0 33-23.5 56.5T800-200H640v80H320ZM160-280h640v-480H160v480Zm0 0v-480 480Z" /></svg>
@@ -170,7 +163,7 @@ onUnmounted(() => {
                         </span>
                         <span class="cast-popover__device-copy">
                             <span class="cast-popover__device-name">{{ device.name }}</span>
-                            <span class="cast-popover__device-capabilities">{{ deviceCapabilityHint(device) }}</span>
+                            <span class="cast-popover__device-capabilities">{{ isCurrentDevice(device) ? "Current device" : deviceCapabilityHint(device) }}</span>
                         </span>
                         <span class="cast-popover__device-meta">
                             <span class="cast-popover__device-protocol">{{ device.protocol === "dlna" ? "DLNA" : "Chromecast" }}</span>
@@ -208,6 +201,8 @@ onUnmounted(() => {
 .cast-popover__devices button:hover:not(:disabled) { background: rgba(255,255,255,.12); }
 .cast-popover__devices button:hover:not(:disabled) { transform: translateX(2px); }
 .cast-popover__devices button:disabled { cursor: not-allowed; opacity: .45; }
+.cast-popover__devices button[aria-current="true"] { cursor: default; opacity: 1; }
+.cast-popover__devices button[aria-current="true"] .cast-popover__device-capabilities { color: #a9c4ff; }
 .cast-popover__device-icon { display: grid; width: 32px; height: 32px; flex: none; place-items: center; border: 1px solid rgba(255,255,255,.2); border-radius: 9px; background: rgba(255,255,255,.08); color: rgba(255,255,255,.72); }
 .cast-popover__device-icon--active { border-color: rgba(143,179,255,.65); background: rgba(143,179,255,.16); color: #a9c4ff; }
 .cast-popover__device-icon svg { width: 18px; height: 18px; fill: currentColor; }
@@ -238,6 +233,7 @@ onUnmounted(() => {
 :global(:root[data-theme="light"]) .cast-popover__active button:hover,
 :global(:root[data-theme="light"]) .cast-popover__error button:hover { background: rgba(30,46,63,.14); color: #263545; }
 :global(:root[data-theme="light"]) .cast-popover__devices button:hover:not(:disabled) { background: rgba(30,46,63,.08); }
+:global(:root[data-theme="light"]) .cast-popover__devices button[aria-current="true"] .cast-popover__device-capabilities { color: #2f65c9; }
 :global(:root[data-theme="light"]) .cast-popover__section-label { color: rgba(38,53,69,.48); }
 :global(:root[data-theme="light"]) .cast-popover__device-icon { border-color: rgba(38,53,69,.2); background: rgba(38,53,69,.07); color: rgba(38,53,69,.7); }
 :global(:root[data-theme="light"]) .cast-popover__device-icon--active { border-color: rgba(47,101,201,.45); background: rgba(47,101,201,.1); color: #2f65c9; }

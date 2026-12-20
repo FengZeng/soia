@@ -27,6 +27,7 @@ type TracksApi = {
 };
 
 type HistoryApi = {
+    isCastOutput: Readonly<Ref<boolean>>;
     recordStop: (
         path: string,
         position: number,
@@ -836,6 +837,7 @@ export const usePlaybackFlow = ({
     };
 
     const onStopPlayback = async () => {
+        const wasCasting = history.isCastOutput.value;
         const { url, title, isLivePlayback } = player.state.media;
         const { currentTime, duration } = player.state.playback;
         rememberCancelledSources(url, currentLoadGeneration);
@@ -854,10 +856,13 @@ export const usePlaybackFlow = ({
         finishLoading();
         nowPlaying.clearNowPlaying();
         await player.stopPlayback();
-        void history.recordStop(url, currentTime, duration, title, isLivePlayback).catch((error) => {
-            console.warn("Failed to save playback history on stop", error);
-        });
         if (!isCurrentStop()) return false;
+        // Stopping a receiver refreshes and saves its final position in Core.
+        if (!wasCasting) {
+            void history.recordStop(url, currentTime, duration, title, isLivePlayback).catch((error) => {
+                console.warn("Failed to save playback history on stop", error);
+            });
+        }
 
         if (restoreWindowAfterStop) {
             try {

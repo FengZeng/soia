@@ -116,6 +116,8 @@ pub struct ManualWindowState {
     #[serde(default)]
     pub y: Option<i32>,
     #[serde(default)]
+    pub scale_factor: Option<f64>,
+    #[serde(default)]
     pub is_maximized: Option<bool>,
 }
 
@@ -688,6 +690,26 @@ mod tests {
             Ok(())
         }).unwrap();
         assert!(cache.as_ref().unwrap().playlists.is_none());
+    }
+
+    #[test]
+    fn window_scale_factor_is_optional_and_survives_ui_state_merges() {
+        let legacy: UiState = serde_json::from_value(serde_json::json!({
+            "windowState": { "x": -960, "y": 120 }
+        })).unwrap();
+        assert_eq!(legacy.window_state.unwrap().scale_factor, None);
+
+        let state: UiState = serde_json::from_value(serde_json::json!({
+            "windowState": { "x": -1440, "y": 180, "scaleFactor": 1.5 }
+        })).unwrap();
+        let patch: UiState = serde_json::from_value(serde_json::json!({
+            "activePanel": "network"
+        })).unwrap();
+        let saved = serde_json::to_value(state.merge(patch)).unwrap();
+        assert_eq!(saved["activePanel"], "network");
+        assert_eq!(saved["windowState"]["x"], -1440);
+        assert_eq!(saved["windowState"]["y"], 180);
+        assert_eq!(saved["windowState"]["scaleFactor"], 1.5);
     }
 
     #[test]

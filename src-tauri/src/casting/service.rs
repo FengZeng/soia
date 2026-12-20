@@ -34,6 +34,7 @@ pub(crate) struct CastingService {
     adapters: Vec<Arc<dyn CastProtocolAdapter>>,
     state: Mutex<CastingState>,
     snapshot_sender: watch::Sender<CastSnapshotDto>,
+    discovery: AsyncMutex<()>,
     receiver_operations: AsyncMutex<ReceiverOperations>,
     playback_control_revision: AtomicU64,
     pending_playback_controls: AtomicUsize,
@@ -48,6 +49,7 @@ impl CastingService {
             adapters,
             state: Mutex::new(CastingState::default()),
             snapshot_sender,
+            discovery: AsyncMutex::new(()),
             receiver_operations: AsyncMutex::new(ReceiverOperations::default()),
             playback_control_revision: AtomicU64::new(0),
             pending_playback_controls: AtomicUsize::new(0),
@@ -61,8 +63,8 @@ impl CastingService {
     }
 
     pub(crate) fn current_snapshot_with_position(&self) -> (CastSnapshotDto, Option<f64>) {
-        let (snapshot, status) = self.current_receiver_sample();
-        (snapshot, status.and_then(|status| status.position))
+        let state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        (state.snapshot(), state.active.as_ref().and_then(|active| active.progress.position))
     }
 
     pub(crate) fn current_receiver_sample(&self) -> (CastSnapshotDto, Option<CastReceiverStatus>) {
@@ -148,19 +150,27 @@ impl CastingService {
         (!self.disconnect_pending()).then_some(revision)
     }
 
+    #[cfg(test)]
     pub(crate) async fn discover(&self) -> Result<Vec<CastDeviceDto>, CastErrorDto> {
-        let has_active_session = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .active
-            .is_some();
-        if !has_active_session {
-            self.publish(|state| {
-                state.phase = CastPhaseDto::Discovering;
-                state.last_error = None;
-            });
-        }
+        self.discover_devices(false).await
+    }
+
+    pub(crate) async fn discover_devices(&self, background: bool) -> Result<Vec<CastDeviceDto>, CastErrorDto> {
+        // Keep the adapters' discovery caches and the device list in the same
+        // scan order. Receiver controls remain independent of discovery I/O.
+        let requested_revision = self.current_snapshot().revision;
+        let _scan = self.discovery.lock().await;
+        self.publish_discovery(|state| {
+            // Opening the menu refreshes devices, but does not acknowledge a session error.
+            let preserve_error = background && state.last_error.as_ref()
+                .is_some_and(|error| error.code != CastErrorCodeDto::DiscoveryFailed);
+            if state.active.is_some() || state.revision != requested_revision || preserve_error {
+                return false;
+            }
+            state.phase = CastPhaseDto::Discovering;
+            state.last_error = None;
+            true
+        });
 
         let results = join_all(self.adapters.iter().map(|adapter| adapter.discover())).await;
         let mut devices = Vec::new();
@@ -180,18 +190,26 @@ impl CastingService {
         });
         devices.dedup_by(|left, right| left.protocol == right.protocol && left.id == right.id);
         let result = devices.clone();
-        self.publish(|state| {
+        let mut scan_error = None;
+        self.publish_discovery(|state| {
             state.devices = devices;
-            if state.active.is_none() {
-                state.phase = first_error
-                    .as_ref()
-                    .map(|_| CastPhaseDto::Error)
-                    .unwrap_or(CastPhaseDto::Idle);
-                state.last_error = first_error;
+            // Only finish a discovery phase we still own. A command may have
+            // failed and released the session while the scan was in flight.
+            if state.phase != CastPhaseDto::Discovering {
+                return false;
             }
+            state.phase = first_error
+                .as_ref()
+                .map(|_| CastPhaseDto::Error)
+                .unwrap_or(CastPhaseDto::Idle);
+            state.last_error = first_error;
+            // The client displays a rejected scan ahead of snapshot errors.
+            // Only surface the failure if this scan still owns the phase.
+            scan_error = state.last_error.clone();
+            true
         });
         if result.is_empty() {
-            if let Some(error) = self.current_snapshot().last_error {
+            if let Some(error) = scan_error {
                 return Err(error);
             }
         }
@@ -260,7 +278,9 @@ impl CastingService {
         if !self.publish_if_current(&old_session_id, |state, active| {
             state.phase = status.phase.clone();
             active.session_id = new_session_id.clone();
-            active.status = status.clone();
+            active.progress = Default::default();
+            active.progress.observe(&status, None);
+            active.status = status;
             active.media_title = media.title.clone();
         }) {
             crate::media_gateway::revoke_cast_media_session(&new_session_id);
@@ -344,7 +364,7 @@ impl CastingService {
         ) {
             self.playback_control_revision.fetch_add(1, Ordering::AcqRel);
         }
-        let status = match adapter.command(&adapter_session, command).await {
+        let status = match adapter.command(&adapter_session, command.clone()).await {
             Ok(status) => status,
             Err(error) => {
                 let failure = self.fail_session(&session_id, error);
@@ -352,7 +372,7 @@ impl CastingService {
                 return Err(failure);
             }
         };
-        if !self.apply_status(&session_id, status) {
+        if !self.apply_control_status(&session_id, status, Some(command)) {
             return Err(stale_session_error(&device_id));
         }
         Ok(self.current_snapshot())
@@ -531,6 +551,7 @@ impl CastingService {
             adapter,
             adapter_session: None,
             media_title: None,
+            progress: Default::default(),
             status: empty_status(CastPhaseDto::Connecting),
         });
         state.phase = CastPhaseDto::Connecting;
@@ -552,17 +573,33 @@ impl CastingService {
     }
 
     fn apply_status(&self, session_id: &str, status: CastReceiverStatus) -> bool {
+        self.apply_control_status(session_id, status, None)
+    }
+
+    fn apply_control_status(
+        &self,
+        session_id: &str,
+        status: CastReceiverStatus,
+        command: Option<CastProtocolCommand>,
+    ) -> bool {
         self.publish_if_current(session_id, |state, active| {
             state.phase = status.phase.clone();
+            active.progress.observe(&status, command);
             active.status = status;
         })
     }
 
     fn fail_session(&self, session_id: &str, failure: CastErrorDto) -> CastErrorDto {
-        if self.publish_if_current(session_id, |state, _| {
+        let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.active.as_ref().is_some_and(|active| active.session_id == session_id) {
+            // The caller closes the adapter. A failed session must no longer
+            // advertise an active ID or accept late status replies.
+            state.active = None;
             state.phase = CastPhaseDto::Error;
             state.last_error = Some(failure.clone());
-        }) {
+            state.revision = state.revision.saturating_add(1);
+            self.snapshot_sender.send_replace(state.snapshot());
+            drop(state);
             crate::media_gateway::revoke_cast_media_session(session_id);
         }
         failure
@@ -588,9 +625,11 @@ impl CastingService {
         true
     }
 
-    fn publish(&self, update: impl FnOnce(&mut CastingState)) {
+    fn publish_discovery(&self, update: impl FnOnce(&mut CastingState) -> bool) {
         let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        update(&mut state);
+        if !update(&mut state) {
+            return;
+        }
         state.revision = state.revision.saturating_add(1);
         self.snapshot_sender.send_replace(state.snapshot());
     }
@@ -668,6 +707,7 @@ mod tests {
         fail_commands: bool,
         fail_status: bool,
         load_veto: Mutex<Option<CastReceiverStatus>>,
+        deferred_discovery: Mutex<Option<oneshot::Receiver<Result<Vec<CastDeviceDto>, CastErrorDto>>>>,
         deferred_load_confirmation: Mutex<Option<DeferredResponse>>,
         deferred_command: Mutex<Option<DeferredResponse>>,
         deferred_status: Mutex<Option<DeferredResponse>>,
@@ -729,7 +769,13 @@ mod tests {
         fn protocol(&self) -> soia_protocol::CastProtocolDto { CastProtocolDto::Dlna }
 
         fn discover<'a>(&'a self) -> BoxFuture<'a, Result<Vec<CastDeviceDto>, CastErrorDto>> {
-            Box::pin(async { Ok(vec![device("device-a"), device("device-b")]) })
+            Box::pin(async move {
+                let deferred = self.deferred_discovery.lock().unwrap().take();
+                if let Some(response) = deferred {
+                    return response.await.unwrap();
+                }
+                Ok(vec![device("device-a"), device("device-b")])
+            })
         }
 
         fn connect<'a>(
@@ -860,6 +906,117 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn isolated_clock_resets_and_invalid_samples_do_not_rewind_resume_or_hide_eof_evidence() {
+        let service = CastingService::new(vec![Arc::new(FakeAdapter::default())]);
+        service.discover().await.unwrap();
+        let session = service.connect_and_load("device-a", media()).await.unwrap().session_id.unwrap();
+        let sample = |phase, position| CastReceiverStatus {
+            duration: Some(686.0), ..receiver_status(phase, position)
+        };
+        assert!(service.apply_status(&session, sample(CastPhaseDto::Playing, 461.0)));
+        for invalid in [
+            sample(CastPhaseDto::Playing, 7.0),
+            sample(CastPhaseDto::Stopped, 7.0),
+            sample(CastPhaseDto::Stopped, 0.0),
+            sample(CastPhaseDto::Buffering, 0.0),
+            sample(CastPhaseDto::Playing, f64::NAN),
+            sample(CastPhaseDto::Playing, -1.0),
+            sample(CastPhaseDto::Playing, 900.0),
+            CastReceiverStatus { media_replaced: true, ..receiver_status(CastPhaseDto::Stopped, 20.0) },
+            CastReceiverStatus { dlna_media_status: crate::casting::DlnaMediaStatus::TransportError,
+                ..sample(CastPhaseDto::Playing, 520.0) },
+            empty_status(CastPhaseDto::Paused),
+        ] {
+            assert!(service.apply_status(&session, invalid));
+            let (snapshot, position) = service.current_snapshot_with_position();
+            assert_eq!(position, Some(461.0));
+            assert_eq!((snapshot.position, snapshot.duration), (461.0, 686.0));
+        }
+        assert!(service.apply_status(&session, sample(CastPhaseDto::Playing, 7.0)));
+        let (_, raw) = service.current_receiver_sample();
+        assert_eq!(raw.unwrap().position, Some(7.0));
+        assert_eq!(service.current_snapshot().position, 461.0);
+        assert!(service.apply_status(&session, sample(CastPhaseDto::Playing, 462.0)));
+        assert_eq!(service.current_snapshot().position, 462.0);
+        for position in [0.0, 0.0, 7.0] {
+            assert!(service.apply_status(&session, sample(CastPhaseDto::Playing, position)));
+            assert_eq!(service.current_snapshot().position, 462.0);
+        }
+        assert!(service.apply_status(&session, sample(CastPhaseDto::Playing, 8.0)));
+        assert_eq!(service.current_snapshot().position, 8.0);
+    }
+
+    #[tokio::test]
+    async fn explicit_seek_can_rewind_immediately_or_after_a_positionless_confirmation() {
+        let service = CastingService::new(vec![Arc::new(FakeAdapter::default())]);
+        service.discover().await.unwrap();
+        let session = service.connect_and_load("device-a", media()).await.unwrap().session_id.unwrap();
+        service.apply_status(&session, receiver_status(CastPhaseDto::Playing, 52.0));
+        let snapshot = service.command(CastProtocolCommand::SeekRelative { seconds: -34.0 }).await.unwrap();
+        assert_eq!(snapshot.position, 18.0);
+        service.apply_control_status(&session, empty_status(CastPhaseDto::Paused),
+            Some(CastProtocolCommand::SeekAbsolute { position: 0.0 }));
+        assert_eq!(service.current_snapshot().position, 18.0);
+        service.apply_status(&session, receiver_status(CastPhaseDto::Paused, 0.0));
+        assert_eq!(service.current_snapshot_with_position().1, Some(0.0));
+        service.apply_status(&session, receiver_status(CastPhaseDto::Stopped, 0.0));
+        assert_eq!(service.current_snapshot_with_position().1, Some(0.0));
+    }
+
+    #[tokio::test]
+    async fn seek_to_zero_waits_for_a_stable_clock_through_buffering_and_missing_positions() {
+        let service = CastingService::new(vec![Arc::new(FakeAdapter::default())]);
+        service.discover().await.unwrap();
+        let session = service.connect_and_load("device-a", media()).await.unwrap().session_id.unwrap();
+        let sample = |phase, position| CastReceiverStatus {
+            duration: Some(686.0), ..receiver_status(phase, position)
+        };
+        service.apply_status(&session, sample(CastPhaseDto::Paused, 461.0));
+        service.apply_control_status(&session, sample(CastPhaseDto::Buffering, 0.0),
+            Some(CastProtocolCommand::SeekAbsolute { position: 0.0 }));
+        for transient in [
+            empty_status(CastPhaseDto::Buffering),
+            empty_status(CastPhaseDto::Paused),
+            sample(CastPhaseDto::Paused, 461.0),
+            sample(CastPhaseDto::Stopped, 0.0),
+            sample(CastPhaseDto::Buffering, 0.0),
+        ] {
+            service.apply_status(&session, transient);
+            assert_eq!(service.current_snapshot_with_position().1, Some(461.0));
+        }
+        assert_eq!(service.current_receiver_sample().1.unwrap().position, Some(0.0));
+        service.apply_status(&session, sample(CastPhaseDto::Paused, 0.0));
+        assert_eq!(service.current_snapshot_with_position().1, Some(0.0));
+        // Consumed confirmation must not authorize a later unrelated reset.
+        service.apply_status(&session, sample(CastPhaseDto::Playing, 30.0));
+        service.apply_status(&session, sample(CastPhaseDto::Paused, 0.0));
+        assert_eq!(service.current_snapshot_with_position().1, Some(30.0));
+    }
+
+    #[tokio::test]
+    async fn a_new_seek_or_expiry_cancels_an_unconfirmed_rewind() {
+        let service = CastingService::new(vec![Arc::new(FakeAdapter::default())]);
+        service.discover().await.unwrap();
+        let session = service.connect_and_load("device-a", media()).await.unwrap().session_id.unwrap();
+        let start = std::time::Instant::now();
+        let at = |seconds, position| CastReceiverStatus {
+            observed_at: Some(start + Duration::from_secs(seconds)),
+            ..receiver_status(CastPhaseDto::Paused, position)
+        };
+        service.apply_control_status(&session, at(0, 12.0), Some(CastProtocolCommand::SeekAbsolute { position: 0.0 }));
+        service.apply_control_status(&session, at(1, 12.0), Some(CastProtocolCommand::SeekAbsolute { position: 5.0 }));
+        service.apply_status(&session, at(2, 0.0));
+        assert_eq!(service.current_snapshot().position, 12.0);
+        service.apply_status(&session, at(3, 5.0));
+        assert_eq!(service.current_snapshot().position, 5.0);
+        service.apply_control_status(&session, at(4, 5.0), Some(CastProtocolCommand::SeekRelative { seconds: -5.0 }));
+        for seconds in [24, 25] {
+            service.apply_status(&session, at(seconds, 0.0));
+            assert_eq!(service.current_snapshot_with_position().1, Some(5.0));
+        }
+    }
+
+    #[tokio::test]
     async fn rollback_retires_the_cast_through_the_adapters_load_cleanup() {
         let adapter = Arc::new(FakeAdapter::default());
         let service = CastingService::new(vec![adapter.clone()]);
@@ -880,6 +1037,7 @@ mod tests {
         service.discover().await.unwrap();
         let first = service.connect_and_load("device-a", media()).await.unwrap();
         let first_session_id = first.session_id.clone().unwrap();
+        service.apply_status(&first_session_id, receiver_status(CastPhaseDto::Playing, 54.0));
 
         let second = service
             .reload_active_with(CastLoadGuard::UNGUARDED, |session_id, _| {
@@ -892,6 +1050,8 @@ mod tests {
             .unwrap();
 
         assert_ne!(second.session_id.as_deref(), Some(first_session_id.as_str()));
+        assert_eq!(second.position, 12.0);
+        assert_eq!(service.current_snapshot_with_position().1, Some(12.0));
         assert_eq!(second.device.as_ref().map(|device| device.id.as_str()), Some("device-a"));
         assert!(second.media_title.as_deref().is_some_and(|title| title.starts_with("next-")));
         assert_eq!(adapter.disconnects.load(Ordering::Relaxed), 0);
@@ -982,6 +1142,66 @@ mod tests {
         assert!(service.command(CastProtocolCommand::Pause).await.is_err());
         assert_eq!(adapter.disconnects.load(Ordering::Relaxed), 1);
         assert_eq!(service.current_snapshot().phase, CastPhaseDto::Error);
+        assert!(service.current_snapshot().session_id.is_none());
+    }
+
+    #[tokio::test]
+    async fn delayed_discovery_updates_devices_but_keeps_a_more_recent_control_error() {
+        for initially_casting in [true, false] {
+            let adapter = Arc::new(FakeAdapter { fail_commands: true, ..Default::default() });
+            let service = CastingService::new(vec![adapter.clone()]);
+            service.discover().await.unwrap();
+            if initially_casting {
+                service.connect_and_load("device-a", media()).await.unwrap();
+            }
+            let (finish_scan, response) = oneshot::channel();
+            *adapter.deferred_discovery.lock().unwrap() = Some(response);
+            let mut scan = Box::pin(service.discover());
+            assert!(futures_util::poll!(&mut scan).is_pending());
+            let mut queued_scan = Box::pin(service.discover());
+            assert!(futures_util::poll!(&mut queued_scan).is_pending());
+            if !initially_casting {
+                service.connect_and_load("device-a", media()).await.unwrap();
+            }
+            let failure = service.command(CastProtocolCommand::Pause).await.unwrap_err();
+            let result = if initially_casting {
+                Ok(vec![])
+            } else {
+                Err(error(CastErrorCodeDto::DiscoveryFailed, "delayed scan failure", None))
+            };
+            finish_scan.send(result).unwrap();
+            assert!(scan.await.unwrap().is_empty());
+            assert!(service.devices().is_empty());
+            assert_eq!(service.current_snapshot().last_error.as_ref(), Some(&failure));
+            assert_eq!(queued_scan.await.unwrap().len(), 2);
+            let snapshot = service.current_snapshot();
+            assert_eq!(snapshot.phase, CastPhaseDto::Error);
+            assert_eq!(snapshot.last_error, Some(failure));
+            assert!(snapshot.session_id.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn opening_the_menu_refreshes_devices_without_acknowledging_a_session_error() {
+        let adapter = Arc::new(FakeAdapter { fail_commands: true, ..Default::default() });
+        let service = CastingService::new(vec![adapter.clone()]);
+        service.discover().await.unwrap();
+        service.connect_and_load("device-a", media()).await.unwrap();
+        let failure = service.command(CastProtocolCommand::Pause).await.unwrap_err();
+        let revision = service.current_snapshot().revision;
+        let (finish_scan, response) = oneshot::channel();
+        *adapter.deferred_discovery.lock().unwrap() = Some(response);
+        let mut scan = Box::pin(service.discover_devices(true));
+        assert!(futures_util::poll!(&mut scan).is_pending());
+        assert_eq!(service.current_snapshot().last_error.as_ref(), Some(&failure));
+        finish_scan.send(Ok(vec![device("device-c")])).unwrap();
+        assert_eq!(scan.await.unwrap()[0].id, "device-c");
+        assert_eq!(service.devices()[0].id, "device-c");
+        assert_eq!(service.current_snapshot().revision, revision);
+        assert_eq!(service.current_snapshot().last_error, Some(failure));
+        service.discover_devices(false).await.unwrap();
+        assert_eq!(service.current_snapshot().phase, CastPhaseDto::Idle);
+        assert!(service.current_snapshot().last_error.is_none());
     }
 
     #[tokio::test]

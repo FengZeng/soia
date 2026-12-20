@@ -1,6 +1,7 @@
 use crate::casting::{CastLoadError, CastLoadGuard, CastReceiverStatus};
 use crate::commands::casting::CastEndOfFile;
 use crate::core::playback_service::{PlaybackOutputTarget, PlaybackService};
+use crate::playback_source::load::SourceLoadTarget;
 use crate::protocol::{CommandEnvelopeDto, CommandResultDto, CoreErrorDto, PlaybackCommandDto};
 use crate::AppState;
 use std::collections::VecDeque;
@@ -331,10 +332,18 @@ async fn run_navigation_plan(
     } else {
         crate::commands::playback::LoadPlaybackSourcePayload::new(plan.key.clone(), plan.title.clone())
     };
+    let download = if casting {
+        let Some(download) = state.playback_load_coordinator.run_until_current(plan.generation,
+            crate::casting::source::verified_download(app, &plan.key),
+        ).await else { return Ok(None); };
+        download
+    } else { None };
+    let target = if casting {
+        SourceLoadTarget::CastMirror(download.as_ref().map(|file| file.path.as_path()))
+    } else { SourceLoadTarget::Local };
     let prepared = crate::commands::playback::prepare_source_load(
-        app, state, payload, plan.generation, !casting,
-    )
-    .await;
+        app, state, payload, plan.generation, target,
+    ).await;
     if cast_end.is_some_and(|end| !end.is_current(state)) {
         return Ok(None);
     }
@@ -342,7 +351,7 @@ async fn run_navigation_plan(
     let Some(prepared) = prepared else { return Ok(None); };
     let cast_source = if casting {
         let Some(source) = state.playback_load_coordinator.run_until_current(plan.generation,
-            crate::casting::source::resolve(app, &plan.key),
+            crate::casting::source::resolve(app, &plan.key, download),
         ).await else { return Ok(None); };
         if cast_end.is_some_and(|end| !end.is_current(state)) {
             return Ok(None);
@@ -400,6 +409,9 @@ async fn run_navigation_plan(
         let guard = CastLoadGuard::new(cast_end.is_some(), &is_current)
             .with_pre_write_check(&pre_write_check)
             .with_receiver_check(&receiver_check);
+        // Source preparation may have taken several polls. Save the old key
+        // under command admission before the receiver starts the next item.
+        state.playback_service.save_cast_progress(app, state);
         let load = crate::commands::casting::reload_active_cast_source_prepared(
             app, state, source, plan.title.clone(), guard,
         ).await;
@@ -472,7 +484,7 @@ async fn rollback_cast_navigation(
     if let Err(error) = state.playback_service.restore_local_after_cast(previous.position.max(0.0)) {
         log::warn!("casting navigation rollback failed: {error:?}");
     }
-    let snapshot = state.playback_service.finish_cast_output(state, previous.position.max(0.0));
+    let snapshot = state.playback_service.finish_cast_output(app, state, previous.position.max(0.0));
     crate::commands::playback::emit_playback_snapshot(app, &snapshot);
 }
 

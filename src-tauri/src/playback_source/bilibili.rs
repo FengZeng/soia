@@ -117,6 +117,26 @@ pub(crate) fn video_key(source: &str) -> Option<String> {
     Some(video_url(&id, part))
 }
 
+#[cfg(desktop)]
+fn part_id(id: &str, part: u32) -> String {
+    format!("bili.{id}.p{part}")
+}
+
+#[cfg(desktop)]
+pub(crate) fn download_id(source: &str) -> Option<String> {
+    let (id, part) = video_identity(source)?;
+    Some(part_id(&id, part))
+}
+
+#[cfg(desktop)]
+pub(crate) fn is_download_id(id: &str) -> bool {
+    let Some((video, part)) = id.strip_prefix("bili.").and_then(|s| s.split_once(".p")) else {
+        return false;
+    };
+    let Some(part) = part_number(part) else { return false; };
+    bvid(video) && part_id(video, part) == id
+}
+
 fn text(value: &Value) -> Option<&str> {
     value.as_str().map(str::trim).filter(|s| !s.is_empty())
 }

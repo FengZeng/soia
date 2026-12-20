@@ -1,4 +1,5 @@
 use super::{CastAdapterSession, CastProtocolAdapter, CastReceiverStatus};
+use super::progress::CastProgress;
 use soia_protocol::{CastDeviceDto, CastErrorDto, CastPhaseDto, CastSnapshotDto};
 use std::sync::Arc;
 
@@ -8,6 +9,8 @@ pub(super) struct ActiveCastSession {
     pub(super) adapter: Arc<dyn CastProtocolAdapter>,
     pub(super) adapter_session: Option<CastAdapterSession>,
     pub(super) media_title: Option<String>,
+    pub(super) progress: CastProgress,
+    // Keep the original receiver evidence for end detection and pre-LOAD checks.
     pub(super) status: CastReceiverStatus,
 }
 
@@ -47,8 +50,8 @@ impl CastingState {
             session_id: Some(active.session_id.clone()),
             device: Some(active.device.clone()),
             media_title: active.media_title.clone(),
-            position: active.status.position.unwrap_or_default(),
-            duration: active.status.duration.unwrap_or(0.0),
+            position: active.progress.position.unwrap_or_default(),
+            duration: active.progress.duration.unwrap_or_default(),
             volume: active.status.volume.unwrap_or(100.0),
             muted: active.status.muted.unwrap_or(false),
             seekable: active.status.seekable,

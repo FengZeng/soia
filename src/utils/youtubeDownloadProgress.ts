@@ -15,12 +15,15 @@ const isNonNegativeNumber = (value: number | null | undefined): value is number 
 
 const formatTransferBytes = (bytes: number) => formatByteSize(bytes).replace(" ", "\u00a0");
 
-export const formatYoutubeDownloadProgress = (progress: YoutubeDownloadProgress): string => {
-  if (progress.stage === "preparing") return "Preparing download…";
-  if (progress.stage === "merging") return "Merging audio and video…";
+export const formatPlaylistDownloadProgress = (
+  progress: YoutubeDownloadProgress,
+  tr: (text: string) => string,
+): string => {
+  if (progress.stage === "preparing") return tr("Preparing download…");
+  if (progress.stage === "merging") return tr("Merging audio and video…");
 
   const { track, downloadedBytes, totalBytes, speedBytesPerSecond, etaSeconds } = progress;
-  const label = track === "video" ? "Video" : track === "audio" ? "Audio" : "Downloading";
+  const label = tr(track === "video" ? "Video" : track === "audio" ? "Audio" : "Downloading");
   const details: string[] = [];
   if (isNonNegativeNumber(downloadedBytes)) {
     const amount = isNonNegativeNumber(totalBytes) && totalBytes > 0
@@ -32,9 +35,9 @@ export const formatYoutubeDownloadProgress = (progress: YoutubeDownloadProgress)
     details.push(`${formatTransferBytes(speedBytesPerSecond)}/s`);
   }
   if (isNonNegativeNumber(etaSeconds) && etaSeconds > 0) {
-    details.push(`${formatTime(Math.ceil(etaSeconds))}\u00a0left`);
+    details.push(tr(`${formatTime(Math.ceil(etaSeconds))}\u00a0left`));
   }
-  if (!details.length) return track ? `Downloading ${track}…` : "Downloading…";
+  if (!details.length) return tr(track ? `Downloading ${track}…` : "Downloading…");
   if (!isNonNegativeNumber(downloadedBytes)) details.unshift(label);
   return details.join(" · ");
 };

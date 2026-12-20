@@ -6,6 +6,7 @@ use tauri::{Emitter, Manager};
 use crate::core::playback_loading::{DownloadedPlaybackFallback, PendingPlaybackLoad};
 use crate::core::playback_service::{PlaybackOutputTarget, PlaybackService};
 use crate::playback_source::bilibili;
+use crate::playback_source::load::SourceLoadTarget;
 use crate::protocol::{
     CastSnapshotDto, ContinuePlaylistSourceOperationDto, PlaylistSourceClientActionDto,
     PlaylistSourceContinuationResultDto, PreparePlaylistSourceOperationDto,
@@ -926,8 +927,7 @@ pub(crate) struct PreparedSourceLoad {
     generation: u64,
     source_key: String,
     request_id: Option<String>,
-    resume_position: f64,
-    deferred_start: Option<f64>,
+    requested_start: Option<f64>,
     auto_play: bool,
     prepared: crate::playback_source::load::PreparedPlaybackSource,
     effective_title: Option<String>,
@@ -939,6 +939,16 @@ impl PreparedSourceLoad {
     pub(crate) fn with_playlist_id(mut self, playlist_id: Option<String>) -> Self {
         self.playlist_id = playlist_id;
         self
+    }
+
+    fn start_at_commit(
+        &self,
+        read_history: impl FnOnce(&str) -> crate::store::play_history::PlaybackResume,
+    ) -> (f64, Option<f64>) {
+        if let Some(position) = self.requested_start {
+            return (position, None);
+        }
+        automatic_start(&self.source_key, read_history(&self.source_key), &self.prepared)
     }
 }
 
@@ -1000,7 +1010,7 @@ pub(crate) async fn load_source_for_generation(
     payload: LoadPlaybackSourcePayload,
     generation: u64,
 ) -> Result<LoadPlaybackSourceResult, String> {
-    let Some(prepared) = prepare_source_load(app, state, payload, generation, true).await? else {
+    let Some(prepared) = prepare_source_load(app, state, payload, generation, SourceLoadTarget::Local).await? else {
         return Ok(superseded_load_result());
     };
     let _admission_lock = state.playback_command_lock.lock().await;
@@ -1025,11 +1035,11 @@ pub(crate) async fn prepare_source_load(
     state: &AppState,
     payload: LoadPlaybackSourcePayload,
     generation: u64,
-    publish_preparation: bool,
+    target: SourceLoadTarget<'_>,
 ) -> Result<Option<PreparedSourceLoad>, String> {
     let started = Instant::now();
     let result = state.playback_load_coordinator.run_until_current(generation,
-        prepare_source_load_inner(app, state, payload, generation, publish_preparation),
+        prepare_source_load_inner(app, state, payload, generation, target),
     ).await.unwrap_or(Ok(None));
     let elapsed_ms = started.elapsed().as_millis();
     match &result {
@@ -1048,8 +1058,9 @@ async fn prepare_source_load_inner(
     state: &AppState,
     payload: LoadPlaybackSourcePayload,
     generation: u64,
-    publish_preparation: bool,
+    target: SourceLoadTarget<'_>,
 ) -> Result<Option<PreparedSourceLoad>, String> {
+    let publish_preparation = matches!(target, SourceLoadTarget::Local);
     let request_key = state.direct_smb_sources.protect_key(payload.key_or_url.trim())?.into_owned();
     let request_id = payload.request_id.clone();
     let preferred_title = payload.preferred_title.and_then(|t| {
@@ -1100,7 +1111,7 @@ async fn prepare_source_load_inner(
         );
     }
     let prepared = match crate::playback_source::load::prepare(
-        &app, source, Some(generation),
+        &app, source, Some(generation), target,
     ).await {
         Ok(prepared) => prepared,
         Err(error) if publish_preparation => {
@@ -1111,25 +1122,12 @@ async fn prepare_source_load_inner(
     if let Some(error) = prepared.resolution_error.as_ref() {
         state.playback_load_coordinator.record_resolution_error(generation, error.clone());
     }
-    let (resume_position, deferred_start) = match payload.resume_position {
-        Some(explicit) => (explicit, None),
-        None => {
-            let skip = load_skip_intro_seconds(app);
-            let history = crate::store::play_history::resolve_resume_position(app, &source_key, skip)
-                .unwrap_or_else(|error| {
-                    log::warn!("failed to resolve playback resume position: {error}");
-                    crate::store::play_history::PlaybackResume { position: skip, was_live: false }
-                });
-            automatic_start(&source_key, history, &prepared)
-        }
-    };
     let effective_title = preferred_title.or(prepared.title.clone());
     Ok(Some(PreparedSourceLoad {
         generation,
         source_key,
         request_id,
-        resume_position,
-        deferred_start,
+        requested_start: payload.resume_position,
         auto_play: payload.auto_play,
         prepared,
         effective_title,
@@ -1145,7 +1143,7 @@ fn automatic_start(
     history: crate::store::play_history::PlaybackResume,
     prepared: &crate::playback_source::load::PreparedPlaybackSource,
 ) -> (f64, Option<f64>) {
-    if history.position > 0.0 && !prepared.is_downloaded_youtube
+    if history.position > 0.0 && !prepared.is_local_download
         && (history.was_live || prepared.is_live_playback || is_playlist_source(key))
     {
         (0.0, Some(history.position))
@@ -1161,11 +1159,21 @@ pub(crate) fn commit_source_load_locked(
     source: PreparedSourceLoad,
     cast: Option<&CastSnapshotDto>,
 ) -> Result<LoadPlaybackSourceResult, String> {
+    // Disconnect flushes the receiver's final position after async preparation.
+    // Reopening the same source must read that checkpoint before dispatching to mpv.
+    let (resume_position, deferred_start) = source.start_at_commit(|key| {
+        let skip = load_skip_intro_seconds(app);
+        crate::store::play_history::resolve_resume_position(app, key, skip)
+            .unwrap_or_else(|error| {
+                log::warn!("failed to resolve playback resume position: {error}");
+                crate::store::play_history::PlaybackResume { position: skip, was_live: false }
+            })
+    });
     let PreparedSourceLoad {
-        generation, source_key, request_id, resume_position, deferred_start, auto_play, prepared, effective_title, playlist_id,
-        continuation_of,
+        generation, source_key, request_id, auto_play, prepared, effective_title, playlist_id,
+        continuation_of, ..
     } = source;
-    let download_fallback = (prepared.is_downloaded_youtube && cast.is_none()).then(|| {
+    let download_fallback = (prepared.is_local_download && cast.is_none()).then(|| {
         DownloadedPlaybackFallback {
             playback_key: source_key.clone(),
             request_id: request_id.clone(),
@@ -1248,8 +1256,6 @@ pub(crate) fn commit_source_load_locked(
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
                         *current_playback_key = Some(source_key.clone());
                     }
-                    // Use preferred_title (from playlist) if available, otherwise
-                    // fall back to the title resolved by the source preparer.
                     let playback_playlist_id = state
                         .navigation_service
                         .playlist_navigation_context()
@@ -1258,16 +1264,14 @@ pub(crate) fn commit_source_load_locked(
                         if continuation_of.is_none() {
                             snapshot.playback_session_id = Some(uuid::Uuid::now_v7().to_string());
                         }
-                        snapshot.playback_key = Some(source_key.clone());
+                        snapshot.set_source(&source_key, effective_title.as_deref());
+                        snapshot.download_failed = continuation_of.is_some();
                         snapshot.playback_playlist_id = playback_playlist_id;
                         snapshot.source_loading = false;
                         snapshot.source_loading_key = None;
                         snapshot.source_load_error = None;
                         if let Some(cast) = cast {
                             PlaybackService::apply_cast_presentation(snapshot, cast, Some(cast.position), true);
-                        }
-                        if let Some(ref title) = effective_title {
-                            snapshot.title = Some(title.clone());
                         }
                     });
                     if let Err(error) = app.emit("playback-snapshot", snapshot) {
@@ -1320,6 +1324,9 @@ pub(crate) fn try_download_playback_fallback(
     let Some(mut fallback) = state.playback_load_coordinator.take_download_fallback(generation, playback_key) else {
         return false;
     };
+    state.playback_load_coordinator.execute_if_current(generation, || {
+        state.playback_state.mark_download_failed(playback_key);
+    });
     if let Some((position, auto_play)) = active_position_and_autoplay {
         // A damaged container can emit PLAYBACK_RESTART without delivering a time position.
         if let Some(position) = position {
@@ -1383,8 +1390,7 @@ async fn retry_download_playback_online(
         generation,
         source_key: playback_key,
         request_id,
-        resume_position,
-        deferred_start: None,
+        requested_start: Some(resume_position),
         auto_play,
         prepared,
         effective_title,
@@ -1444,22 +1450,50 @@ mod tests {
         assert!(LoadPlaybackSourcePayload::new("/media/video.mp4".to_string(), None).request_id.is_none());
     }
 
-    #[test]
-    fn only_defer_automatic_starts_for_potential_live_sources() {
-        use super::automatic_start;
-        use crate::core::playback_loading::LoadCommandMode;
-        use crate::playback_source::load::PreparedPlaybackSource;
-        use crate::store::play_history::PlaybackResume;
-
-        let mut prepared = PreparedPlaybackSource {
+    fn prepared_source() -> crate::playback_source::load::PreparedPlaybackSource {
+        crate::playback_source::load::PreparedPlaybackSource {
             playback_url: "http://localhost/stream".into(),
             mpv_load_options: vec![],
-            command_mode: LoadCommandMode::Normal,
+            command_mode: crate::core::playback_loading::LoadCommandMode::Normal,
             title: None,
             is_live_playback: false,
             resolution_error: None,
-            is_downloaded_youtube: false,
+            is_local_download: false,
+        }
+    }
+
+    #[test]
+    fn reopening_cast_media_uses_the_final_checkpoint_unless_start_was_explicit() {
+        use crate::store::play_history::PlaybackResume;
+
+        let history = std::cell::Cell::new(100.0);
+        let read_history = |key: &str| {
+            assert_eq!(key, "episode.mp4");
+            PlaybackResume { position: history.get(), was_live: false }
         };
+        let mut load = super::PreparedSourceLoad {
+            generation: 2, source_key: "episode.mp4".into(), request_id: None,
+            requested_start: None, auto_play: true, prepared: prepared_source(),
+            effective_title: None, playlist_id: None, continuation_of: None,
+        };
+        assert_eq!(load.start_at_commit(read_history), (100.0, None));
+        // Disconnect can also flush a rewind that happened during preparation.
+        for position in [110.0, 20.0] {
+            history.set(position);
+            assert_eq!(load.start_at_commit(read_history), (position, None));
+        }
+        for position in [0.0, 56.0] {
+            load.requested_start = Some(position);
+            assert_eq!(load.start_at_commit(|_| panic!("explicit start read history")), (position, None));
+        }
+    }
+
+    #[test]
+    fn only_defer_automatic_starts_for_potential_live_sources() {
+        use super::automatic_start;
+        use crate::store::play_history::PlaybackResume;
+
+        let mut prepared = prepared_source();
         let history = |was_live| PlaybackResume { position: 133.4, was_live };
         let url = "https://example.test/stream";
         assert_eq!(automatic_start(url, history(false), &prepared), (133.4, None));
@@ -1470,7 +1504,7 @@ mod tests {
         assert_eq!(automatic_start(hls, zero, &prepared), (0.0, None));
         prepared.is_live_playback = true;
         assert_eq!(automatic_start(url, history(false), &prepared), (0.0, Some(133.4)));
-        prepared.is_downloaded_youtube = true;
+        prepared.is_local_download = true;
         assert_eq!(automatic_start(url, history(true), &prepared), (133.4, None));
     }
 

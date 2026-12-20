@@ -7,15 +7,16 @@ import { fileURLToPath } from "node:url";
 import { createRenderer, reactive, ref } from "vue";
 import ts from "typescript";
 import type { PlayerApi } from "../src/composables/usePlaybackController.ts";
+import type { CastSnapshotDto } from "../src/core-client/generated/CastSnapshotDto.ts";
 import type { PlaylistSourceClient } from "../src/core-client/PlaylistSourceClient.ts";
 import type { PlaylistSourceContinuationResultDto } from "../src/core-client/generated/PlaylistSourceContinuationResultDto.ts";
 import type { PreparePlaylistSourceOperationResultDto } from "../src/core-client/generated/PreparePlaylistSourceOperationResultDto.ts";
 import type { PlaybackEventIdentity } from "../src/types/events.ts";
 
-// Execute the real composables and Vue lifecycle. Only the persisted-settings IO is replaced.
+// Execute the real composables and Vue lifecycle with native IO replaced.
 const require = createRequire(import.meta.url);
 const moduleCache = new Map<string, { exports: unknown }>();
-const loadModule = (file: string): unknown => {
+const loadModule = (file: string, mocks: Record<string, unknown> = {}): unknown => {
   const cached = moduleCache.get(file);
   if (cached) return cached.exports;
   const module = { exports: {} };
@@ -24,6 +25,7 @@ const loadModule = (file: string): unknown => {
     compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS },
   });
   const localRequire = (name: string): unknown => {
+    if (Object.hasOwn(mocks, name)) return mocks[name];
     if (name === "./useUiStateStore") return { loadUiState: async () => null };
     if (name.startsWith(".")) return loadModule(path.resolve(path.dirname(file), `${name}.ts`));
     return require(name);
@@ -72,6 +74,7 @@ const fixture = (options: {
   onPlaybackIntent?: () => Promise<void>;
   confirmation?: ReturnType<typeof deferred<{ shouldCreate: boolean; name: string }>>;
   stopPlayback?: PlayerApi["stopPlayback"];
+  createHistory?: () => Parameters<typeof usePlaybackFlow>[0]["history"];
   recordStop?: Parameters<typeof usePlaybackFlow>[0]["history"]["recordStop"];
   restoreWindowAfterStop?: (isCurrent: () => boolean) => Promise<void>;
 } = {}) => {
@@ -115,7 +118,9 @@ const fixture = (options: {
     flow = usePlaybackFlow({
       isMacOS: false, player, playlistSourceClient, loadingState: loading,
       tracks: { resetTracks: () => {} },
-      history: { updateTitle: () => {}, recordStop: options.recordStop ?? (async () => {}) },
+      history: options.createHistory?.() ?? {
+        isCastOutput: ref(false), updateTitle: () => {}, recordStop: options.recordStop ?? (async () => {}),
+      },
       nowPlaying: { clearArtwork: () => {}, clearNowPlaying: () => {} },
       hideAllMenus: () => {}, isInfoOpen: ref(false), onPlaybackIntent: options.onPlaybackIntent,
       restoreWindowAfterStop: options.restoreWindowAfterStop,
@@ -161,6 +166,25 @@ const fixture = (options: {
 const sourceA = "https://media.example/previous.mp4";
 const sourceB = "/media/B.mp4";
 const sourceC = "/media/C.mp4";
+
+test("cast navigation drops the previous episode title even when prepared arrives before started", () => {
+  for (const preparedFirst of [false, true]) {
+    const f = fixture();
+    try {
+      f.player.state.media.url = sourceA;
+      f.player.state.media.title = "Episode A";
+      const next = { generation: 2, playbackKey: sourceB, requestId: null };
+      const start = () => f.flow.onPlaybackLoadStarted({ ...next, revision: 10 });
+      if (!preparedFirst) start();
+      f.flow.onPlaybackLoadPrepared({ ...next, resumePosition: 0 });
+      assert.equal(f.fileLoaded(next), true);
+      assert.equal(f.player.state.media.title, "");
+      f.player.state.media.title = "Episode B";
+      start();
+      assert.equal(f.player.state.media.title, "Episode B");
+    } finally { f.dispose(); }
+  }
+});
 
 test("old loading, error and prepared events do not cancel a multi-file selection", async () => {
   const f = fixture();
@@ -550,11 +574,67 @@ test("window restoration and stop finish before a delayed history write that fai
   }
 });
 
-test("a newer playback skips window restoration if the native stop is still pending", async () => {
+test("cast progress stays in memory through pause, seek and stop without overwriting Core history", async () => {
+  const initial: CastSnapshotDto = {
+    revision: 0, phase: "idle", sessionId: null, mediaTitle: null, device: null, lastError: null,
+    position: 0, duration: 0, volume: 100, muted: false, seekable: false,
+  };
+  let publish!: (snapshot: CastSnapshotDto) => void;
+  let revision = 0;
+  const setPhase = (phase: CastSnapshotDto["phase"], sessionId: string | null = "cast") =>
+    publish({ ...initial, phase, sessionId, revision: ++revision });
+  const commands: string[] = [];
+  const { usePlaybackHistory } = loadModule(fileURLToPath(
+    new URL("../src/composables/usePlaybackHistory.ts", import.meta.url),
+  ), {
+    "../core-client/tauriCastingClient": { tauriCastingClient: {
+      subscribe: (listener: typeof publish) => { publish = listener; return () => {}; },
+      getSnapshot: async () => initial,
+      getDevices: async () => [],
+      discover: async () => [],
+    } },
+    "@tauri-apps/api/core": { invoke: async (command: string) => { commands.push(command); return []; } },
+  }) as typeof import("../src/composables/usePlaybackHistory.ts");
+  let history!: ReturnType<typeof usePlaybackHistory>;
+  const f = fixture({
+    createHistory: () => history = usePlaybackHistory(),
+    stopPlayback: async () => {
+      // The final playback event precedes the inactive cast snapshot and command resolution.
+      history.recordProgress(sourceA, 48, 600, false);
+      setPhase("idle", null);
+    },
+  });
+  try {
+    await settle();
+    f.player.state.media.url = sourceA;
+    f.player.state.media.isFileLoaded = true;
+    f.player.state.playback.currentTime = 46;
+    setPhase("loading");
+    history.recordProgress(sourceA, 30, 600, true);
+    history.recordProgress(sourceA, 32, 600, false);
+    assert.equal(history.history.value[0].lastPosition, 30);
+    setPhase("playing");
+    history.recordProgress(sourceA, 0, 600, true);
+    assert.equal(history.history.value[0].lastPosition, 30);
+    for (const [phase, position] of [["playing", 41], ["buffering", 42], ["paused", 0], ["stopped", 46]] as const) {
+      setPhase(phase);
+      history.recordProgress(sourceA, position, 600, phase === "playing");
+      assert.equal(history.history.value[0].lastPosition, position);
+    }
+    assert.equal(await f.flow.onStopPlayback(), true);
+    assert.equal(history.isCastOutput.value, false);
+    assert.equal(history.history.value[0].lastPosition, 48);
+  } finally { f.dispose(); }
+  assert.deepEqual(commands, ["load_play_history", "stage_play_history_entry"]);
+});
+
+test("a newer playback skips history and window restoration if the native stop is still pending", async () => {
   const nativeStop = deferred<void>();
   let restorations = 0;
+  let historyWrites = 0;
   const f = fixture({
     stopPlayback: () => nativeStop.promise,
+    recordStop: async () => { historyWrites += 1; },
     restoreWindowAfterStop: async () => { restorations += 1; },
   });
   try {
@@ -565,6 +645,7 @@ test("a newer playback skips window restoration if the native stop is still pend
     await settle();
     nativeStop.resolve();
     assert.equal(await stopping, false);
+    assert.equal(historyWrites, 0);
     assert.equal(restorations, 0);
     assert.equal(f.player.state.media.url, sourceB);
     assert.equal(f.loading.loadingUrl.value, sourceB);

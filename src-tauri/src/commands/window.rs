@@ -1,3 +1,11 @@
+#[cfg(target_os = "macos")]
+#[tauri::command]
+pub(crate) fn macos_window_work_areas(
+    app: tauri::AppHandle,
+) -> Result<Vec<crate::platform::macos::WindowWorkArea>, String> {
+    crate::platform::macos::window_work_areas(&app)
+}
+
 #[tauri::command]
 pub(crate) fn set_window_controls_visible(
     window: tauri::Window,

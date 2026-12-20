@@ -8,7 +8,7 @@ pub(crate) fn history_key(path: &str) -> Cow<'_, str> {
     crate::playback_source::bilibili::video_key(path).map_or(Cow::Borrowed(path), Cow::Owned)
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct PlayHistoryEntry {
     #[serde(default)]
@@ -65,5 +65,5 @@ pub fn save_play_history_progress_entry(
     app: &tauri::AppHandle,
     entry: PlayHistoryEntry,
 ) -> Result<(), String> {
-    playback_store::save_play_history_progress_entry(app, entry)
+    playback_store::save_play_history_progress_entry(app, &entry, false)
 }

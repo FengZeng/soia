@@ -10,6 +10,8 @@ pub(crate) struct PlaybackSnapshot {
     pub playback_session_id: Option<String>,
     pub playback_key: Option<String>,
     pub playback_playlist_id: Option<String>,
+    // Do not offer a failed local copy to the receiver while mpv retries online.
+    pub download_failed: bool,
     pub title: Option<String>,
     pub duration: f64,
     pub position: f64,
@@ -34,6 +36,7 @@ impl Default for PlaybackSnapshot {
             playback_session_id: None,
             playback_key: None,
             playback_playlist_id: None,
+            download_failed: false,
             title: None,
             duration: 0.0,
             position: 0.0,
@@ -55,6 +58,14 @@ impl Default for PlaybackSnapshot {
 }
 
 impl PlaybackSnapshot {
+    pub(crate) fn set_source(&mut self, key: &str, title: Option<&str>) {
+        // A paused local mirror may never publish a title for the new cast item.
+        if self.playback_key.as_deref() != Some(key) || title.is_some() {
+            self.title = title.map(str::to_owned);
+        }
+        self.playback_key = Some(key.to_owned());
+    }
+
     fn to_dto(&self, revision: u64) -> PlaybackSnapshotDto {
         PlaybackSnapshotDto {
             protocol_version: PROTOCOL_VERSION,
@@ -115,6 +126,19 @@ impl PlaybackStatePublisher {
 
     pub(crate) fn current(&self) -> PlaybackSnapshotDto {
         self.sender.borrow().clone()
+    }
+
+    pub(crate) fn current_for_cast(&self) -> (PlaybackSnapshotDto, bool) {
+        let state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        (state.1.to_dto(state.0), state.1.download_failed)
+    }
+
+    pub(crate) fn mark_download_failed(&self, key: &str) {
+        // Internal to this session. The published snapshot is unchanged.
+        let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.1.playback_key.as_deref() == Some(key) {
+            state.1.download_failed = true;
+        }
     }
 
     pub(crate) fn wait_for_revision_after(

@@ -11,7 +11,7 @@ pub(crate) struct PreparedPlaybackSource {
     pub title: Option<String>,
     pub is_live_playback: bool,
     pub resolution_error: Option<String>,
-    pub is_downloaded_youtube: bool,
+    pub is_local_download: bool,
 }
 
 fn local_file_path(source: &str) -> Option<PathBuf> {
@@ -162,7 +162,7 @@ async fn prepare_smb_source(
         title,
         is_live_playback: false,
         resolution_error: None,
-        is_downloaded_youtube: false,
+        is_local_download: false,
     })
 }
 
@@ -210,7 +210,7 @@ fn prepare_direct_source_result(
             .map(|resolved| resolved.is_live_playback)
             .unwrap_or(false),
         resolution_error,
-        is_downloaded_youtube: false,
+        is_local_download: false,
     })
 }
 
@@ -266,19 +266,30 @@ async fn prepare_network_source(
         title,
         is_live_playback: false,
         resolution_error: None,
-        is_downloaded_youtube: false,
+        is_local_download: false,
     })
+}
+
+pub(crate) enum SourceLoadTarget<'a> {
+    Local,
+    // Both outputs use the same verified download, or both resolve the online source.
+    CastMirror(Option<&'a Path>),
 }
 
 pub(crate) async fn prepare(
     app: &tauri::AppHandle,
     source: ResolvedPlaybackSourceResult,
     generation: Option<u64>,
+    target: SourceLoadTarget<'_>,
 ) -> Result<PreparedPlaybackSource, String> {
     match source {
         ResolvedPlaybackSourceResult::Local { file_path, .. } => {
             // Keep the original URL as the playback key and pass only the local path to mpv.
-            if let Ok(Some(download)) = crate::ytdlp::downloads::find(app, &file_path, None).await {
+            let download = match target {
+                SourceLoadTarget::Local => crate::ytdlp::downloads::find(app, &file_path, None).await.ok().flatten(),
+                SourceLoadTarget::CastMirror(path) => path.map(Path::to_path_buf),
+            };
+            if let Some(download) = download {
                 if let Some(path) = download.to_str() {
                     return Ok(PreparedPlaybackSource {
                         playback_url: path.to_owned(),
@@ -287,7 +298,7 @@ pub(crate) async fn prepare(
                         title: None,
                         is_live_playback: false,
                         resolution_error: None,
-                        is_downloaded_youtube: true,
+                        is_local_download: true,
                     });
                 }
             }

@@ -15,8 +15,6 @@ mod process;
 mod progress;
 
 use progress::YoutubeDownloadProgress;
-#[cfg(desktop)]
-pub(crate) use desktop::is_media_name;
 
 // Serialize preparation and publication with playlist deletion, but never hold this during yt-dlp.
 #[cfg(desktop)]
@@ -32,7 +30,7 @@ pub(crate) fn reclaim_staging_on_startup(app: &AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         if let Err(error) = desktop::reclaim_staging(&app) {
-            log::warn!("Could not clean interrupted YouTube downloads: {error}");
+            log::warn!("Could not clean interrupted video downloads: {error}");
         }
     });
 }
@@ -51,11 +49,28 @@ pub(crate) async fn find(
     if let Some(id) = desktop::video_id(url) {
         let app = app.clone();
         return tauri::async_runtime::spawn_blocking(move || {
-            desktop::Downloads::open(&app)?.lookup(&id, playlist_id.as_deref())
+            desktop::Downloads::open(&app)?.readable(&id, playlist_id.as_deref())
         }).await.map_err(|error| error.to_string())?;
     }
     #[cfg(not(desktop))]
     let _ = (app, url, playlist_id);
+    Ok(None)
+}
+
+// Casting reopens the path later, so it needs a persistent identity to recheck.
+pub(crate) async fn find_verified(
+    app: &AppHandle,
+    url: &str,
+) -> Result<Option<(PathBuf, String)>, String> {
+    #[cfg(desktop)]
+    if let Some(id) = desktop::video_id(url) {
+        let app = app.clone();
+        return tauri::async_runtime::spawn_blocking(move || {
+            desktop::Downloads::open(&app)?.verified(&id, None)
+        }).await.map_err(|error| error.to_string())?;
+    }
+    #[cfg(not(desktop))]
+    let _ = (app, url);
     Ok(None)
 }
 
@@ -101,7 +116,7 @@ pub(crate) async fn download_youtube_video(
     #[cfg(not(desktop))]
     {
         let _ = (webview, url, download_settings_id, on_progress);
-        Err("YouTube downloads are available on desktop.".to_string())
+        Err("Video downloads are available on desktop.".to_string())
     }
 }
 
@@ -137,7 +152,8 @@ mod desktop {
     use super::progress::{enable_progress, YoutubeDownloadProgress};
     use super::destination;
     use super::preferences::DownloadJob;
-    use crate::store::{json_io, media_db, youtube_downloads};
+    use crate::playback_source::bilibili;
+    use crate::store::{json_io, media_db, youtube_downloads::{self, IndexedDownload}};
 
     const STAGING_PREFIX: &str = "download-";
     const LEASE_FILE: &str = ".lease";
@@ -189,16 +205,23 @@ mod desktop {
         // Wait for the downloader to stop and drop its staging directory before Tauri exits.
         tauri::async_runtime::block_on(async {
             if tokio::time::timeout(Duration::from_secs(3), DOWNLOAD_LOCK.lock()).await.is_err() {
-                log::warn!("Timed out stopping the YouTube download during application exit");
+                log::warn!("Timed out stopping the video download during application exit");
             }
         });
     }
 
+    fn is_youtube_id(id: &str) -> bool {
+        id.len() == 11 && id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+    }
+
+    // The same ID keys the index and the filename suffix. Keep existing YouTube
+    // IDs unchanged and include the part number even for Bilibili's first part.
     pub(super) fn video_id(source: &str) -> Option<String> {
-        let YoutubePage::Video(id) = YoutubePage::parse(source)? else {
-            return None;
-        };
-        (id.len() == 11).then_some(id)
+        match YoutubePage::parse(source) {
+            Some(YoutubePage::Video(id)) if is_youtube_id(&id) => Some(id),
+            Some(_) => None,
+            None => bilibili::download_id(source),
+        }
     }
 
     fn local_download_dir(app: &AppHandle) -> Result<PathBuf, String> {
@@ -208,6 +231,27 @@ mod desktop {
     pub(super) struct Downloads {
         db: rusqlite::Connection,
         local: PathBuf,
+    }
+
+    #[derive(Clone, Copy)]
+    enum Lookup {
+        Listed,
+        Readable,
+        Verified,
+    }
+
+    fn matches_file(metadata: &fs::Metadata, stamp: Option<&str>) -> bool {
+        metadata.is_file() && metadata.len() > 0
+            && stamp.is_none_or(|saved| youtube_downloads::file_stamp(metadata).as_deref() == Some(saved))
+    }
+
+    pub(super) fn inspect(path: &Path, id: &str, stamp: Option<&str>) -> Option<u64> {
+        if !path.is_absolute() || !is_media_name(path, id) {
+            return None;
+        }
+        destination::check_directory(path.parent()?).ok()?;
+        let metadata = fs::symlink_metadata(path).ok()?;
+        matches_file(&metadata, stamp).then_some(metadata.len())
     }
 
     impl Downloads {
@@ -227,27 +271,81 @@ mod desktop {
         }
 
         pub(super) fn lookup(&self, id: &str, playlist_id: Option<&str>) -> Result<Option<PathBuf>, String> {
-            if let Some(path) = self.indexed_path(id, playlist_id, None)? {
-                return Ok(Some(path));
-            }
-            // Downloads made before configurable folders were shared by video ID.
-            find_media_file(&self.local.join(storage_key(id)), id)
+            Ok(self.lookup_entry(id, playlist_id, None, Lookup::Listed)?.map(|entry| entry.path))
         }
 
-        fn indexed_path(&self, id: &str, playlist_id: Option<&str>, format_key: Option<&str>) -> Result<Option<PathBuf>, String> {
-            Ok(youtube_downloads::paths(&self.db, id, playlist_id, format_key)?.into_iter().find(|path| {
-                path.is_absolute() && is_media_name(path, id)
-                    && fs::symlink_metadata(path).is_ok_and(|file| file.is_file() && file.len() > 0)
-            }))
+        pub(super) fn readable(&self, id: &str, playlist_id: Option<&str>) -> Result<Option<PathBuf>, String> {
+            Ok(self.lookup_entry(id, playlist_id, None, Lookup::Readable)?.map(|entry| entry.path))
+        }
+
+        pub(super) fn verified(&self, id: &str, format_key: Option<&str>) -> Result<Option<(PathBuf, String)>, String> {
+            Ok(self.lookup_entry(id, None, format_key, Lookup::Verified)?
+                .and_then(|entry| Some((entry.path, entry.stamp?))))
+        }
+
+        fn lookup_entry(
+            &self, id: &str, playlist_id: Option<&str>, format_key: Option<&str>, mode: Lookup,
+        ) -> Result<Option<IndexedDownload>, String> {
+            for entry in youtube_downloads::candidates(&self.db, id, playlist_id, format_key)? {
+                if self.accepts(&entry, mode)? {
+                    return Ok(Some(entry));
+                }
+            }
+            // Only YouTube has shared files from before configurable folders.
+            if matches!(mode, Lookup::Verified) || !is_youtube_id(id) {
+                return Ok(None);
+            }
+            let Some(path) = find_media_file(&self.local.join(storage_key(id)), id)? else {
+                return Ok(None);
+            };
+            let legacy = IndexedDownload { video_id: id.to_owned(), path, stamp: None };
+            Ok(self.accepts(&legacy, mode)?.then_some(legacy))
+        }
+
+        fn accepts(&self, entry: &IndexedDownload, mode: Lookup) -> Result<bool, String> {
+            let legacy_stamp;
+            let stamp = match entry.stamp.as_deref() {
+                Some(stamp) => Some(stamp),
+                None if matches!(mode, Lookup::Verified) => return Ok(false),
+                None => {
+                    // Old rows and the legacy directory scan must still respect
+                    // an identity recorded for this path in another playlist.
+                    let resolved = entry.path.canonicalize().ok();
+                    legacy_stamp = youtube_downloads::candidates(&self.db, &entry.video_id, None, None)?
+                        .into_iter().find_map(|other| {
+                            let saved = other.stamp?;
+                            let same = other.path == entry.path || resolved.as_ref().is_some_and(|path| {
+                                other.path.canonicalize().is_ok_and(|other| &other == path)
+                            });
+                            same.then_some(saved)
+                        });
+                    legacy_stamp.as_deref()
+                }
+            };
+            if inspect(&entry.path, &entry.video_id, stamp).is_none() {
+                return Ok(false);
+            }
+            Ok(matches!(mode, Lookup::Listed) || File::open(&entry.path).and_then(|file| file.metadata())
+                .is_ok_and(|metadata| matches_file(&metadata, stamp)))
+        }
+
+        fn register(&self, path: &Path, id: &str, job: &DownloadJob, stamp: &str) -> Result<(), String> {
+            inspect(path, id, Some(stamp)).ok_or("The downloaded file has changed.")?;
+            youtube_downloads::write_entry(&self.db, id, &job.playlist_id, path, Some(&job.format_key()), Some(stamp))
         }
 
         fn save_staged(&self, source: &Path, id: &str, job: &DownloadJob) -> Result<PathBuf, String> {
+            let stamp = fs::symlink_metadata(source).ok().filter(|meta| matches_file(meta, None))
+                .and_then(|meta| youtube_downloads::file_stamp(&meta))
+                .ok_or("Could not verify the downloaded file.")?;
             let path = destination::publish_staged(source, &job.directory)
                 .map_err(|error| format!("Could not save the video in {}: {error}", job.directory.display()))?;
-            if let Err(error) = youtube_downloads::register(&self.db, id, &job.playlist_id, &path, Some(&job.format_key())) {
-                // Only roll back the new file created by publish_staged, never an existing copy.
-                if let Err(cleanup) = fs::remove_file(&path) {
-                    log::warn!("Could not remove an unregistered YouTube download: {cleanup}");
+            if let Err(error) = self.register(&path, id, job, &stamp) {
+                // Only roll back the file we published, even if its name was reused.
+                if inspect(&path, id, Some(&stamp)).is_some() {
+                    if let Err(cleanup) = fs::remove_file(&path) {
+                        log::warn!("Could not remove an unregistered video download: {cleanup}");
+                    }
                 }
                 return Err(format!("Could not record the downloaded video: {error}"));
             }
@@ -260,7 +358,11 @@ mod desktop {
         id.bytes().map(|byte| format!("{byte:02x}")).collect()
     }
 
-    pub(crate) fn is_media_name(path: &Path, id: &str) -> bool {
+    fn is_media_name(path: &Path, id: &str) -> bool {
+        // Also used when deleting files. Never trust a suffix supplied by the index alone.
+        if !is_youtube_id(id) && !bilibili::is_download_id(id) {
+            return false;
+        }
         let extension = path.extension().and_then(|value| value.to_str());
         let stem = path.file_stem().and_then(|value| value.to_str());
         matches!(extension, Some("mp4" | "webm" | "3gp" | "mkv" | "mov" | "flv" | "m4v"))
@@ -362,7 +464,7 @@ mod desktop {
             // On Windows the lease must be closed before removing its directory.
             drop(self.lease.take());
             if let Err(error) = remove_staging(&self.path) {
-                log::warn!("Could not remove the YouTube download workspace: {error}");
+                log::warn!("Could not remove the video download workspace: {error}");
             }
         }
     }
@@ -393,7 +495,7 @@ mod desktop {
                 Ok(_) => continue,
                 Err(error) if error.kind() == ErrorKind::NotFound => continue,
                 Err(error) => {
-                    log::warn!("Could not inspect a YouTube staging directory: {error}");
+                    log::warn!("Could not inspect a download staging directory: {error}");
                     continue;
                 }
             }
@@ -401,10 +503,10 @@ mod desktop {
                 Ok(lease) => match lease.try_lock() {
                     Ok(()) => abandoned.push(entry.path()),
                     Err(TryLockError::WouldBlock) => (),
-                    Err(TryLockError::Error(error)) => log::warn!("Could not check a YouTube staging lease: {error}"),
+                    Err(TryLockError::Error(error)) => log::warn!("Could not check a download staging lease: {error}"),
                 },
                 Err(error) if error.kind() == ErrorKind::NotFound => abandoned.push(entry.path()),
-                Err(error) => log::warn!("Could not read a YouTube staging lease: {error}"),
+                Err(error) => log::warn!("Could not read a download staging lease: {error}"),
             }
         }
         Ok(abandoned)
@@ -415,7 +517,7 @@ mod desktop {
             .map_err(|error| error.to_string())?
         {
             if let Err(error) = remove_staging(&path) {
-                log::warn!("Could not remove an interrupted YouTube download: {error}");
+                log::warn!("Could not remove an interrupted video download: {error}");
             }
         }
         Ok(())
@@ -427,7 +529,7 @@ mod desktop {
     }
 
     fn prepare_download(index: &Downloads, id: &str, job: &DownloadJob) -> Result<DownloadPlan, String> {
-        if let Some(path) = index.lookup(id, Some(&job.playlist_id))? {
+        if let Some(path) = index.readable(id, Some(&job.playlist_id))? {
             return Ok(DownloadPlan::Ready(path));
         }
         let directory = &job.directory;
@@ -435,25 +537,53 @@ mod desktop {
             .map_err(|error| format!("Could not open the download folder {}: {error}", directory.display()))?;
         // Only reuse another playlist's copy if it was requested with the same format.
         let format_key = job.format_key();
-        let existing = index.indexed_path(id, None, Some(&format_key))?;
-        if let Some(source) = existing.as_ref().filter(|path| path.parent() == Some(directory)) {
-            youtube_downloads::register(&index.db, id, &job.playlist_id, source, Some(&format_key))?;
+        let existing = index.verified(id, Some(&format_key))?;
+        if let Some((source, stamp)) = existing.as_ref().filter(|(path, _)| path.parent() == Some(directory)) {
+            index.register(source, id, job, stamp)?;
             return Ok(DownloadPlan::Ready(source.clone()));
         }
         let staging = StagingDirectory::create(&index.local).map_err(|error| error.to_string())?;
         let workspace = staging.workspace(directory)?;
-        if let Some(source) = existing {
+        if let Some((source, stamp)) = existing {
             // Copy into the leased workspace first. An interrupted cross-drive
             // copy must never leave a partial video at its final path.
             let copied = workspace.join(source.file_name().ok_or("Missing video filename.")?);
             let mut input = File::open(&source).map_err(|error| error.to_string())?;
+            let source_size = |file: &File| {
+                let size = inspect(&source, id, Some(&stamp))?;
+                matches_file(&file.metadata().ok()?, Some(&stamp)).then_some(size)
+            };
+            let size = source_size(&input).ok_or("The downloaded file has changed.")?;
             let mut output = File::create_new(&copied).map_err(|error| error.to_string())?;
-            io::copy(&mut input, &mut output).and_then(|_| output.sync_all())
+            let written = io::copy(&mut input, &mut output).and_then(|n| output.sync_all().map(|_| n))
                 .map_err(|error| format!("Could not copy the downloaded video: {error}"))?;
+            if written != size || source_size(&input) != Some(size) {
+                return Err("The downloaded file has changed.".to_string());
+            }
             drop(output);
             return index.save_staged(&copied, id, job).map(DownloadPlan::Ready);
         }
         Ok(DownloadPlan::Fetch { staging, workspace })
+    }
+
+    const BILIBILI_MULTI_VIDEO: &str = "Interactive and multi-video Bilibili downloads are not supported.";
+    const BILIBILI_PREVIEW: &str = "Bilibili only provided a preview. Sign in with an account that has access to the full video and configure Browser Cookies in Settings.";
+
+    fn check_bilibili_output(output: &std::process::Output) -> Result<(), String> {
+        // --break-match-filters is the only early stop enabled for this command.
+        if output.status.code() == Some(101) {
+            return Err(BILIBILI_MULTI_VIDEO.to_owned());
+        }
+        // Both supporter videos and redirects to premium episodes can return
+        // a playable preview with a successful exit and only a warning.
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.lines().any(|line| {
+            let line = line.to_ascii_lowercase();
+            line.contains("only the preview will be extracted") || line.contains("only preview format is available")
+        }) {
+            return Err(BILIBILI_PREVIEW.to_owned());
+        }
+        Ok(())
     }
 
     pub(super) async fn download(
@@ -462,7 +592,13 @@ mod desktop {
         job: Arc<DownloadJob>,
         on_progress: Channel<YoutubeDownloadProgress>,
     ) -> Result<PathBuf, String> {
-        let id = video_id(source).ok_or_else(|| "Expected a YouTube video URL.".to_string())?;
+        let id = video_id(source).ok_or("Expected a YouTube or Bilibili video URL.")?;
+        let is_bilibili = bilibili::is_download_id(&id);
+        let (site, url) = if is_bilibili {
+            ("Bilibili", bilibili::video_key(source).ok_or("Expected a Bilibili video URL.")?)
+        } else {
+            ("YouTube", format!("https://www.youtube.com/watch?v={id}"))
+        };
         let _lock = DOWNLOAD_LOCK.lock().await;
         let active = ActiveDownload::start(&job.playlist_id)?;
         let plan = {
@@ -488,7 +624,6 @@ mod desktop {
         let proxy = crate::network::proxy::current_proxy_key(app)?;
         let format = job.format.download_selector(ffmpeg.is_some());
         let output_template = format!("%(title).120B [{id}].%(ext)s");
-        let url = format!("https://www.youtube.com/watch?v={id}");
         run_with_cookie_retry(settings.cookies.browser, |browser| {
             let mut command = Command::new(&binary);
             hide_windows_console(&mut command);
@@ -498,6 +633,11 @@ mod desktop {
                 "--fragment-retries", "3", "--abort-on-unavailable-fragments",
                 "--format", &format, "--output", &output_template,
             ]);
+            if is_bilibili {
+                // A selected part is a single video. Reject interactive branches
+                // and multi-video results before yt-dlp enumerates their entries.
+                command.args(["--break-match-filters", "!playlist_id", "--playlist-items", "1"]);
+            }
             enable_progress(&mut command);
             if let Some(ffmpeg) = &ffmpeg {
                 command.arg("--ffmpeg-location").arg(ffmpeg);
@@ -512,15 +652,28 @@ mod desktop {
             }
             command.args(["--", &url]);
             let progress = on_progress.clone();
-            download_file(command, active.cancelled.clone(), move |event| {
+            let download = download_file(command, active.cancelled.clone(), move |event| {
                 let _ = progress.send(event);
-            })
+            });
+            async move {
+                let output = download.await?;
+                if is_bilibili {
+                    check_bilibili_output(&output)?;
+                }
+                Ok(output)
+            }
         }).await.map_err(|error| {
             if *active.cancelled.borrow() || error == DOWNLOAD_CANCELLED {
                 return DOWNLOAD_CANCELLED.to_string();
             }
-            log::warn!("YouTube video download failed: {}", redact_error_for_log(&error));
-            download_error(&error)
+            // A cookie retry can prepend the first attempt's error.
+            if is_bilibili {
+                if let Some(reason @ (BILIBILI_MULTI_VIDEO | BILIBILI_PREVIEW)) = error.lines().last() {
+                    return reason.to_owned();
+                }
+            }
+            log::warn!("{site} video download failed: {}", redact_error_for_log(&error));
+            download_error(&error, is_bilibili, ffmpeg.is_some())
         })?;
 
         let app = app.clone();
@@ -530,8 +683,8 @@ mod desktop {
             let index = Downloads::open(&app)?;
             index.require_playlist(&job.playlist_id)?;
             let completed = find_media_file(&workspace, &id)?
-                .ok_or_else(|| "YouTube did not provide a downloadable recording.".to_string())?;
-            if let Some(path) = index.lookup(&id, Some(&job.playlist_id))? {
+                .ok_or_else(|| format!("{site} did not provide a downloadable recording."))?;
+            if let Some(path) = index.readable(&id, Some(&job.playlist_id))? {
                 return Ok(path);
             }
             index.save_staged(&completed, &id, &job)
@@ -557,13 +710,18 @@ mod desktop {
             })
     }
 
-    fn download_error(detail: &str) -> String {
+    fn download_error(detail: &str, is_bilibili: bool, can_merge: bool) -> String {
         let text = detail.to_ascii_lowercase();
         if text.contains("no space left on device") || text.contains("not enough space on the disk") {
             return "There is not enough disk space to download this video.".to_string();
         }
         if text.contains("requested format is not available") || text.contains("no video formats found") {
-            return "YouTube did not provide a downloadable format with both video and audio.".to_string();
+            if !is_bilibili {
+                return "YouTube did not provide a downloadable format with both video and audio.".to_string();
+            }
+            if !can_merge {
+                return "No combined video and audio format was found. Install FFmpeg alongside yt-dlp or on PATH to merge separate tracks.".to_string();
+            }
         }
         if text.contains("yt-dlp download timed out") {
             return "The download took too long. Check your connection and try again.".to_string();

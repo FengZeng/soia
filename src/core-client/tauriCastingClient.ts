@@ -47,9 +47,9 @@ export class TauriCastingClient implements CastingClient {
         }
     }
 
-    async discover(): Promise<CastDeviceDto[]> {
+    async discover(background = false): Promise<CastDeviceDto[]> {
         try {
-            return await invoke<CastDeviceDto[]>("discover_cast_devices");
+            return await invoke<CastDeviceDto[]>("discover_cast_devices", { background });
         } catch (error) {
             throw toError(error, "failed to discover cast devices");
         }

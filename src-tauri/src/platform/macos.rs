@@ -35,6 +35,7 @@ mod imp {
     use objc2_app_kit::NSAppearanceNameAqua;
     use objc2_app_kit::NSAppearanceNameDarkAqua;
     use objc2_app_kit::NSColor;
+    use objc2_app_kit::NSScreen;
     use objc2_app_kit::NSView;
     use objc2_app_kit::NSVisualEffectBlendingMode;
     use objc2_app_kit::NSVisualEffectMaterial;
@@ -698,6 +699,63 @@ mod imp {
         })
     }
 
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    pub(crate) struct WindowWorkArea {
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        scale_factor: f64,
+    }
+
+    fn window_work_area(
+        primary_top: f64,
+        visible: objc2_foundation::NSRect,
+        scale_factor: f64,
+    ) -> WindowWorkArea {
+        // AppKit gives bottom-left origins in points. Keep everything in points,
+        // with the top of the primary screen as the desktop's vertical origin.
+        WindowWorkArea {
+            x: visible.origin.x,
+            y: primary_top - (visible.origin.y + visible.size.height),
+            width: visible.size.width,
+            height: visible.size.height,
+            scale_factor,
+        }
+    }
+
+    pub(crate) fn window_work_areas(app: &tauri::AppHandle) -> Result<Vec<WindowWorkArea>, String> {
+        run_on_main_thread_sync(app, || {
+            let mtm = MainThreadMarker::new().ok_or("Expected the AppKit main thread")?;
+            let screens = NSScreen::screens(mtm);
+            let primary = screens.firstObject().ok_or("No displays available")?.frame();
+            let primary_top = primary.origin.y + primary.size.height;
+            Ok(screens.iter().map(|screen| {
+                window_work_area(primary_top, screen.visibleFrame(), screen.backingScaleFactor())
+            }).collect())
+        })
+    }
+
+    #[test]
+    fn work_area_uses_visible_top_across_displays_and_dock_positions() {
+        use objc2_foundation::{NSPoint, NSRect, NSSize};
+        let primary = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1512.0, 949.0));
+        let area = window_work_area(982.0, primary, 2.0);
+        assert_eq!(serde_json::to_value(area).unwrap(), serde_json::json!({
+            "x": 0.0, "y": 33.0, "width": 1512.0, "height": 949.0, "scaleFactor": 2.0,
+        }));
+
+        // Reserving another 60 points for a bottom Dock does not move the top.
+        let dock = NSRect::new(NSPoint::new(0.0, 60.0), NSSize::new(1512.0, 889.0));
+        assert_eq!(window_work_area(982.0, dock, 2.0).y, 33.0);
+        let upper = NSRect::new(NSPoint::new(-133.0, 982.0), NSSize::new(1920.0, 1080.0));
+        assert_eq!(window_work_area(982.0, upper, 2.0).y, -1080.0);
+        let right = NSRect::new(NSPoint::new(1512.0, 214.0), NSSize::new(1024.0, 768.0));
+        let area = window_work_area(982.0, right, 1.0);
+        assert_eq!((area.x, area.y, area.scale_factor), (1512.0, 0.0, 1.0));
+    }
+
     pub(crate) fn set_window_controls_visible(
         window: tauri::Window,
         visible: bool,
@@ -967,7 +1025,7 @@ pub(crate) use imp::{
     is_native_pip_enabled, pick_media_paths_native, set_native_pip_enabled,
     set_window_controls_visible, set_window_vibrancy_visible, setup,
     sync_mpv_metal_layer_geometry, update_native_pip_state, PlatformState,
-    set_mpv_hdr_output,
+    set_mpv_hdr_output, window_work_areas, WindowWorkArea,
 };
 
 #[cfg(not(target_os = "macos"))]

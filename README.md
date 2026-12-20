@@ -31,6 +31,7 @@ Soia uses tone mapping to adapt Dolby Vision video to the brightness range of th
 
 - Import a YouTube playlist into Soia as a native playlist.
 - Open a Bilibili video link to import its parts or collection. Playback starts at the linked part or episode, even if you skip creating the playlist.
+- On desktop, download individual YouTube videos, Bilibili episodes or parts, or an entire playlist. Playback and casting prefer verified local copies. Bilibili previews, interactive videos and videos that require joining multiple segments are unsupported for download.
 - Some links that do not play in other mpv-based players may still work in Soia.
 - Parallel downloads help keep online playback smooth, especially on less stable connections.
 

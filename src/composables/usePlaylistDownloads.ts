@@ -1,6 +1,7 @@
 import { computed, onMounted, onUnmounted, reactive, ref, shallowRef, watch, type Ref } from "vue";
 import { Channel, invoke, isTauri, Resource } from "@tauri-apps/api/core";
 import { FAVORITES_PLAYLIST_ID, type Playlist, type PlaylistEntry } from "../types/playlist";
+import { bilibiliDownloadId } from "../utils/bilibili";
 import type { YoutubeDownloadProgress } from "../utils/youtubeDownloadProgress";
 
 type DownloadTarget = { key: string; url: string };
@@ -44,8 +45,10 @@ const youtubeVideoId = (source: string): string | null => {
   return id && /^[A-Za-z0-9_-]{11}$/.test(id) ? id : null;
 };
 
+const downloadVideoId = (source: string) => bilibiliDownloadId(source) ?? youtubeVideoId(source);
+
 const toDownloadTarget = (playlistId: string, entry: PlaylistEntry): DownloadTarget | null => {
-  const id = youtubeVideoId(entry.path);
+  const id = downloadVideoId(entry.path);
   // URL aliases share a file within a playlist, but each playlist has its own folder.
   return id ? { key: `${playlistId}:${id}`, url: entry.path } : null;
 };
@@ -156,8 +159,8 @@ export const usePlaylistDownloads = ({
     if (failedPlaylistChecks.has(id)) return { state: "retry", error };
     const playlistTargets = getPlaylistTargets(playlist);
     if (!playlistTargets.length) {
-      // Mixed playlists and Favorites still support individual YouTube downloads.
-      return playlist.entries.some((entry) => youtubeVideoId(entry.path)) ? { state: "settings" } : undefined;
+      // Favorites and playlists containing unsupported entries still allow individual downloads.
+      return playlist.entries.some((entry) => downloadVideoId(entry.path)) ? { state: "settings" } : undefined;
     }
     const state = playlistTargets.every(({ key }) => downloaded.has(key)) ? "downloaded" : "download";
     return { state, error };
@@ -179,7 +182,7 @@ export const usePlaylistDownloads = ({
         else downloaded.delete(key);
       }
     } catch (error) {
-      console.warn("Failed to check YouTube downloads", error);
+      console.warn("Failed to check playlist downloads", error);
     }
   };
 

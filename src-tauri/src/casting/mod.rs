@@ -8,6 +8,7 @@
 pub(crate) mod source;
 pub(crate) mod discovery;
 mod protocols;
+mod progress;
 mod service;
 mod state;
 #[cfg(test)]

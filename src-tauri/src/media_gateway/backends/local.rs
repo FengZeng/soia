@@ -23,17 +23,23 @@ pub(in crate::media_gateway) struct LocalFileMediaSourceBackend {
     path: PathBuf,
     origin_label: String,
     file_size: u64,
+    download_stamp: Option<String>,
     download_speed_meter: DownloadSpeedMeterHandle,
     delivery: LocalFileDelivery,
 }
 
 impl LocalFileMediaSourceBackend {
     pub(in crate::media_gateway) fn new(path: &Path) -> Result<Self, String> {
+        Self::new_checked(path, None)
+    }
+
+    pub(in crate::media_gateway) fn new_checked(path: &Path, download_stamp: Option<String>) -> Result<Self, String> {
         let path = std::fs::canonicalize(path).map_err(|error| error.to_string())?;
         let metadata = std::fs::metadata(&path).map_err(|error| error.to_string())?;
         if !metadata.is_file() {
             return Err("cast local media source is not a regular file".to_string());
         }
+        Self::check_download_stamp(download_stamp.as_deref(), &metadata)?;
         let origin_label = path
             .file_name()
             .and_then(|name| name.to_str())
@@ -44,9 +50,17 @@ impl LocalFileMediaSourceBackend {
             path,
             origin_label,
             file_size: metadata.len(),
+            download_stamp,
             download_speed_meter: Arc::new(Mutex::new(DownloadSpeedMeter::default())),
             delivery: LocalFileDelivery::default(),
         })
+    }
+
+    fn check_download_stamp(expected: Option<&str>, metadata: &std::fs::Metadata) -> Result<(), String> {
+        if expected.is_some() && crate::store::file_stamp::file_stamp(metadata).as_deref() != expected {
+            return Err("cast download changed since it was saved".to_string());
+        }
+        Ok(())
     }
 
     fn validate_file_state(&self) -> Result<(), String> {
@@ -55,7 +69,7 @@ impl LocalFileMediaSourceBackend {
         if !metadata.is_file() || metadata.len() != self.file_size {
             return Err("cast local media file changed during the cast session".to_string());
         }
-        Ok(())
+        Self::check_download_stamp(self.download_stamp.as_deref(), &metadata)
     }
 
     async fn handle_local_file(
@@ -106,8 +120,14 @@ impl LocalFileMediaSourceBackend {
         }
 
         let path = self.path.clone();
+        let stamp = self.download_stamp.clone();
         let mut file = tauri::async_runtime::spawn_blocking(move || -> Result<File, String> {
             let mut file = File::open(path).map_err(|error| error.to_string())?;
+            // A Range request may reopen a path replaced after the initial check.
+            if stamp.is_some() {
+                let metadata = file.metadata().map_err(|error| error.to_string())?;
+                Self::check_download_stamp(stamp.as_deref(), &metadata)?;
+            }
             file.seek(SeekFrom::Start(start)).map_err(|error| error.to_string())?;
             Ok(file)
         })
@@ -179,6 +199,8 @@ pub(crate) fn infer_media_mime(path: &Path) -> &'static str {
         "m4s" => "video/iso.segment",
         "mkv" => "video/x-matroska",
         "webm" => "video/webm",
+        "3gp" => "video/3gpp",
+        "flv" => "video/x-flv",
         "ts" => "video/mp2t",
         "m3u8" => "application/vnd.apple.mpegurl",
         "avi" => "video/x-msvideo",

@@ -1,5 +1,6 @@
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
+pub(crate) use super::file_stamp::file_stamp;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -89,18 +90,7 @@ pub(crate) fn save_settings(
     ).map(|_| ()).map_err(|error| error.to_string())
 }
 
-// Guard against moving a replacement file that now occupies the original path.
-pub(crate) fn file_stamp(metadata: &std::fs::Metadata) -> Option<String> {
-    let modified = metadata.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
-    let stamp = format!("{}:{}", metadata.len(), modified.as_nanos());
-    #[cfg(unix)]
-    let stamp = {
-        use std::os::unix::fs::MetadataExt;
-        format!("{stamp}:{}:{}", metadata.dev(), metadata.ino())
-    };
-    Some(stamp)
-}
-
+#[cfg(test)]
 pub(crate) fn register(
     conn: &Connection,
     video_id: &str,
@@ -109,6 +99,19 @@ pub(crate) fn register(
     format_key: Option<&str>,
 ) -> Result<(), String> {
     let stamp = std::fs::symlink_metadata(path).ok().and_then(|meta| file_stamp(&meta));
+    write_entry(conn, video_id, playlist_id, path, format_key, stamp.as_deref())
+}
+
+// Callers supply the identity captured before publication or in the original
+// index entry. Never take ownership by stamping whatever now occupies the path.
+pub(crate) fn write_entry(
+    conn: &Connection,
+    video_id: &str,
+    playlist_id: &str,
+    path: &Path,
+    format_key: Option<&str>,
+    stamp: Option<&str>,
+) -> Result<(), String> {
     let path = path.to_str().ok_or("The video path is not valid UTF-8.")?;
     conn.execute(
         "INSERT INTO youtube_downloads (video_id, playlist_id, path, format_key, file_stamp) VALUES (?1, ?2, ?3, ?4, ?5)
@@ -118,11 +121,18 @@ pub(crate) fn register(
     ).map(|_| ()).map_err(|error| error.to_string())
 }
 
-#[cfg(desktop)]
 pub(crate) struct IndexedDownload {
     pub video_id: String,
     pub path: PathBuf,
     pub stamp: Option<String>,
+}
+
+fn indexed_download(row: &rusqlite::Row<'_>) -> rusqlite::Result<IndexedDownload> {
+    Ok(IndexedDownload {
+        video_id: row.get(0)?,
+        path: PathBuf::from(row.get::<_, String>(1)?),
+        stamp: row.get(2)?,
+    })
 }
 
 #[cfg(desktop)]
@@ -130,11 +140,7 @@ pub(crate) fn for_playlist(conn: &Connection, playlist_id: &str) -> Result<Vec<I
     let mut statement = conn.prepare(
         "SELECT video_id, path, file_stamp FROM youtube_downloads WHERE playlist_id = ?1 ORDER BY video_id",
     ).map_err(|error| error.to_string())?;
-    let rows = statement.query_map([playlist_id], |row| Ok(IndexedDownload {
-        video_id: row.get(0)?,
-        path: PathBuf::from(row.get::<_, String>(1)?),
-        stamp: row.get(2)?,
-    })).map_err(|error| error.to_string())?;
+    let rows = statement.query_map([playlist_id], indexed_download).map_err(|error| error.to_string())?;
     rows.collect::<Result<_, _>>().map_err(|error| error.to_string())
 }
 
@@ -158,24 +164,33 @@ pub(crate) fn forget(conn: &Connection, playlist_id: &str, entry: &IndexedDownlo
     ).map(|_| ()).map_err(|error| error.to_string())
 }
 
-pub(crate) fn paths(
+pub(crate) fn candidates(
+    conn: &Connection,
+    video_id: &str,
+    playlist_id: Option<&str>,
+    format_key: Option<&str>,
+) -> Result<Vec<IndexedDownload>, String> {
+    // A scoped lookup is for the drawer. Playback can also reuse another
+    // playlist's copy if the original is gone or its drive is disconnected.
+    let mut statement = conn.prepare_cached(
+        "SELECT video_id, path, file_stamp FROM youtube_downloads
+         WHERE video_id = ?1 AND (?2 IS NULL OR playlist_id = ?2)
+           AND (?3 IS NULL OR format_key = ?3)
+         ORDER BY playlist_id = (SELECT playback_playlist_id FROM playlist_state WHERE singleton = 1) DESC",
+    ).map_err(|error| error.to_string())?;
+    let rows = statement.query_map(params![video_id, playlist_id, format_key], indexed_download)
+        .map_err(|error| error.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+fn paths(
     conn: &Connection,
     video_id: &str,
     playlist_id: Option<&str>,
     format_key: Option<&str>,
 ) -> Result<Vec<PathBuf>, String> {
-    // A scoped lookup is for the drawer. Playback can also reuse another
-    // playlist's copy if the original is gone or its drive is disconnected.
-    let mut statement = conn.prepare_cached(
-        "SELECT path FROM youtube_downloads
-         WHERE video_id = ?1 AND (?2 IS NULL OR playlist_id = ?2)
-           AND (?3 IS NULL OR format_key = ?3)
-         ORDER BY playlist_id = (SELECT playback_playlist_id FROM playlist_state WHERE singleton = 1) DESC",
-    ).map_err(|error| error.to_string())?;
-    let rows = statement.query_map(params![video_id, playlist_id, format_key], |row| {
-        row.get::<_, String>(0).map(PathBuf::from)
-    }).map_err(|error| error.to_string())?;
-    rows.collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())
+    Ok(candidates(conn, video_id, playlist_id, format_key)?.into_iter().map(|entry| entry.path).collect())
 }
 
 #[cfg(test)]

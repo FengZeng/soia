@@ -73,6 +73,29 @@ export const messages: Record<string, string> = {
     "Playlist downloaded": "播放列表已下载",
     "Downloading playlist": "正在下载播放列表",
     "Download playlist": "下载播放列表",
+    "Download video": "下载视频",
+    "Queued for download": "等待下载",
+    "Downloading video": "正在下载视频",
+    "Open containing folder": "打开所在文件夹",
+    "Preparing download…": "正在准备下载…",
+    "Merging audio and video…": "正在合并音视频…",
+    "Downloading video…": "正在下载视频…",
+    "Downloading audio…": "正在下载音频…",
+    "Downloading…": "正在下载…",
+    Downloading: "正在下载",
+    Video: "视频",
+    "Dismiss download error": "关闭下载错误提示",
+    "Could not load this playlist.": "无法加载此播放列表。",
+    "Could not download this video.": "无法下载此视频。",
+    "Could not open the download folder.": "无法打开下载目录。",
+    "Bilibili did not provide a downloadable recording.": "哔哩哔哩未提供可下载的视频。",
+    "Interactive and multi-video Bilibili downloads are not supported.": "暂不支持下载哔哩哔哩互动视频或需要拼接多个片段的视频。",
+    "Bilibili only provided a preview. Sign in with an account that has access to the full video and configure Browser Cookies in Settings.": "哔哩哔哩只提供了试看内容。请在浏览器中登录有完整观看权限的账号，并在设置中配置浏览器 Cookies。",
+    "No combined video and audio format was found. Install FFmpeg alongside yt-dlp or on PATH to merge separate tracks.": "没有音画合一的格式。请将 FFmpeg 放到 yt-dlp 所在目录或加入 PATH，以便合并音视频。",
+    "The video download was cancelled.": "视频下载已取消。",
+    "The downloaded video could not be found.": "找不到已下载的视频。",
+    "The downloaded file has changed.": "下载文件已发生变化，请重新下载。",
+    "Could not verify the downloaded file.": "无法校验下载文件，请重新下载。",
     "Clear Playlist": "清空播放列表",
     "Delete Playlist": "删除播放列表",
     "Deleting this playlist cannot be undone.": "删除此播放列表后无法恢复。",
@@ -92,7 +115,7 @@ export const messages: Record<string, string> = {
     "Use default folder": "恢复默认目录",
     "Max resolution": "最高分辨率",
     Global: "跟随全局",
-    "Applies to new YouTube downloads in this playlist.": "仅对这个播放列表中新建的 YouTube 下载任务生效。",
+    "Applies to new downloads in this playlist.": "仅对此播放列表中新建的下载任务生效。",
     "Could not load download settings. Try again.": "无法加载下载设置，请重试。",
     "Could not open the folder picker. Try again.": "无法打开目录选择器，请重试。",
     "Could not save download settings. Try again.": "无法保存下载设置，请重试。",
@@ -307,6 +330,15 @@ export const messages: Record<string, string> = {
 export const translateDynamic = (text: string): string | undefined => {
     const items = text.match(/^(\d+) items?$/);
     if (items) return `${items[1]} 项`;
+
+    const timeLeft = text.match(/^(\d+:\d{2}(?::\d{2})?)\sleft$/);
+    if (timeLeft) return `剩余\u00a0${timeLeft[1]}`;
+
+    const failedDownloads = text.match(/^(\d+) of (\d+) videos could not be downloaded\.(.*)$/s);
+    if (failedDownloads) {
+        const detail = failedDownloads[3].trim();
+        return `${failedDownloads[2]} 个视频中有 ${failedDownloads[1]} 个下载失败。${messages[detail] ?? detail}`;
+    }
 
     const trashDownloads = text.match(/^Also move (\d+) downloaded files? to Trash$/);
     if (trashDownloads) return `同时将 ${trashDownloads[1]} 个下载文件移到废纸篓`;

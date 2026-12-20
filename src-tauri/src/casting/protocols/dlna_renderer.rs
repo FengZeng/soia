@@ -24,7 +24,14 @@ const LOAD_CONFIRM_INTERVAL: Duration = Duration::from_millis(250);
 
 pub(crate) struct DlnaRendererAdapter {
     descriptions: Mutex<HashMap<String, RendererDescription>>,
-    media_sessions: Mutex<HashMap<String, DlnaMediaSession>>,
+    sessions: Mutex<HashMap<String, DlnaSession>>,
+}
+
+struct DlnaSession {
+    // A later SSDP scan can miss this renderer or report a different endpoint for its UDN.
+    // Keep control and cleanup bound to the receiver selected at connect, even across reloads.
+    description: RendererDescription,
+    media: Option<DlnaMediaSession>,
 }
 
 #[derive(Clone)]
@@ -59,18 +66,25 @@ impl DlnaRendererAdapter {
     pub(crate) fn new() -> Self {
         Self {
             descriptions: Mutex::new(HashMap::new()),
-            media_sessions: Mutex::new(HashMap::new()),
+            sessions: Mutex::new(HashMap::new()),
         }
     }
 
+    fn description_for(&self, session: &CastAdapterSession) -> Result<RendererDescription, CastErrorDto> {
+        self.sessions.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&session.id)
+            .map(|connected| connected.description.clone())
+            .ok_or_else(|| session_closed(session))
+    }
+
     fn media_session(&self, session_id: &str) -> Option<DlnaMediaSession> {
-        self.media_sessions.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(session_id).cloned()
+        self.sessions.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(session_id)?.media.clone()
     }
 
     fn media_replaced(&self, session_id: &str, expected: Option<&DlnaMediaSession>, reported_url: Option<&Url>) -> bool {
-        let mut sessions = self.media_sessions.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(media) = sessions.get_mut(session_id) else { return false; };
+        let mut sessions = self.sessions.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(media) = sessions.get_mut(session_id).and_then(|session| session.media.as_mut()) else { return false; };
         if let Some(expected_url) = expected.and_then(DlnaMediaSession::loaded_url) {
             if media.loaded_url() == Some(expected_url) {
                 media.replaced |= reported_url.is_some_and(|url| url != expected_url);
@@ -99,10 +113,10 @@ impl DlnaRendererAdapter {
     }
 
     async fn cleanup_session(&self, session: &CastAdapterSession, verify_ownership: bool) {
-        let media = self.media_sessions.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        let connected = self.sessions.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&session.id);
-        let Some(media) = media.filter(|media| !media.replaced) else { return; };
-        let Ok(description) = self.description_for(&session.device_id) else { return; };
+        let Some(DlnaSession { description, media: Some(media) }) = connected else { return; };
+        if media.replaced { return; }
         let Some(av_transport) = description.services.av_transport else { return; };
         let Ok(client) = control_client() else { return; };
         if verify_ownership || matches!(media.ownership, DlnaMediaOwnership::Loading { .. }) {
@@ -172,7 +186,7 @@ impl CastProtocolAdapter for DlnaRendererAdapter {
         device: &'a CastDeviceDto,
     ) -> BoxFuture<'a, Result<CastAdapterSession, CastErrorDto>> {
         Box::pin(async move {
-            let description = self
+            let mut description = self
                 .descriptions
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -185,26 +199,31 @@ impl CastProtocolAdapter for DlnaRendererAdapter {
                         Some(&device.id),
                     )
                 })?;
-            if description.services.av_transport.is_none() {
+            let Some(av_transport) = &description.services.av_transport else {
                 return Err(device_error(
                     CastErrorCodeDto::DeviceUnsupported,
                     "DLNA device does not advertise AVTransport",
                     Some(&device.id),
                 ));
+            };
+            if av_transport.control_url.host_str() != Some(device.address.as_str()) {
+                return Err(device_error(
+                    CastErrorCodeDto::ConnectionFailed,
+                    "DLNA device address changed; scan again",
+                    Some(&device.id),
+                ));
             }
-            if let Some(connection_manager) = description.services.connection_manager {
-                match control_client() {
-                    Ok(client) => match get_protocol_info(&client, &connection_manager).await {
-                        Ok(sink_protocols) => {
-                            self.cache_sink_protocols(&device.id, sink_protocols);
-                        }
+            if let Some(connection_manager) = &description.services.connection_manager {
+                description.sink_protocols = match control_client() {
+                    Ok(client) => match get_protocol_info(&client, connection_manager).await {
+                        Ok(sink_protocols) => sink_protocols,
                         Err(error) => {
                             log::debug!(
                                 "DLNA MediaRenderer GetProtocolInfo unavailable for {}: {}",
                                 device.id,
                                 error
                             );
-                            self.cache_sink_protocols(&device.id, None);
+                            None
                         }
                     },
                     Err(error) => {
@@ -213,14 +232,17 @@ impl CastProtocolAdapter for DlnaRendererAdapter {
                             device.id,
                             error
                         );
-                        self.cache_sink_protocols(&device.id, None);
+                        None
                     }
-                }
+                };
             }
-            Ok(CastAdapterSession {
+            let session = CastAdapterSession {
                 id: uuid::Uuid::new_v4().to_string(),
                 device_id: device.id.clone(),
-            })
+            };
+            self.sessions.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(session.id.clone(), DlnaSession { description, media: None });
+            Ok(session)
         })
     }
 
@@ -231,7 +253,7 @@ impl CastProtocolAdapter for DlnaRendererAdapter {
         guard: CastLoadGuard<'a>,
     ) -> BoxFuture<'a, Result<Option<CastReceiverStatus>, CastLoadError>> {
         Box::pin(async move {
-            let description = self.description_for(&session.device_id)?;
+            let description = self.description_for(session)?;
             let av_transport = description.services.av_transport.ok_or_else(|| {
                 device_error(
                     CastErrorCodeDto::LoadFailed,
@@ -314,14 +336,15 @@ impl CastProtocolAdapter for DlnaRendererAdapter {
                 return Ok(None);
             }
             {
-                let mut sessions = self.media_sessions.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                if sessions.get(&session.id).is_some_and(|media| media.replaced) {
+                let mut sessions = self.sessions.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let connected = sessions.get_mut(&session.id).ok_or_else(|| session_closed(session))?;
+                if connected.media.as_ref().is_some_and(|media| media.replaced) {
                     return Err(CastLoadError::ReceiverStateChanged(replaced_media_status()));
                 }
                 // Hide the active URI from ordinary polls during the write. Keep both candidates
                 // for ownership checks if the write or subsequent Play fails.
-                let previous = sessions.get(&session.id).and_then(DlnaMediaSession::loaded_url).cloned();
-                sessions.insert(session.id.clone(), DlnaMediaSession {
+                let previous = connected.media.as_ref().and_then(DlnaMediaSession::loaded_url).cloned();
+                connected.media = Some(DlnaMediaSession {
                     ownership: DlnaMediaOwnership::Loading { previous, incoming: incoming.clone() },
                     replaced: false,
                 });
@@ -340,11 +363,15 @@ impl CastProtocolAdapter for DlnaRendererAdapter {
             let phase = wait_for_load_confirmation(&client, &av_transport, guard)
                 .await
                 .map_err(receiver_changed)?;
-            self.media_sessions.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-                .insert(session.id.clone(), DlnaMediaSession {
+            {
+                let mut sessions = self.sessions.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let connected = sessions.get_mut(&session.id)
+                    .ok_or_else(|| CastLoadError::ReceiverMayHaveChanged(session_closed(session)))?;
+                connected.media = Some(DlnaMediaSession {
                     ownership: DlnaMediaOwnership::Loaded(incoming),
                     replaced: false,
                 });
+            }
             Ok(Some(CastReceiverStatus {
                 phase,
                 position: Some(position),
@@ -371,7 +398,7 @@ impl CastProtocolAdapter for DlnaRendererAdapter {
             if self.media_session(&session.id).is_some_and(|media| media.replaced) {
                 return Ok(replaced_media_status());
             }
-            let description = self.description_for(&session.device_id)?;
+            let description = self.description_for(session)?;
             let rendering_control = description.services.rendering_control.clone();
             let av_transport = description.services.av_transport.ok_or_else(|| {
                 device_error(
@@ -465,7 +492,7 @@ impl CastProtocolAdapter for DlnaRendererAdapter {
             if self.media_session(&session.id).is_some_and(|media| media.replaced) {
                 return Ok(replaced_media_status());
             }
-            let description = self.description_for(&session.device_id)?;
+            let description = self.description_for(session)?;
             let av_transport = description.services.av_transport.ok_or_else(|| {
                 device_error(
                     CastErrorCodeDto::CommandFailed,
@@ -509,30 +536,12 @@ impl CastProtocolAdapter for DlnaRendererAdapter {
     }
 }
 
-impl DlnaRendererAdapter {
-    fn cache_sink_protocols(&self, device_id: &str, sink_protocols: Option<SinkProtocolInfo>) {
-        let Ok(mut descriptions) = self.descriptions.lock() else {
-            return;
-        };
-        if let Some(description) = descriptions.get_mut(device_id) {
-            description.sink_protocols = sink_protocols;
-        }
-    }
-
-    fn description_for(&self, device_id: &str) -> Result<RendererDescription, CastErrorDto> {
-        self.descriptions
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(device_id)
-            .cloned()
-            .ok_or_else(|| {
-                device_error(
-                    CastErrorCodeDto::LoadFailed,
-                    "DLNA device description is no longer available; scan again",
-                    Some(device_id),
-                )
-            })
-    }
+fn session_closed(session: &CastAdapterSession) -> CastErrorDto {
+    device_error(
+        CastErrorCodeDto::DeviceDisconnected,
+        "DLNA receiver session is no longer active",
+        Some(&session.device_id),
+    )
 }
 
 async fn discover_renderer(
@@ -1675,16 +1684,31 @@ mod tests {
         (av_transport, server)
     }
 
-    fn load_test_renderer(av_transport: DlnaService) -> (super::DlnaRendererAdapter, CastAdapterSession, CastMediaDescriptor) {
+    fn test_device() -> soia_protocol::CastDeviceDto {
+        soia_protocol::CastDeviceDto {
+            id: "uuid:renderer".into(),
+            protocol: soia_protocol::CastProtocolDto::Dlna,
+            name: "Renderer".into(),
+            model_name: None,
+            address: Ipv4Addr::LOCALHOST.to_string(),
+            capabilities: Default::default(),
+            last_seen_at: 0,
+        }
+    }
+
+    async fn load_test_renderer(av_transport: DlnaService) -> (super::DlnaRendererAdapter, CastAdapterSession, CastMediaDescriptor) {
+        use crate::casting::CastProtocolAdapter;
+
         let adapter = super::DlnaRendererAdapter::new();
-        let session = CastAdapterSession { id: "session".into(), device_id: "renderer".into() };
-        adapter.descriptions.lock().unwrap().insert(session.device_id.clone(), super::RendererDescription {
-            udn: None,
+        let device = test_device();
+        adapter.descriptions.lock().unwrap().insert(device.id.clone(), super::RendererDescription {
+            udn: Some(device.id.clone()),
             name: None,
             model_name: None,
             services: RendererServices { av_transport: Some(av_transport), ..Default::default() },
             sink_protocols: None,
         });
+        let session = adapter.connect(&device).await.unwrap();
         let media = CastMediaDescriptor {
             url: "http://127.0.0.1/media".into(),
             title: None,
@@ -1693,6 +1717,65 @@ mod tests {
             position: 0.0,
         };
         (adapter, session, media)
+    }
+
+    #[tokio::test]
+    async fn discovery_refresh_cannot_remove_or_redirect_a_connected_renderer() {
+        use axum::{http::HeaderMap, routing::post, Router};
+        use crate::casting::{CastLoadGuard, CastProtocolAdapter, CastProtocolCommand};
+        use soia_protocol::CastErrorCodeDto;
+        use std::sync::{Arc, Mutex};
+
+        let actions = Arc::new(Mutex::new(Vec::new()));
+        let router = Router::new().route("/control", post({
+            let actions = Arc::clone(&actions);
+            move |headers: HeaderMap| {
+                let actions = Arc::clone(&actions);
+                async move {
+                    let action = headers["soapaction"].to_str().unwrap()
+                        .split_once('#').unwrap().1.trim_end_matches('"');
+                    actions.lock().unwrap().push(action.to_string());
+                    match action {
+                        "GetTransportInfo" => "<Response><CurrentTransportState>PLAYING</CurrentTransportState></Response>",
+                        "GetPositionInfo" => "<Response><RelTime>00:00:28</RelTime><TrackURI>http://127.0.0.1/media</TrackURI></Response>",
+                        _ => "<Response/>",
+                    }
+                }
+            }
+        }));
+        let (av_transport, server) = serve_test_renderer(router).await;
+        let (adapter, session, media) = load_test_renderer(av_transport).await;
+        let mut device = test_device();
+
+        // A scan can finish after connect but before the first load or poll.
+        let mut rediscovered = adapter.descriptions.lock().unwrap().remove(&device.id).unwrap();
+        assert_eq!(adapter.connect(&device).await.unwrap_err().code, CastErrorCodeDto::ConnectionFailed);
+        assert!(adapter.load(&session, &media, CastLoadGuard::UNGUARDED).await.unwrap().is_some());
+        assert_eq!(adapter.status(&session).await.unwrap().position, Some(28.0));
+
+        // Only a new connection may follow the same UDN to a different endpoint.
+        let mut new_control = rediscovered.services.av_transport.as_ref().unwrap().control_url.clone();
+        new_control.set_path("/moved");
+        rediscovered.services.av_transport.as_mut().unwrap().control_url = new_control.clone();
+        adapter.descriptions.lock().unwrap().insert(device.id.clone(), rediscovered);
+        device.address = "192.0.2.2".into();
+        assert_eq!(adapter.connect(&device).await.unwrap_err().code, CastErrorCodeDto::ConnectionFailed);
+        assert_eq!(adapter.command(&session, CastProtocolCommand::Play).await.unwrap().position, Some(28.0));
+        let next = CastMediaDescriptor { url: "http://127.0.0.1/next".into(), ..media };
+        assert!(adapter.load(&session, &next, CastLoadGuard::UNGUARDED).await.unwrap().is_some());
+        adapter.disconnect(&session).await.unwrap();
+        assert_eq!(adapter.status(&session).await.unwrap_err().code, CastErrorCodeDto::DeviceDisconnected);
+
+        device.address = Ipv4Addr::LOCALHOST.to_string();
+        let fresh = adapter.connect(&device).await.unwrap();
+        assert_eq!(adapter.description_for(&fresh).unwrap().services.av_transport.unwrap().control_url, new_control);
+        adapter.disconnect(&fresh).await.unwrap();
+        assert!(adapter.sessions.lock().unwrap().is_empty());
+        assert_eq!(*actions.lock().unwrap(), [
+            "SetAVTransportURI", "Play", "GetTransportInfo", "GetTransportInfo", "GetPositionInfo",
+            "Play", "GetTransportInfo", "GetPositionInfo", "SetAVTransportURI", "Play", "GetTransportInfo", "Stop",
+        ]);
+        server.abort();
     }
 
     #[test]
@@ -2261,7 +2344,7 @@ mod tests {
             }
         }));
         let (av_transport, server) = serve_test_renderer(router).await;
-        let (adapter, session, media) = load_test_renderer(av_transport);
+        let (adapter, session, media) = load_test_renderer(av_transport).await;
         let active = AtomicBool::new(true);
         let is_current = || active.load(Ordering::Acquire);
         let guard = CastLoadGuard::new(false, &is_current);
@@ -2344,7 +2427,7 @@ mod tests {
             }
         }));
         let (av_transport, server) = serve_test_renderer(router).await;
-        let (adapter, session, media) = load_test_renderer(av_transport);
+        let (adapter, session, media) = load_test_renderer(av_transport).await;
         let previous = CastMediaDescriptor { url: "http://127.0.0.1/previous".into(), ..media.clone() };
         assert!(adapter.load(&session, &previous, CastLoadGuard::UNGUARDED).await.unwrap().is_some());
 
@@ -2437,7 +2520,7 @@ mod tests {
                 }
             }));
             let (av_transport, server) = serve_test_renderer(router).await;
-            let (adapter, session, media) = load_test_renderer(av_transport);
+            let (adapter, session, media) = load_test_renderer(av_transport).await;
             assert!(adapter.load(&session, &media, CastLoadGuard::UNGUARDED).await.unwrap().is_some());
             let cancellation_revision = coordinator.cancellation_revision();
             let current_intent = || cancellation_revision == coordinator.cancellation_revision();
@@ -2512,7 +2595,7 @@ mod tests {
                 }
             }));
             let (av_transport, server) = serve_test_renderer(router).await;
-            let (adapter, session, media) = load_test_renderer(av_transport);
+            let (adapter, session, media) = load_test_renderer(av_transport).await;
             assert!(adapter.load(&session, &media, CastLoadGuard::UNGUARDED).await.unwrap().is_some());
             assert_eq!(adapter.status(&session).await.unwrap().dlna_media_status, DlnaMediaStatus::EndOfMedia);
             if expected == DlnaMediaStatus::MediaIdentityUnavailable {
@@ -2613,7 +2696,7 @@ mod tests {
                 }
             }));
             let (av_transport, server) = serve_test_renderer(router).await;
-            let (adapter, session, media) = load_test_renderer(av_transport);
+            let (adapter, session, media) = load_test_renderer(av_transport).await;
             assert!(adapter.load(&session, &media, CastLoadGuard::UNGUARDED).await.unwrap().is_some());
             let current_intent = || !cancelled.load(Ordering::Acquire);
             let next = CastMediaDescriptor { url: "http://127.0.0.1/next".into(), ..media };
@@ -2623,12 +2706,13 @@ mod tests {
             } else {
                 assert!(matches!(loaded, Err(CastLoadError::ReceiverMayHaveChanged(_))));
             }
+            adapter.descriptions.lock().unwrap().clear();
             if disconnect {
                 adapter.disconnect(&session).await.unwrap();
             } else {
                 adapter.rollback_load(&session).await.unwrap();
             }
-            assert!(adapter.media_session(&session.id).is_none());
+            assert!(adapter.sessions.lock().unwrap().is_empty());
             adapter.disconnect(&session).await.unwrap();
             assert_eq!(requests.load(Ordering::Relaxed), expected_requests);
             assert!(responses.lock().unwrap().is_empty());
@@ -2679,7 +2763,7 @@ mod tests {
                 }
             }));
             let (av_transport, server) = serve_test_renderer(router).await;
-            let (adapter, session, media) = load_test_renderer(av_transport);
+            let (adapter, session, media) = load_test_renderer(av_transport).await;
             assert!(adapter.load(&session, &media, CastLoadGuard::UNGUARDED).await.unwrap().is_some());
             let status = adapter.status(&session).await.unwrap();
             assert_eq!(status.phase, CastPhaseDto::Playing);

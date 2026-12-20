@@ -90,9 +90,9 @@ const PLAY_HISTORY_PROGRESS_UPSERT_SQL: &str = "INSERT INTO play_history (
              ELSE play_history.title
          END,
          last_position = excluded.last_position,
-         duration = excluded.duration,
+         duration = CASE WHEN ?14 AND excluded.duration <= 0 THEN play_history.duration ELSE excluded.duration END,
          last_played_at = excluded.last_played_at,
-         is_live_playback = excluded.is_live_playback,
+         is_live_playback = CASE WHEN ?14 THEN play_history.is_live_playback ELSE excluded.is_live_playback END,
          updated_at = excluded.updated_at,
          record_version = play_history.record_version + 1,
          last_modified_by_device_id = excluded.last_modified_by_device_id,
@@ -413,6 +413,7 @@ fn upsert_play_history_progress_entry(
     entry: &PlayHistoryEntry,
     device_id: &str,
     now: i64,
+    from_cast: bool,
 ) -> Result<(), String> {
     tx.execute(
         PLAY_HISTORY_PROGRESS_UPSERT_SQL,
@@ -430,6 +431,7 @@ fn upsert_play_history_progress_entry(
             now,
             now,
             device_id,
+            from_cast,
         ],
     )
     .map_err(|e| e.to_string())?;
@@ -550,6 +552,30 @@ mod track_preference_tests {
     use crate::store::track_preferences::{save_to_connection, TrackKind};
 
     #[test]
+    fn cast_checkpoints_allow_a_real_rewind_and_preserve_local_metadata() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        media_db::ensure_schema(&mut conn).unwrap();
+        let tx = conn.transaction().unwrap();
+        let original = PlayHistoryEntry {
+            path: "episode".into(), title: "My title".into(), last_position: 461.0,
+            duration: 686.0, is_pinned: true, is_live_playback: true,
+            external_audio_tracks: vec!["audio.mka".into()], ..Default::default()
+        };
+        upsert_play_history_entries(&tx, &[original], "device", 1).unwrap();
+        let mut entry = PlayHistoryEntry { path: "episode".into(), ..Default::default() };
+        for position in [470.0, 7.0, 0.0] {
+            entry.last_position = position;
+            upsert_play_history_progress_entry(&tx, &entry, "device", 2, true).unwrap();
+            let row: (String, f64, f64, bool, bool, String) = tx.query_row(
+                "SELECT title, last_position, duration, is_pinned, is_live_playback, external_audio
+                 FROM play_history WHERE path = 'episode'", [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+            ).unwrap();
+            assert_eq!(row, ("My title".into(), position, 686.0, true, true, r#"["audio.mka"]"#.into()));
+        }
+    }
+
+    #[test]
     fn stale_history_and_progress_updates_preserve_core_track_preferences() {
         let mut conn = rusqlite::Connection::open_in_memory().unwrap();
         media_db::ensure_schema(&mut conn).unwrap();
@@ -561,7 +587,7 @@ mod track_preference_tests {
         })).unwrap();
         let tx = conn.transaction().unwrap();
         upsert_play_history_entries(&tx, &[entry.clone()], "device", 2).unwrap();
-        upsert_play_history_progress_entry(&tx, &entry, "device", 3).unwrap();
+        upsert_play_history_progress_entry(&tx, &entry, "device", 3, false).unwrap();
         tx.commit().unwrap();
         let selection: (Option<i64>, Option<i64>, Option<String>, f64) = conn.query_row(
             "SELECT selected_audio_track_id, selected_subtitle_track_id, selected_audio_track_path,
@@ -616,14 +642,15 @@ pub fn save_play_history_entry(
 
 pub fn save_play_history_progress_entry(
     app: &tauri::AppHandle,
-    entry: PlayHistoryEntry,
+    entry: &PlayHistoryEntry,
+    from_cast: bool,
 ) -> Result<(), String> {
     let mut conn = media_db::open_db(app)?;
     let device_id = media_db::local_device_id(&conn)?;
     let now = media_db::now_millis();
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
 
-    upsert_play_history_progress_entry(&tx, &entry, &device_id, now)?;
+    upsert_play_history_progress_entry(&tx, entry, &device_id, now, from_cast)?;
     trim_play_history(&tx, &device_id, now)?;
 
     touch_sync_state(&tx, "play_history", now)?;

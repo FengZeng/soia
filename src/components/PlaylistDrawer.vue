@@ -9,10 +9,11 @@ import type {
 } from "../types/playlist";
 import { FAVORITES_PLAYLIST_ID } from "../types/playlist";
 import type { PlaylistDownloadMenu } from "../composables/usePlaylistDownloads";
+import { settingsLocale, translateSettingsText } from "../i18n";
 import { bilibiliPartKey } from "../utils/bilibili";
 import { getPathDisplayName } from "../utils/getPathDisplayName";
 import { getPlaybackDisplayPathWithHomePrefix } from "../utils/playbackDisplay";
-import { formatYoutubeDownloadProgress, type YoutubeDownloadProgress } from "../utils/youtubeDownloadProgress";
+import { formatPlaylistDownloadProgress, type YoutubeDownloadProgress } from "../utils/youtubeDownloadProgress";
 import PlaylistActionsMenu from "./PlaylistActionsMenu.vue";
 import PlaylistDownloadSettingsDialog from "./PlaylistDownloadSettingsDialog.vue";
 
@@ -157,6 +158,8 @@ const addButtonLabel = computed(() =>
     isInPlaylist.value ? "Add to current playlist" : "Create playlist",
 );
 
+const tr = (text: string) => translateSettingsText(settingsLocale.value, text);
+
 const downloadActionLabel: Record<DownloadAction, string> = {
     download: "Download video",
     queued: "Queued for download",
@@ -166,7 +169,7 @@ const downloadActionLabel: Record<DownloadAction, string> = {
 
 const getItemDownloadProgressLabel = (path: string) => {
     const progress = props.downloadProgress?.get(path);
-    return progress ? formatYoutubeDownloadProgress(progress) : "Downloading video…";
+    return progress ? formatPlaylistDownloadProgress(progress, tr) : tr("Downloading video…");
 };
 
 const playlistDownloadMenu = computed(() => {
@@ -855,12 +858,12 @@ watch(
                 :class="{ 'playlist-drawer__download-error--collection': !isInPlaylist }"
                 :style="!isInPlaylist ? collectionErrorStyle : undefined"
             >
-                <p role="alert">{{ visibleDownloadError }}</p>
+                <p role="alert">{{ tr(visibleDownloadError) }}</p>
                 <button
                     class="playlist-drawer__download-error-dismiss"
                     type="button"
-                    aria-label="Dismiss download error"
-                    title="Dismiss"
+                    :aria-label="tr('Dismiss download error')"
+                    :title="tr('Close')"
                     @click="dismissDownloadError"
                     @dblclick.stop
                     @keydown.space.stop
@@ -1032,8 +1035,8 @@ watch(
                                         v-if="downloadAction"
                                         class="playlist-drawer__item-action playlist-drawer__item-download"
                                         type="button"
-                                        :aria-label="downloadActionLabel[downloadAction]"
-                                        :title="downloadActionLabel[downloadAction]"
+                                        :aria-label="tr(downloadActionLabel[downloadAction])"
+                                        :title="tr(downloadActionLabel[downloadAction])"
                                         :disabled="downloadAction === 'queued' || downloadAction === 'downloading'"
                                         :aria-busy="downloadAction === 'downloading'"
                                         @click.stop="onDownloadAction(downloadAction, entry)"

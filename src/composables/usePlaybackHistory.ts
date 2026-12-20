@@ -1,7 +1,9 @@
-import { onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
+import { tauriCastingClient } from "../core-client/tauriCastingClient";
 import type { HistoryEntry } from "../types/history";
 import { normalizePlaybackKey } from "../utils/playbackDisplay";
+import { useCasting } from "./useCasting";
 
 const MAX_HISTORY = 100;
 const SAVE_DEBOUNCE_MS = 800;
@@ -62,8 +64,14 @@ const normalizeHistory = (entries: HistoryEntry[]): HistoryEntry[] => {
 export const usePlaybackHistory = () => {
     const history = ref<HistoryEntry[]>([]);
     const isReady = ref(false);
+    const casting = useCasting(tauriCastingClient);
+    const isCastOutput = computed(() =>
+        casting.isActive.value &&
+        ["playing", "paused", "buffering", "stopped"].includes(casting.snapshot.value.phase),
+    );
     let saveTimer: number | null = null;
     let pendingProgressEntry: HistoryEntry | null = null;
+    let castProgressPath: string | null = null;
 
     const clearSaveTimer = () => {
         if (saveTimer) {
@@ -108,6 +116,14 @@ export const usePlaybackHistory = () => {
         if (path && pendingProgressEntry.path !== path) return;
         pendingProgressEntry = null;
     };
+
+    // Core owns progress after handoff. Never re-stage the old local position on unmount.
+    watch(isCastOutput, (active) => {
+        if (active) discardPendingProgress();
+    }, { flush: "sync" });
+    watch(() => casting.snapshot.value.sessionId, () => {
+        castProgressPath = null;
+    }, { flush: "sync" });
 
     const discardStagedProgress = (path?: string) => {
         discardPendingProgress(path);
@@ -210,11 +226,12 @@ export const usePlaybackHistory = () => {
         duration: number,
         title: string,
         isLivePlayback: boolean,
+        allowZero = false,
     ): HistoryEntry | null => {
         const existing = findEntry(path);
         const resolvedPosition =
-            position > 0 ? position : existing?.lastPosition ?? 0;
-        if (resolvedPosition <= 0) return null;
+            allowZero || position > 0 ? position : existing?.lastPosition ?? 0;
+        if (!allowZero && resolvedPosition <= 0) return null;
 
         const entry = createPlaybackEntry(
             path,
@@ -259,18 +276,25 @@ export const usePlaybackHistory = () => {
         title = "",
         isLivePlayback = false,
     ) => {
-        if (!path || !isPlaying) return;
-        if (!Number.isFinite(position)) return;
+        const cast = isCastOutput.value;
+        if (!path || (!isPlaying && !cast)) return;
+        if (!Number.isFinite(position) || position < 0) return;
         const normalizedPath = normalizePlaybackKey(path);
         if (!normalizedPath) return;
+        if (cast) {
+            // The initial LOAD position is not a rewind of an earlier viewing.
+            if (position === 0 && castProgressPath !== normalizedPath) return;
+            castProgressPath = normalizedPath;
+        }
         const entry = updateProgressInMemory(
             normalizedPath,
             position,
             duration,
             title,
             isLivePlayback,
+            cast,
         );
-        if (!entry) return;
+        if (!entry || cast) return;
 
         queueProgressForSave(entry);
         void stageHistoryEntry(entry);
@@ -391,6 +415,7 @@ export const usePlaybackHistory = () => {
     return {
         history,
         isReady,
+        isCastOutput,
         loadHistory,
         markPlaybackStarted,
         recordProgress,

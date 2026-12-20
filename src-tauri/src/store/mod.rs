@@ -1,3 +1,4 @@
+pub(crate) mod file_stamp;
 pub mod installation_store;
 pub mod json_io;
 pub mod media_db;

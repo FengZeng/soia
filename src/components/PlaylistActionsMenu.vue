@@ -2,7 +2,7 @@
 import { computed, ref } from "vue";
 import type { PlaylistDownloadMenu } from "../composables/usePlaylistDownloads";
 import { settingsLocale, translateSettingsText } from "../i18n";
-import { formatYoutubeDownloadProgress } from "../utils/youtubeDownloadProgress";
+import { formatPlaylistDownloadProgress } from "../utils/youtubeDownloadProgress";
 
 const props = defineProps<{
     open: boolean;
@@ -46,7 +46,7 @@ const downloadLabel = computed(() => {
 const currentDownloadLabel = computed(() => {
     const download = props.download;
     return download?.state === "downloading" && download.currentVideo
-        ? formatYoutubeDownloadProgress(download.currentVideo)
+        ? formatPlaylistDownloadProgress(download.currentVideo, tr)
         : "";
 });
 

@@ -5,6 +5,7 @@ import test, { type TestContext } from "node:test";
 import { computed, effectScope, ref } from "vue";
 import ts from "typescript";
 import { FAVORITES_PLAYLIST_ID, type Playlist } from "../src/types/playlist.ts";
+import { bilibiliDownloadId } from "../src/utils/bilibili.ts";
 import type { YoutubeDownloadProgress } from "../src/utils/youtubeDownloadProgress.ts";
 
 const require = createRequire(import.meta.url);
@@ -43,6 +44,7 @@ const createHarness = (context: TestContext, playlists: Playlist[]) => {
   const loadDependency = (name: string) => {
     if (name === "vue") return { ...require(name), onMounted: () => {}, onUnmounted: () => {} };
     if (name === "../types/playlist") return { FAVORITES_PLAYLIST_ID };
+    if (name === "../utils/bilibili") return { bilibiliDownloadId };
     if (name === "@tauri-apps/api/core") {
       return {
         isTauri: () => true,

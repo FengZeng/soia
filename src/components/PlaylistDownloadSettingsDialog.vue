@@ -79,7 +79,7 @@ const { draft, defaults, loading, saving, choosing, error, reload, chooseDirecto
                         </select>
                     </label>
                 </div>
-                <p class="download-settings__hint">{{ tr("Applies to new YouTube downloads in this playlist.") }}</p>
+                <p class="download-settings__hint">{{ tr("Applies to new downloads in this playlist.") }}</p>
             </template>
             <span v-else-if="loading" role="status">{{ tr("Loading") }}…</span>
             <button v-else class="download-settings__link" type="button" @click="reload">{{ tr("Retry") }}</button>

@@ -46,6 +46,10 @@ const createCastingStore = (client: CastingClient) => {
 
     const isActive = computed(() => snapshot.value.sessionId !== null);
     const activeDeviceName = computed(() => snapshot.value.device?.name ?? "");
+    const isCurrentDevice = (device: CastDeviceDto) => {
+        const active = snapshot.value.device;
+        return isActive.value && active?.id === device.id && active.protocol === device.protocol;
+    };
     const applySnapshot = (nextSnapshot: CastSnapshotDto) => {
         if (nextSnapshot.revision >= snapshot.value.revision) {
             snapshot.value = nextSnapshot;
@@ -73,22 +77,27 @@ const createCastingStore = (client: CastingClient) => {
     };
 
     const discover = (showProgress = true) => {
+        // Retry must reach Core even when opening the popover already started a scan.
+        const retry = showProgress && !isDiscovering.value && (error.value || snapshot.value.lastError);
         if (showProgress) isDiscovering.value = true;
         else isBackgroundDiscovering.value = true;
-        if (!discoverPromise) {
-            error.value = "";
-            discoverPromise = client
-                .discover()
+        if (!discoverPromise || retry) {
+            if (showProgress) error.value = "";
+            const request = client
+                .discover(!showProgress)
                 .then((nextDevices) => {
+                    if (discoverPromise !== request) return;
                     devices.value = nextDevices;
                     devicesRevision += 1;
                 })
                 .catch((cause) => {
+                    if (discoverPromise !== request || (!showProgress && snapshot.value.lastError)) return;
                     error.value = toMessage(cause);
                 })
                 .finally(() => {
-                    discoverPromise = null;
+                    if (discoverPromise === request) discoverPromise = null;
                 });
+            discoverPromise = request;
         }
         return discoverPromise.finally(() => {
             if (showProgress) isDiscovering.value = false;
@@ -96,11 +105,12 @@ const createCastingStore = (client: CastingClient) => {
         });
     };
 
-    const connect = async (deviceId: string) => {
+    const connect = async (device: CastDeviceDto) => {
+        if (isConnecting.value || isCurrentDevice(device)) return;
         isConnecting.value = true;
         error.value = "";
         try {
-            applySnapshot(await client.connect(deviceId));
+            applySnapshot(await client.connect(device.id));
         } catch (cause) {
             error.value = toMessage(cause);
         } finally {
@@ -153,6 +163,7 @@ const createCastingStore = (client: CastingClient) => {
         isConnecting: readonly(isConnecting),
         isActive,
         activeDeviceName,
+        isCurrentDevice,
         discover,
         connect,
         disconnect,

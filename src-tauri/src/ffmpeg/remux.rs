@@ -19,6 +19,7 @@ pub(crate) struct StreamInput {
 
 #[derive(Clone)]
 pub(crate) struct RemuxInput {
+    pub(crate) id: u64,
     pub(crate) video: StreamInput,
     pub(crate) audio: StreamInput,
 }
@@ -29,13 +30,52 @@ pub(crate) enum ProgressiveFormat {
     FragmentedMp4,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RemuxEnd {
+    Eof,
+    Cancelled,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RemuxAbort {
+    Cancelled,
+    Failed(String),
+}
+
+impl From<String> for RemuxAbort {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
+#[derive(Default, Debug)]
+struct TrackProgress {
+    packets: u64,
+    last_time_us: Option<i64>,
+    eof: bool,
+}
+
+impl TrackProgress {
+    fn record(&mut self, timestamp: i64) {
+        self.packets += 1;
+        self.last_time_us = (timestamp != i64::MIN).then_some(timestamp);
+    }
+}
+
+#[derive(Default)]
+struct RemuxProgress {
+    stage: &'static str,
+    video: TrackProgress,
+    audio: TrackProgress,
+}
+
 /// Runs on a blocking worker and sends muxed byte chunks to the TCP task.
 pub(crate) fn remux_progressive(
     input: RemuxInput,
     format: ProgressiveFormat,
     cancelled: Arc<AtomicBool>,
     packets: Sender<Vec<u8>>,
-) -> Result<(), String> {
+) -> Result<RemuxEnd, String> {
     ensure_network_ready()?;
     let output = match format {
         ProgressiveFormat::MpegTs => {
@@ -60,7 +100,7 @@ pub(crate) fn remux_hls(
     output_dir: &Path,
     segment_duration_seconds: u32,
     cancelled: Arc<AtomicBool>,
-) -> Result<(), String> {
+) -> Result<RemuxEnd, String> {
     ensure_network_ready()?;
     let playlist = output_dir.join("playlist.m3u8");
     let segment_pattern = output_dir.join("segment-%05d.m4s");
@@ -94,13 +134,43 @@ fn ensure_network_ready() -> Result<(), String> {
         .copied()
 }
 
-fn remux(input: RemuxInput, target: OutputTarget, cancelled: Arc<AtomicBool>) -> Result<(), String> {
-    if cancelled.load(Ordering::Acquire) {
-        return Ok(());
-    }
+fn remux(input: RemuxInput, target: OutputTarget, cancelled: Arc<AtomicBool>) -> Result<RemuxEnd, String> {
+    let id = input.id;
+    let mut progress = RemuxProgress::default();
+    // Context cleanup can block in a trailer write. Preserve the outcome from
+    // the operation that stopped the worker, even if the GET has since closed.
+    let end = match run_remux(input, target, cancelled, &mut progress) {
+        Ok(()) => Ok(RemuxEnd::Eof),
+        Err(RemuxAbort::Cancelled) => Ok(RemuxEnd::Cancelled),
+        Err(RemuxAbort::Failed(message)) => Err(message),
+    };
+    let outcome = match &end {
+        Ok(RemuxEnd::Eof) => "eof",
+        Ok(RemuxEnd::Cancelled) => "cancelled",
+        Err(_) => "failed",
+    };
+    log::info!(
+        target: "soia::gateway",
+        "casting: remux_id={id} producer={outcome} stage={} video={:?} audio={:?} failure={:?}",
+        progress.stage, progress.video, progress.audio, end.as_ref().err(),
+    );
+    end.map_err(|error| format!("remux_id={id} stage={} {error}", progress.stage))
+}
 
-    let mut video = InputContext::open(input.video, ffi::AVMEDIA_TYPE_VIDEO, cancelled.clone())?;
-    let mut audio = InputContext::open(input.audio, ffi::AVMEDIA_TYPE_AUDIO, cancelled.clone())?;
+fn run_remux(
+    input: RemuxInput,
+    target: OutputTarget,
+    cancelled: Arc<AtomicBool>,
+    progress: &mut RemuxProgress,
+) -> Result<(), RemuxAbort> {
+    progress.stage = "open_video";
+    let mut video = InputContext::open(input.video, ffi::AVMEDIA_TYPE_VIDEO, input.id, cancelled.clone())?;
+    progress.stage = "open_audio";
+    let mut audio = InputContext::open(input.audio, ffi::AVMEDIA_TYPE_AUDIO, input.id, cancelled.clone())?;
+    if cancelled.load(Ordering::Acquire) {
+        return Err(RemuxAbort::Cancelled);
+    }
+    progress.stage = "open_output";
     let mut output = OutputContext::new(target, cancelled.clone())?;
     let video_map = output.copy_stream(&video)?;
     let audio_map = output.copy_stream(&audio)?;
@@ -108,31 +178,41 @@ fn remux(input: RemuxInput, target: OutputTarget, cancelled: Arc<AtomicBool>) ->
 
     let mut video_packet = Packet::new()?;
     let mut audio_packet = Packet::new()?;
-    let mut has_video_packet = video.read_next_selected(&mut video_packet)?;
-    let mut has_audio_packet = audio.read_next_selected(&mut audio_packet)?;
+    progress.stage = "read_video";
+    progress.video.eof = !video.read_next_selected(&mut video_packet)?;
+    progress.stage = "read_audio";
+    progress.audio.eof = !audio.read_next_selected(&mut audio_packet)?;
 
-    while has_video_packet || has_audio_packet {
+    while !progress.video.eof || !progress.audio.eof {
         if cancelled.load(Ordering::Acquire) {
-            return Ok(());
+            return Err(RemuxAbort::Cancelled);
         }
 
-        let write_video = match (has_video_packet, has_audio_packet) {
-            (true, false) => true,
-            (false, true) => false,
-            (true, true) => packet_time(video_packet.as_ref(), video_map.time_base)
-                <= packet_time(audio_packet.as_ref(), audio_map.time_base),
-            (false, false) => break,
-        };
+        let write_video = progress.audio.eof || (!progress.video.eof
+            && packet_time(video_packet.as_ref(), video_map.time_base)
+                <= packet_time(audio_packet.as_ref(), audio_map.time_base));
 
         if write_video {
+            progress.stage = "write_video";
+            let timestamp = packet_time(video_packet.as_ref(), video_map.time_base);
             output.write_packet(video_packet.as_mut(), video_map)?;
-            has_video_packet = video.read_next_selected(&mut video_packet)?;
+            progress.video.record(timestamp);
+            progress.stage = "read_video";
+            progress.video.eof = !video.read_next_selected(&mut video_packet)?;
         } else {
+            progress.stage = "write_audio";
+            let timestamp = packet_time(audio_packet.as_ref(), audio_map.time_base);
             output.write_packet(audio_packet.as_mut(), audio_map)?;
-            has_audio_packet = audio.read_next_selected(&mut audio_packet)?;
+            progress.audio.record(timestamp);
+            progress.stage = "read_audio";
+            progress.audio.eof = !audio.read_next_selected(&mut audio_packet)?;
         }
     }
 
+    progress.stage = "trailer";
+    if cancelled.load(Ordering::Acquire) {
+        return Err(RemuxAbort::Cancelled);
+    }
     output.finish()
 }
 
@@ -153,38 +233,77 @@ struct InputContext {
     raw: *mut ffi::AVFormatContext,
     selected_stream_index: c_int,
     selected_stream: *mut ffi::AVStream,
-    cancelled: Arc<AtomicBool>,
-    custom_io: Option<CustomInputIo>,
+    custom_io: CustomInputIo,
 }
 
 struct CustomInputIo {
     raw: *mut ffi::AVIOContext,
-    source: *mut crate::media_gateway::FfmpegByteStream,
+    bridge: *mut InputBridge,
+}
+
+struct InputBridge {
+    source: crate::media_gateway::FfmpegByteStream,
+    cancelled: Arc<AtomicBool>,
+    interrupted: AtomicBool,
+}
+
+impl CustomInputIo {
+    fn bridge(&self) -> &InputBridge {
+        // Only inspect the source between FFmpeg calls, while this object
+        // still owns the opaque allocation.
+        unsafe { &*self.bridge }
+    }
+
+    fn check_open(&self, result: c_int, operation: &str) -> Result<(), RemuxAbort> {
+        let bridge = self.bridge();
+        check_io(result, operation, bridge.source.read_failure(), bridge.interrupted.load(Ordering::Acquire))
+    }
+}
+
+// FFmpeg can translate an interrupted callback into invalid data, EOF or a
+// partial packet. Only an observed interruption explains such a result.
+fn check_io(result: c_int, operation: &str, read_failure: Option<&str>, interrupted: bool) -> Result<(), RemuxAbort> {
+    if let Some(failure) = read_failure {
+        return Err(RemuxAbort::Failed(failure.to_owned()));
+    }
+    if interrupted {
+        return Err(RemuxAbort::Cancelled);
+    }
+    if result < 0 {
+        return Err(RemuxAbort::Failed(format!("FFmpeg could not {operation}: {}", error_message(result))));
+    }
+    Ok(())
+}
+
+fn packet_available(result: c_int, read_failure: Option<&str>, interrupted: bool) -> Result<bool, RemuxAbort> {
+    let eof = result == ffi::AVERROR_EOF;
+    check_io(if eof { 0 } else { result }, "read an input packet", read_failure, interrupted)?;
+    Ok(!eof)
 }
 
 impl InputContext {
     fn open(
         input: StreamInput,
         media_type: c_int,
+        remux_id: u64,
         cancelled: Arc<AtomicBool>,
-    ) -> Result<Self, String> {
-        let source = input.source.open(cancelled.clone())?;
+    ) -> Result<Self, RemuxAbort> {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(RemuxAbort::Cancelled);
+        }
+        let label = if media_type == ffi::AVMEDIA_TYPE_VIDEO { "video" } else { "audio" };
+        let source = input.source.open(cancelled.clone(), remux_id, label)
+            .map_err(|_| "FFmpeg could not create a gateway input client".to_string())?;
         let mut raw = unsafe { ffi::avformat_alloc_context() };
         if raw.is_null() {
-            return Err("FFmpeg could not allocate an input context".to_string());
-        }
-        unsafe {
-            (*raw).interrupt_callback = ffi::AVIOInterruptCB {
-                callback: Some(interrupt_callback),
-                opaque: Arc::as_ptr(&cancelled).cast_mut().cast(),
-            };
+            return Err(RemuxAbort::Failed("FFmpeg could not allocate an input context".to_string()));
         }
 
-        let custom_io = match attach_custom_input_io(raw, source) {
+        let custom_io = match attach_custom_input_io(raw, source, cancelled) {
             Ok(custom_io) => custom_io,
             Err(error) => {
                 unsafe { ffi::avformat_free_context(raw) };
-                return Err(error);
+                return Err(error.into());
             }
         };
 
@@ -193,59 +312,42 @@ impl InputContext {
             ffi::avformat_open_input(&mut raw, ptr::null(), ptr::null(), &mut options)
         };
         unsafe { ffi::av_dict_free(&mut options) };
-        if result < 0 {
+        if let Err(error) = custom_io.check_open(result, "open the custom media gateway input") {
             unsafe { ffi::avformat_close_input(&mut raw) };
-            drop_custom_input_io(custom_io);
-            return Err(format!(
-                "FFmpeg could not open the custom media gateway input: {}",
-                error_message(result)
-            ));
+            return Err(error);
         }
 
         let result = unsafe { ffi::avformat_find_stream_info(raw, ptr::null_mut()) };
-        if result < 0 {
+        if let Err(error) = custom_io.check_open(result, "read media gateway stream information") {
             unsafe { ffi::avformat_close_input(&mut raw) };
-            drop_custom_input_io(custom_io);
-            return Err(format!(
-                "FFmpeg could not read media gateway stream information: {}",
-                error_message(result)
-            ));
+            return Err(error);
         }
 
         let Some((selected_stream_index, selected_stream)) =
             (unsafe { first_stream_of_type(raw, media_type) })
         else {
             unsafe { ffi::avformat_close_input(&mut raw) };
-            drop_custom_input_io(custom_io);
-            let label = if media_type == ffi::AVMEDIA_TYPE_VIDEO {
-                "video"
-            } else {
-                "audio"
-            };
-            return Err(format!("FFmpeg found no {label} stream in the media gateway input"));
+            return Err(RemuxAbort::Failed(format!("FFmpeg found no {label} stream in the media gateway input")));
         };
 
         Ok(Self {
             raw,
             selected_stream_index,
             selected_stream,
-            cancelled,
-            custom_io: Some(custom_io),
+            custom_io,
         })
     }
 
-    fn read_next_selected(&mut self, packet: &mut Packet) -> Result<bool, String> {
+    fn read_next_selected(&mut self, packet: &mut Packet) -> Result<bool, RemuxAbort> {
         loop {
-            if self.cancelled.load(Ordering::Acquire) {
-                return Ok(false);
+            if self.custom_io.bridge().cancelled.load(Ordering::Acquire) {
+                return Err(RemuxAbort::Cancelled);
             }
             unsafe { ffi::av_packet_unref(packet.raw) };
             let result = unsafe { ffi::av_read_frame(self.raw, packet.raw) };
-            if result == ffi::AVERROR_EOF || result == ffi::AVERROR_EXIT {
+            let bridge = self.custom_io.bridge();
+            if !packet_available(result, bridge.source.read_failure(), bridge.interrupted.load(Ordering::Acquire))? {
                 return Ok(false);
-            }
-            if result < 0 {
-                return Err(format!("FFmpeg could not read an input packet: {}", error_message(result)));
             }
             if unsafe { (*packet.raw).stream_index } == self.selected_stream_index {
                 return Ok(true);
@@ -259,27 +361,25 @@ impl Drop for InputContext {
         if !self.raw.is_null() {
             unsafe { ffi::avformat_close_input(&mut self.raw) };
         }
-        if let Some(custom_io) = self.custom_io.take() {
-            drop_custom_input_io(custom_io);
-        }
     }
 }
 
 fn attach_custom_input_io(
     format_context: *mut ffi::AVFormatContext,
     source: crate::media_gateway::FfmpegByteStream,
+    cancelled: Arc<AtomicBool>,
 ) -> Result<CustomInputIo, String> {
     let buffer = unsafe { ffi::av_malloc(CUSTOM_AVIO_BUFFER_SIZE) }.cast::<u8>();
     if buffer.is_null() {
         return Err("FFmpeg could not allocate an input buffer".to_string());
     }
-    let source = Box::into_raw(Box::new(source));
+    let bridge = Box::into_raw(Box::new(InputBridge { source, cancelled, interrupted: AtomicBool::new(false) }));
     let io = unsafe {
         ffi::avio_alloc_context(
             buffer,
             CUSTOM_AVIO_BUFFER_SIZE as c_int,
             0,
-            source.cast(),
+            bridge.cast(),
             Some(read_packet),
             None,
             Some(seek_input),
@@ -287,23 +387,28 @@ fn attach_custom_input_io(
     };
     if io.is_null() {
         unsafe {
-            drop(Box::from_raw(source));
+            drop(Box::from_raw(bridge));
             ffi::av_free(buffer.cast());
         }
         return Err("FFmpeg could not create a custom input stream".to_string());
     }
     unsafe {
+        (*format_context).interrupt_callback = ffi::AVIOInterruptCB {
+            callback: Some(interrupt_callback),
+            opaque: bridge.cast(),
+        };
         (*format_context).pb = io;
         (*format_context).flags |= ffi::AVFMT_FLAG_CUSTOM_IO;
     }
-    Ok(CustomInputIo { raw: io, source })
+    Ok(CustomInputIo { raw: io, bridge })
 }
 
-fn drop_custom_input_io(custom_io: CustomInputIo) {
-    let mut io = custom_io.raw;
-    unsafe {
-        ffi::avio_context_free(&mut io);
-        drop(Box::from_raw(custom_io.source));
+impl Drop for CustomInputIo {
+    fn drop(&mut self) {
+        unsafe {
+            ffi::avio_context_free(&mut self.raw);
+            drop(Box::from_raw(self.bridge));
+        }
     }
 }
 
@@ -387,6 +492,7 @@ struct CustomIo {
 
 struct PacketSink {
     cancelled: Arc<AtomicBool>,
+    interrupted: AtomicBool,
     packets: Sender<Vec<u8>>,
 }
 
@@ -430,7 +536,7 @@ impl OutputContext {
         } else if let Some(path) = filename {
             let result = unsafe { ffi::avio_open(&mut (*raw).pb, path.as_ptr(), ffi::AVIO_FLAG_WRITE) };
             if result < 0 {
-                return Err(format!("FFmpeg could not open output {}: {}", path.to_string_lossy(), error_message(result)));
+                return Err(format!("FFmpeg could not open output: {}", error_message(result)));
             }
             output.file_io_open = true;
         }
@@ -444,6 +550,7 @@ impl OutputContext {
         }
         let sink = Box::into_raw(Box::new(PacketSink {
             cancelled: self.cancelled.clone(),
+            interrupted: AtomicBool::new(false),
             packets,
         }));
         let io = unsafe {
@@ -494,18 +601,22 @@ impl OutputContext {
         })
     }
 
-    fn write_header(&mut self) -> Result<(), String> {
+    fn check_write(&self, result: c_int, operation: &str) -> Result<(), RemuxAbort> {
+        let interrupted = self.custom_io.as_ref().is_some_and(|io| unsafe {
+            (*io.sink).interrupted.load(Ordering::Acquire)
+        });
+        check_io(result, operation, None, interrupted)
+    }
+
+    fn write_header(&mut self) -> Result<(), RemuxAbort> {
         let mut options = dictionary(&self.options)?;
         let result = unsafe { ffi::avformat_write_header(self.raw, &mut options) };
         unsafe { ffi::av_dict_free(&mut options) };
-        if result < 0 {
-            return Err(format!("FFmpeg could not write the output header: {}", error_message(result)));
-        }
-        self.header_written = true;
-        Ok(())
+        self.header_written = result >= 0;
+        self.check_write(result, "write the output header")
     }
 
-    fn write_packet(&mut self, packet: *mut ffi::AVPacket, mapping: StreamMap) -> Result<(), String> {
+    fn write_packet(&mut self, packet: *mut ffi::AVPacket, mapping: StreamMap) -> Result<(), RemuxAbort> {
         unsafe {
             (*packet).stream_index = mapping.output_index;
             ffi::av_packet_rescale_ts(packet, mapping.time_base, (*mapping.output_stream).time_base);
@@ -513,24 +624,17 @@ impl OutputContext {
         let result = unsafe { ffi::av_interleaved_write_frame(self.raw, packet) };
         if result < 0 {
             unsafe { ffi::av_packet_unref(packet) };
-            if self.cancelled.load(Ordering::Acquire) {
-                return Ok(());
-            }
-            return Err(format!("FFmpeg could not write an output packet: {}", error_message(result)));
         }
-        Ok(())
+        self.check_write(result, "write an output packet")
     }
 
-    fn finish(&mut self) -> Result<(), String> {
+    fn finish(&mut self) -> Result<(), RemuxAbort> {
         if !self.header_written {
             return Ok(());
         }
         let result = unsafe { ffi::av_write_trailer(self.raw) };
         self.header_written = false;
-        if result < 0 && !self.cancelled.load(Ordering::Acquire) {
-            return Err(format!("FFmpeg could not finalize the output: {}", error_message(result)));
-        }
-        Ok(())
+        self.check_write(result, "finalize the output")
     }
 }
 
@@ -584,20 +688,29 @@ impl Drop for Packet {
 }
 
 unsafe extern "C" fn interrupt_callback(opaque: *mut c_void) -> c_int {
-    let cancelled = &*opaque.cast::<AtomicBool>();
-    cancelled.load(Ordering::Acquire) as c_int
+    let bridge = opaque.cast::<InputBridge>();
+    if (&(*bridge).cancelled).load(Ordering::Acquire) {
+        (*bridge).interrupted.store(true, Ordering::Release);
+        return 1;
+    }
+    0
 }
 
 unsafe extern "C" fn read_packet(opaque: *mut c_void, data: *mut u8, size: c_int) -> c_int {
     if opaque.is_null() || data.is_null() || size <= 0 {
         return ffi::AVERROR_EXIT;
     }
-    let source = &mut *opaque.cast::<crate::media_gateway::FfmpegByteStream>();
+    let bridge = opaque.cast::<InputBridge>();
+    let source = &mut (*bridge).source;
     let buffer = std::slice::from_raw_parts_mut(data, size as usize);
     match source.read(buffer) {
         Ok(0) => ffi::AVERROR_EOF,
         Ok(read) => read.min(c_int::MAX as usize) as c_int,
-        Err(_) => ffi::AVERROR_EXIT,
+        Err(_) if source.read_failure().is_some() => -libc::EIO,
+        Err(_) => {
+            (*bridge).interrupted.store(true, Ordering::Release);
+            ffi::AVERROR_EXIT
+        }
     }
 }
 
@@ -605,8 +718,12 @@ unsafe extern "C" fn seek_input(opaque: *mut c_void, offset: i64, whence: c_int)
     if opaque.is_null() {
         return -1;
     }
-    let source = &mut *opaque.cast::<crate::media_gateway::FfmpegByteStream>();
-    source.seek(offset, whence).unwrap_or(-1)
+    let bridge = opaque.cast::<InputBridge>();
+    let result = (*bridge).source.seek(offset, whence);
+    if result.is_err() && (&(*bridge).cancelled).load(Ordering::Acquire) {
+        (*bridge).interrupted.store(true, Ordering::Release);
+    }
+    result.unwrap_or(-1)
 }
 
 unsafe extern "C" fn write_packet(
@@ -619,13 +736,16 @@ unsafe extern "C" fn write_packet(
     }
     let sink = &*opaque.cast::<PacketSink>();
     if sink.cancelled.load(Ordering::Acquire) {
+        sink.interrupted.store(true, Ordering::Release);
         return ffi::AVERROR_EXIT;
     }
     let bytes = std::slice::from_raw_parts(data, size as usize).to_vec();
-    sink.packets
-        .blocking_send(bytes)
-        .map(|_| size)
-        .unwrap_or(ffi::AVERROR_EXIT)
+    if sink.packets.blocking_send(bytes).is_err() {
+        // The TCP future can be dropped before its cancellation guard runs.
+        sink.interrupted.store(true, Ordering::Release);
+        return ffi::AVERROR_EXIT;
+    }
+    size
 }
 
 fn dictionary(values: &[(String, String)]) -> Result<*mut ffi::AVDictionary, String> {
@@ -667,7 +787,49 @@ fn error_message(error: c_int) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::ensure_network_ready;
+    use super::{check_io, ensure_network_ready, ffi, packet_available, write_packet, PacketSink, RemuxAbort};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    #[test]
+    fn only_a_clean_demuxer_eof_ends_a_track() {
+        assert_eq!(packet_available(0, None, false), Ok(true));
+        assert_eq!(packet_available(ffi::AVERROR_EOF, None, false), Ok(false));
+        for result in [ffi::AVERROR_EXIT, -libc::EIO] {
+            assert!(matches!(packet_available(result, None, false), Err(RemuxAbort::Failed(_))));
+        }
+    }
+
+    #[test]
+    fn avio_failure_takes_precedence_over_eof_and_partial_packets() {
+        let failure = "AVIO read failed kind=UnexpectedEof offset=42";
+        for result in [ffi::AVERROR_EOF, ffi::AVERROR_EXIT, -libc::EIO, 0] {
+            for interrupted in [false, true] {
+                assert_eq!(packet_available(result, Some(failure), interrupted), Err(RemuxAbort::Failed(failure.into())));
+                assert_eq!(check_io(result, "open", Some(failure), interrupted), Err(RemuxAbort::Failed(failure.into())));
+            }
+            assert_eq!(packet_available(result, None, true), Err(RemuxAbort::Cancelled));
+        }
+    }
+
+    #[test]
+    fn output_only_reports_cancellation_when_the_callback_aborted() {
+        for cancelled in [false, true] {
+            let (packets, receiver) = tokio::sync::mpsc::channel(1);
+            let mut sink = PacketSink {
+                cancelled: Arc::new(AtomicBool::new(cancelled)),
+                interrupted: AtomicBool::new(false),
+                packets,
+            };
+            // A late cancellation flag alone cannot turn an FFmpeg error into an interruption.
+            let observed = || sink.interrupted.load(Ordering::Acquire);
+            assert!(matches!(check_io(-libc::EIO, "write", None, observed()), Err(RemuxAbort::Failed(_))));
+            drop(receiver);
+            let result = unsafe { write_packet(std::ptr::from_mut(&mut sink).cast(), [1u8].as_ptr(), 1) };
+            assert_eq!(result, ffi::AVERROR_EXIT);
+            assert_eq!(check_io(result, "write", None, sink.interrupted.load(Ordering::Acquire)), Err(RemuxAbort::Cancelled));
+        }
+    }
 
     #[test]
     fn initializes_the_bundled_ffmpeg_network_api() {

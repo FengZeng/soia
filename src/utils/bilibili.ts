@@ -15,6 +15,8 @@ const archiveBvid = (digits: string): string | null => {
   return id.join("");
 };
 
+// Share and collection links need discovery in Core before a download
+// can be associated with a specific video and part.
 const bilibiliVideo = (source: string) => {
   if (!/bilibili\.com/i.test(source)) return null;
   let url: URL;
@@ -46,4 +48,9 @@ export const bilibiliPartKey = (source: string): string | null => {
   if (!video) return null;
   const page = video.part === 1 ? "" : `?p=${video.part}`;
   return `https://www.bilibili.com/video/${video.id}${page}`;
+};
+
+export const bilibiliDownloadId = (source: string): string | null => {
+  const video = bilibiliVideo(source);
+  return video ? `bili.${video.id}.p${video.part}` : null;
 };

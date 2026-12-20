@@ -34,7 +34,9 @@ async fn resolve_source(app: &tauri::AppHandle, source: &str) -> Result<String, 
     let (protocol, url) = match parse_playback_source(source) {
         PlaybackSource::Webdav { .. } | PlaybackSource::Smb { .. } | PlaybackSource::DirectSmbUrl => {
             let resolved = crate::playback_source::resolve::resolve(app, source).await?;
-            return Ok(crate::playback_source::load::prepare(app, resolved, None).await?.playback_url);
+            return Ok(crate::playback_source::load::prepare(
+                app, resolved, None, crate::playback_source::load::SourceLoadTarget::Local,
+            ).await?.playback_url);
         }
         PlaybackSource::Dlna { resource_url, .. } => ("dlna", resource_url),
         PlaybackSource::Local { path } => {

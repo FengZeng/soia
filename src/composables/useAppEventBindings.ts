@@ -169,7 +169,8 @@ export const useAppEventBindings = ({
             error: snapshot.sourceLoadError,
             revision: snapshot.revision,
         });
-        if (onProgress) {
+        // A load can change the UI source before the previous output stops reporting.
+        if (onProgress && (!snapshot.playbackKey || snapshot.playbackKey === player.state.media.url)) {
             onProgress({
                 time_pos: snapshot.position,
                 duration: snapshot.duration,

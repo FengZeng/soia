@@ -8,7 +8,7 @@ use super::progress::{read_progress, YoutubeDownloadProgress};
 
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(4 * 60 * 60);
 const STOP_TIMEOUT: Duration = Duration::from_secs(2);
-pub(super) const DOWNLOAD_CANCELLED: &str = "The YouTube download was cancelled.";
+pub(super) const DOWNLOAD_CANCELLED: &str = "The video download was cancelled.";
 
 pub(super) async fn download_file(
     mut command: Command,

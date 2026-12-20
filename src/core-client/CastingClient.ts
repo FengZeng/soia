@@ -12,7 +12,7 @@ export type CastingDevicesListener = (devices: CastDeviceDto[]) => void;
 export interface CastingClient {
     getSnapshot(): Promise<CastSnapshotDto>;
     getDevices(): Promise<CastDeviceDto[]>;
-    discover(): Promise<CastDeviceDto[]>;
+    discover(background?: boolean): Promise<CastDeviceDto[]>;
     connect(deviceId: string): Promise<CastSnapshotDto>;
     pause(): Promise<CastSnapshotDto>;
     play(): Promise<CastSnapshotDto>;

@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+#[cfg(test)]
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -6,7 +7,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::Connection;
 use tauri::AppHandle;
 
-use super::{destination, is_media_name};
+use super::desktop;
 use crate::store::{media_db, youtube_downloads::{self, IndexedDownload}};
 
 #[derive(serde::Serialize)]
@@ -25,24 +26,10 @@ pub(crate) struct DeletionPlan {
     preview: Preview,
 }
 
-fn inspect(entry: &IndexedDownload) -> Option<(String, u64)> {
-    let id = &entry.video_id;
-    let path = &entry.path;
-    if id.len() != 11 || !id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
-        || !path.is_absolute() || !is_media_name(path, id)
-    {
-        return None;
-    }
-    destination::check_directory(path.parent()?).ok()?;
-    let metadata = fs::symlink_metadata(path).ok()?;
-    if !metadata.is_file() || metadata.len() == 0 {
-        return None;
-    }
-    let stamp = youtube_downloads::file_stamp(&metadata)?;
-    if entry.stamp.as_ref().is_some_and(|saved| saved != &stamp) {
-        return None;
-    }
-    Some((stamp, metadata.len()))
+fn inspect(entry: &IndexedDownload) -> Option<u64> {
+    // A legacy path alone is enough for playback, never for removal.
+    let stamp = entry.stamp.as_deref()?;
+    desktop::inspect(&entry.path, &entry.video_id, Some(stamp))
 }
 
 fn local_path(value: String) -> Option<PathBuf> {
@@ -76,8 +63,8 @@ impl DeletionPlan {
         // files previewed, including when another download finishes during confirmation.
         let mut hasher = DefaultHasher::new();
         playlist_id.hash(&mut hasher);
-        for mut entry in entries {
-            let Some((stamp, size)) = inspect(&entry) else {
+        for entry in entries {
+            let Some(size) = inspect(&entry) else {
                 unavailable += 1;
                 continue;
             };
@@ -91,8 +78,7 @@ impl DeletionPlan {
             }
             bytes += size;
             entry.path.hash(&mut hasher);
-            stamp.hash(&mut hasher);
-            entry.stamp = Some(stamp);
+            entry.stamp.hash(&mut hasher);
             files.push(entry);
         }
         let token = format!("{:016x}", hasher.finish());

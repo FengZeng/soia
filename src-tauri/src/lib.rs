@@ -474,6 +474,12 @@ fn cleanup_casting_on_exit(app_handle: &tauri::AppHandle) {
     let Some(state) = app_handle.try_state::<AppState>() else {
         return;
     };
+    if matches!(
+        core::playback_service::PlaybackService::current_output_target(&state),
+        core::playback_service::PlaybackOutputTarget::Cast { .. }
+    ) {
+        state.playback_service.save_cast_progress(app_handle, &state);
+    }
     state.casting_service.revoke_active_media_lease();
     let app = app_handle.clone();
     tauri::async_runtime::spawn(async move {
@@ -580,6 +586,8 @@ pub fn run() {
             #[cfg(desktop)]
             ytdlp::downloads::deletion::preview_playlist_deletion,
             commands::window::set_window_controls_visible,
+            #[cfg(target_os = "macos")]
+            commands::window::macos_window_work_areas,
             commands::window::apply_window_appearance,
             commands::window::set_window_vibrancy_visible,
             commands::window::sync_mpv_render_target,

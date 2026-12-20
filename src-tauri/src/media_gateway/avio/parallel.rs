@@ -140,7 +140,8 @@ fn fetch_blocking_parallel_range(
         Ok(())
     };
     check_cancelled()?;
-    let mut response = request.fetch(range.start, Some(range.end), Some(reader_cancelled))?;
+    let mut response = request.fetch(range.start, Some(range.end), Some(reader_cancelled))
+        .map_err(|error| format!("{error:?}"))?;
     validate_range_response(response.status(), response.headers(), range, total_size)?;
 
     let expected_size = range.len() as usize;

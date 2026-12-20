@@ -13,6 +13,7 @@ use url::Url;
 pub(crate) enum CastMediaSource {
     LocalFile {
         path: PathBuf,
+        download_stamp: Option<String>,
     },
     Http {
         url: String,
@@ -55,7 +56,7 @@ impl CastMediaSource {
         position: f64,
     ) -> Result<CastMediaDescriptor, String> {
         let (url, mime_type) = match self {
-            Self::LocalFile { path } => {
+            Self::LocalFile { path, download_stamp } => {
                 if is_local_hls_path(&path) {
                     return Err(local_hls_not_supported_error());
                 }
@@ -65,6 +66,7 @@ impl CastMediaSource {
                         cast_session_id,
                         receiver_ip,
                         &path,
+                        download_stamp,
                     )?,
                     Some(crate::media_gateway::infer_media_mime(&path).to_string()),
                 )
@@ -146,10 +148,36 @@ impl CastMediaSource {
     }
 }
 
+pub(crate) struct VerifiedDownload {
+    pub path: PathBuf,
+    stamp: String,
+}
+
+pub(crate) async fn verified_download(
+    app: &tauri::AppHandle,
+    playback_key: &str,
+) -> Option<VerifiedDownload> {
+    match crate::ytdlp::downloads::find_verified(app, playback_key).await {
+        Ok(Some((path, stamp))) if path.to_str().is_some() => Some(VerifiedDownload { path, stamp }),
+        Ok(_) => None,
+        Err(_) => {
+            warn!("Could not verify the downloaded video for casting, resolving the online source");
+            None
+        }
+    }
+}
+
 pub(crate) async fn resolve(
     app: &tauri::AppHandle,
     playback_key: &str,
+    download: Option<VerifiedDownload>,
 ) -> Result<CastMediaSource, String> {
+    if let Some(download) = download {
+        return Ok(CastMediaSource::LocalFile {
+            path: download.path,
+            download_stamp: Some(download.stamp),
+        });
+    }
     let source = crate::playback_source::resolve::resolve(app, playback_key).await?;
     let media_source = from_resolved(app, source)?;
     let CastMediaSource::Http {
@@ -334,7 +362,7 @@ fn local_file_source(path: PathBuf) -> Result<CastMediaSource, String> {
     if is_local_hls_path(&path) {
         return Err(local_hls_not_supported_error());
     }
-    Ok(CastMediaSource::LocalFile { path })
+    Ok(CastMediaSource::LocalFile { path, download_stamp: None })
 }
 
 fn is_local_hls_path(path: &Path) -> bool {

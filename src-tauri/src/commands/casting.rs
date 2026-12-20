@@ -9,7 +9,7 @@ use self::autoplay::CastAutoplay;
 pub(crate) use self::evidence::CastEndOfFile;
 use crate::casting::{CastLoadError, CastLoadGuard, CastMediaSource, CastProtocolCommand};
 use crate::commands::navigation::CastAdvanceOutcome;
-use crate::core::playback_service::PlaybackService;
+use crate::core::playback_service::{PlaybackOutputTarget, PlaybackService};
 use crate::protocol::{CastDeviceDto, CastErrorCodeDto, CastErrorDto, CastPhaseDto, CastProtocolDto, CastSnapshotDto};
 use crate::AppState;
 use std::net::Ipv4Addr;
@@ -36,8 +36,9 @@ pub(crate) fn get_cast_devices(state: tauri::State<'_, AppState>) -> Vec<CastDev
 pub(crate) async fn discover_cast_devices(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
+    background: Option<bool>,
 ) -> Result<Vec<CastDeviceDto>, CastErrorDto> {
-    let result = state.casting_service.discover().await;
+    let result = state.casting_service.discover_devices(background.unwrap_or(false)).await;
     let snapshot = state.casting_service.current_snapshot();
     emit_cast_snapshot(&app, &snapshot);
     if let Ok(devices) = &result {
@@ -52,23 +53,37 @@ pub(crate) async fn connect_cast_device(
     state: tauri::State<'_, AppState>,
     device_id: String,
 ) -> Result<CastSnapshotDto, CastErrorDto> {
+    // A stale device list can dispatch a click before the active snapshot arrives.
+    // Return the existing session without resolving the media or replacing the transport.
+    let cast = state.casting_service.current_snapshot();
+    if cast.session_id.is_some() && cast.device.as_ref().is_some_and(|device| device.id == device_id) {
+        return Ok(cast);
+    }
     let generation = state.playback_load_coordinator.current();
-    let playback = state.playback_state.current();
-    let output = crate::core::playback_service::PlaybackService::current_output_target(&state);
+    let (playback, download_failed) = state.playback_state.current_for_cast();
+    let output = PlaybackService::current_output_target(&state);
     let playback_key = playback.playback_key.clone().ok_or_else(|| media_error("no current playback source"))?;
-    let source = state.playback_load_coordinator.run_until_current(generation,
-        crate::casting::source::resolve(&app, &playback_key),
-    ).await.ok_or_else(|| media_error("playback source changed while preparing casting"))?
+    let source = state.playback_load_coordinator.run_until_current(generation, async {
+        let download = if download_failed { None } else {
+            crate::casting::source::verified_download(&app, &playback_key).await
+        };
+        crate::casting::source::resolve(&app, &playback_key, download).await
+    }).await.ok_or_else(|| media_error("playback source changed while preparing casting"))?
         .map_err(|error| media_error(&error))?;
     let _playback_command_lock = state.playback_command_lock.lock().await;
     let cancellation_revision = state.playback_load_coordinator.cancellation_revision();
-    let current = state.playback_state.current();
+    let (current, current_download_failed) = state.playback_state.current_for_cast();
     if state.playback_load_coordinator.current() != generation
         || current.playback_session_id != playback.playback_session_id
+        || current_download_failed != download_failed
         || current.source_loading
-        || crate::core::playback_service::PlaybackService::current_output_target(&state) != output
+        || PlaybackService::current_output_target(&state) != output
     {
         return Err(media_error("playback source changed while preparing casting"));
+    }
+    let switching_receiver = matches!(output, PlaybackOutputTarget::Cast { .. });
+    if switching_receiver {
+        state.playback_service.save_cast_progress(&app, &state);
     }
     let title = current.title.clone();
     let duration = (current.duration > 0.0).then_some(current.duration);
@@ -139,6 +154,15 @@ pub(crate) async fn connect_cast_device(
         },
         Err(error) => Err(error),
     };
+    if result.is_err() && switching_receiver && PlaybackService::current_output_target(&state) == PlaybackOutputTarget::LocalMpv {
+        // The old transport was already released. Restore its last position
+        // only if the new selection actually displaced it.
+        if let Err(error) = state.playback_service.restore_local_after_cast(position) {
+            log::warn!("Could not restore local playback after receiver switch failed: {error:?}");
+        }
+        let snapshot = state.playback_service.finish_cast_output(&app, &state, position);
+        crate::commands::playback::emit_playback_snapshot(&app, &snapshot);
+    }
     emit_cast_snapshot(&app, &state.casting_service.current_snapshot());
     if result.is_ok() {
         if let Some(snapshot) = state.playback_service.activate_cast_output(&state) {
@@ -222,26 +246,20 @@ pub(crate) async fn disconnect_active_cast_locked(
         log::debug!("Remote stop before disconnect failed: {}", error.message);
     }
     let result = state.casting_service.disconnect().await;
-    let result = match result {
-        Ok(snapshot) if should_restore_local => match state
-            .playback_service
-            .restore_local_after_cast(last_position)
-        {
-            Ok(()) => {
-                let playback_snapshot = state.playback_service.finish_cast_output(state, last_position);
-                crate::commands::playback::emit_playback_snapshot(app, &playback_snapshot);
-                Ok(snapshot)
-            }
-            Err(error) => Err(CastErrorDto {
-                code: CastErrorCodeDto::CommandFailed,
-                message: format!("could not restore local playback after casting: {error:?}"),
-                device_id: snapshot_before_stop.device.map(|device| device.id),
-            }),
-        },
-        other => other,
+    let restored = if should_restore_local {
+        let restored = state.playback_service.restore_local_after_cast(last_position);
+        let playback_snapshot = state.playback_service.finish_cast_output(app, state, last_position);
+        crate::commands::playback::emit_playback_snapshot(app, &playback_snapshot);
+        restored.map_err(|error| CastErrorDto {
+            code: CastErrorCodeDto::CommandFailed,
+            message: format!("could not restore local playback after casting: {error:?}"),
+            device_id: snapshot_before_stop.device.map(|device| device.id),
+        })
+    } else {
+        Ok(())
     };
     emit_cast_snapshot(app, &state.casting_service.current_snapshot());
-    result
+    result.and_then(|snapshot| restored.map(|_| snapshot))
 }
 
 fn create_descriptor(
@@ -394,13 +412,13 @@ pub(crate) fn start_cast_status_poll(app: tauri::AppHandle, session_id: String, 
                     }
                     let playback_snapshot = state
                         .playback_service
-                        .finish_cast_output(&state, last_confirmed_position);
+                        .finish_cast_output(&app, &state, last_confirmed_position);
                     crate::commands::playback::emit_playback_snapshot(&app, &playback_snapshot);
                     break;
                 }
             };
             let mut playback_command_lock = state.playback_command_lock.lock().await;
-            let (snapshot, sample) = state.casting_service.current_receiver_sample();
+            let (mut snapshot, sample) = state.casting_service.current_receiver_sample();
             if snapshot.session_id.as_deref() != Some(session_id.as_str())
                 || state.playback_state.current().playback_session_id != playback_session_id
                 || matches!(snapshot.phase, CastPhaseDto::Error | CastPhaseDto::Disconnected)
@@ -426,6 +444,10 @@ pub(crate) fn start_cast_status_poll(app: tauri::AppHandle, session_id: String, 
             // stop must preserve the latest one, including a seek back to zero.
             let Some(playback_snapshot) = state.playback_service.sync_cast_output(&state) else { break; };
             crate::commands::playback::emit_playback_snapshot(&app, &playback_snapshot);
+            state.playback_service.poll_cast_progress(&app, &state, &playback_snapshot);
+            // End detection must use the actual sample, never the held resume clock.
+            snapshot.position = sample.position.unwrap_or_default();
+            snapshot.duration = sample.duration.unwrap_or_default();
             if is_dlna {
                 if let Some(deadline) = dlna_end::fast_poll_deadline(&snapshot, &sample, poll_started) {
                     next_poll = deadline;
@@ -469,7 +491,7 @@ pub(crate) fn start_cast_status_poll(app: tauri::AppHandle, session_id: String, 
                     error
                 );
             }
-            let playback_snapshot = state.playback_service.finish_cast_output(&state, position);
+            let playback_snapshot = state.playback_service.finish_cast_output(&app, &state, position);
             crate::commands::playback::emit_playback_snapshot(&app, &playback_snapshot);
             emit_cast_snapshot(&app, &state.casting_service.current_snapshot());
             drop(playback_command_lock);

@@ -55,8 +55,9 @@ pub(crate) fn create_cast_local_file_media_url(
     session_id: &str,
     receiver_ip: Ipv4Addr,
     file_path: &Path,
+    download_stamp: Option<String>,
 ) -> Result<String, String> {
-    let backend = LocalFileMediaSourceBackend::new(file_path)?;
+    let backend = LocalFileMediaSourceBackend::new_checked(file_path, download_stamp)?;
     create_cast_media_url_for_backend(app_handle, session_id, receiver_ip, move |_| Arc::new(backend))
 }
 

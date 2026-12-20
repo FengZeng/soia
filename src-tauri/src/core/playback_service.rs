@@ -1,3 +1,4 @@
+use super::cast_history::{CastHistory, SaveReason};
 use super::state::PlaybackSnapshot;
 use crate::casting::CastProtocolCommand;
 use crate::protocol::{
@@ -44,6 +45,7 @@ pub(crate) struct PlaybackService {
     sender: mpsc::Sender<QueuedCommand>,
     recent_results: Mutex<VecDeque<CachedCommandResult>>,
     local_presentation_before_cast: Mutex<Option<LocalPlaybackPresentation>>,
+    cast_history: CastHistory,
     commands_in_flight: super::playback_loading::CommandResultFlights,
 }
 
@@ -83,6 +85,7 @@ impl PlaybackService {
             sender,
             recent_results: Mutex::new(VecDeque::with_capacity(COMMAND_RESULT_CACHE_CAPACITY)),
             local_presentation_before_cast: Mutex::new(None),
+            cast_history: Default::default(),
             commands_in_flight: Default::default(),
         }
     }
@@ -179,8 +182,18 @@ impl PlaybackService {
         position.filter(|position| cast.phase != CastPhaseDto::Stopped || *position > 0.0)
     }
 
+    pub(crate) fn save_cast_progress(&self, app: &tauri::AppHandle, state: &AppState) {
+        let playback = state.playback_state.current();
+        self.cast_history.save(app, state, &playback, SaveReason::Flush);
+    }
+
+    pub(crate) fn poll_cast_progress(&self, app: &tauri::AppHandle, state: &AppState, snapshot: &crate::protocol::PlaybackSnapshotDto) {
+        self.cast_history.save(app, state, snapshot, SaveReason::Sample);
+    }
+
     pub(crate) fn finish_cast_output(
         &self,
+        app: &tauri::AppHandle,
         state: &AppState,
         position: f64,
     ) -> crate::protocol::PlaybackSnapshotDto {
@@ -189,7 +202,7 @@ impl PlaybackService {
             .lock()
             .ok()
             .and_then(|mut presentation| presentation.take());
-        state.playback_state.update(|snapshot| {
+        let playback = state.playback_state.update(|snapshot| {
             snapshot.position = position.max(0.0);
             snapshot.buffered_position = snapshot.position;
             snapshot.is_playing = false;
@@ -199,7 +212,9 @@ impl PlaybackService {
                 snapshot.volume = local_presentation.volume;
                 snapshot.muted = local_presentation.muted;
             }
-        })
+        });
+        self.cast_history.save(app, state, &playback, SaveReason::Flush);
+        playback
     }
 
     fn execute_local_queued(&self, command: PlaybackCommandDto) -> Result<(), CoreErrorDto> {
@@ -285,7 +300,7 @@ impl PlaybackService {
                     .playback_session_id
                     .as_deref(),
             )?;
-            let result = self.execute_cast_command(state, &envelope);
+            let result = self.execute_cast_command(app, state, &envelope);
             let result = result.await;
             self.cache_result(&envelope.client_id, &envelope.command_id, result.clone());
             return result;
@@ -371,11 +386,12 @@ impl PlaybackService {
 
     async fn execute_cast_command(
         &self,
+        app: &tauri::AppHandle,
         state: &AppState,
         envelope: &CommandEnvelopeDto,
     ) -> Result<CommandResultDto, CoreErrorDto> {
         if matches!(&envelope.command, PlaybackCommandDto::Stop) {
-            return self.stop_cast_output(state, &envelope.command_id).await;
+            return self.stop_cast_output(app, state, &envelope.command_id).await;
         }
         let command = if let Some(command) = cast_playback_control(&envelope.command)? {
             command
@@ -391,14 +407,22 @@ impl PlaybackService {
                 message: "this control is not supported by the active cast output".into(),
             });
         };
-        state
-            .casting_service
-            .command(command)
-            .await
-            .map_err(casting_error)?;
+        let seek = matches!(command, CastProtocolCommand::SeekAbsolute { .. } | CastProtocolCommand::SeekRelative { .. });
+        let previous = state.playback_state.current();
+        if let Err(error) = state.casting_service.command(command).await {
+            // A failed control relinquishes the receiver, just like a failed poll.
+            if let Err(restore) = self.restore_local_after_cast(previous.position) {
+                log::warn!("Could not restore local playback after cast control failed: {restore:?}");
+            }
+            let snapshot = self.finish_cast_output(app, state, previous.position);
+            crate::commands::playback::emit_playback_snapshot(app, &snapshot);
+            crate::commands::casting::emit_cast_snapshot(app, &state.casting_service.current_snapshot());
+            return Err(casting_error(error));
+        }
         let snapshot = self.sync_cast_output(state).ok_or_else(|| CoreErrorDto::ExecutionFailed {
             message: "cast output ended before the command completed".to_string(),
         })?;
+        self.cast_history.save(app, state, &snapshot, if seek { SaveReason::Seek } else { SaveReason::Sample });
         Ok(CommandResultDto {
             command_id: envelope.command_id.clone(),
             applied_snapshot_revision: snapshot.revision,
@@ -407,6 +431,7 @@ impl PlaybackService {
 
     async fn stop_cast_output(
         &self,
+        app: &tauri::AppHandle,
         state: &AppState,
         command_id: &str,
     ) -> Result<CommandResultDto, CoreErrorDto> {
@@ -417,9 +442,15 @@ impl PlaybackService {
         if let Err(error) = state.casting_service.command(CastProtocolCommand::Stop).await {
             log::debug!("casting: remote stop from playback command failed: {}", error.message);
         }
-        state.casting_service.disconnect().await.map_err(casting_error)?;
-        self.restore_local_after_cast(position)?;
-        let snapshot = self.finish_cast_output(state, position);
+        let disconnected = state.casting_service.disconnect().await;
+        let restored = self.restore_local_after_cast(position);
+        let snapshot = self.finish_cast_output(app, state, position);
+        if disconnected.is_err() || restored.is_err() {
+            crate::commands::playback::emit_playback_snapshot(app, &snapshot);
+            crate::commands::casting::emit_cast_snapshot(app, &state.casting_service.current_snapshot());
+        }
+        disconnected.map_err(casting_error)?;
+        restored?;
         Ok(CommandResultDto {
             command_id: command_id.to_string(),
             applied_snapshot_revision: snapshot.revision,
