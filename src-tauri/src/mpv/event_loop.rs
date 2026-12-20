@@ -6,6 +6,7 @@ use super::ffi::{
 use super::hdr_output::HdrOutputController;
 use super::logging::{failure_line, FileTiming};
 use super::series_match::SeriesMatcher;
+use crate::core::state::{cast_recovery_error, CastMirror};
 use crate::media_gateway::{PlaybackEntries, PlaybackEntryEnd};
 use crate::AppState;
 use log::{debug, error, info, trace, warn};
@@ -112,7 +113,7 @@ fn notify_current_playback(
     notify: impl FnOnce(Option<PlaybackEventIdentity>),
 ) {
     if let Some((generation, key)) = playback {
-        coordinator.execute_if_current(*generation, || {
+        coordinator.execute_if_mpv_current(*generation, || {
             notify(Some(PlaybackEventIdentity {
                 generation: *generation,
                 playback_key: key.clone(),
@@ -1239,6 +1240,11 @@ pub(super) fn mpv_event_loop(
                         (elapsed_ms, paused)
                     });
                     let state: tauri::State<'_, AppState> = app_handle.state();
+                    if notify_file_loaded {
+                        if let Some((generation, key)) = loaded_playback.as_ref().or(redirected_playback.as_ref()) {
+                            state.playback_state.observe_cast_mirror(*generation, key, false);
+                        }
+                    }
                     notify_current_playback(
                         &state.playback_load_coordinator,
                         loaded_playback.as_ref().or(redirected_playback.as_ref()),
@@ -2015,15 +2021,23 @@ pub(super) fn mpv_event_loop(
                         let state: tauri::State<'_, AppState> = app_handle.state();
                         // Read before taking the coordinator's current-generation guard.
                         let resolution_error = state.playback_load_coordinator.resolution_error(*generation);
-                        let _ = state.playback_load_coordinator.execute_if_current(*generation, || {
-                            crate::commands::playback::publish_source_load_state(
-                                &app_handle,
-                                &state,
-                                false,
-                                Some(key.clone()),
-                                Some(playback_error_message(playback_error, key, resolution_error.as_deref())),
-                            );
-                        });
+                        // A successful receiver LOAD owns playback. mpv may still
+                        // fail to open the paused local copy asynchronously.
+                        let mirror = state.playback_state.observe_cast_mirror(*generation, key, true);
+                        if mirror != CastMirror::Inactive {
+                            info!("Local cast mirror failed generation={generation} previous={mirror:?}");
+                        }
+                        if matches!(mirror, CastMirror::Inactive | CastMirror::Returning { .. }) {
+                            let _ = state.playback_load_coordinator.execute_if_mpv_current(*generation, || {
+                                let message = match mirror {
+                                    CastMirror::Returning { interrupted } => cast_recovery_error(interrupted).to_owned(),
+                                    _ => playback_error_message(playback_error, key, resolution_error.as_deref()),
+                                };
+                                crate::commands::playback::publish_source_load_state(
+                                    &app_handle, &state, false, Some(key.clone()), Some(message),
+                                );
+                            });
+                        }
                     }
                     eof_reached.store(reason == 0, Ordering::SeqCst);
                     if reason == 0 && end_file_emitted_for_current_item {
@@ -2147,6 +2161,39 @@ mod tests {
         assert_eq!(events, vec![serde_json::json!({
             "generation": current.0, "playbackKey": "same.mp4",
         })]);
+    }
+
+    #[test]
+    fn cast_mirror_restart_survives_uncommitted_navigation_but_not_a_replacement() {
+        let coordinator = PlaybackLoadCoordinator::new();
+        let key = "part-4".to_string();
+        let original = (coordinator.begin_target(key.clone()), key.clone());
+        let revision = coordinator.cancellation_revision();
+        let rejected = coordinator.begin_request_if_not_cancelled(
+            revision, "unavailable".into(), None, true,
+        ).unwrap();
+        coordinator.update_target(rejected, key.clone());
+        assert!(coordinator.execute_if_current(original.0, || ()).is_none());
+        let mut notified = Vec::new();
+        notify_current_playback(&coordinator, Some(&original), |id| notified.push(id.unwrap().generation));
+        assert_eq!(notified, [original.0]);
+
+        // Neither a second navigation nor a disconnect veto has replaced the file.
+        let (next, _) = coordinator.begin_navigation_if_not_cancelled(revision, true).unwrap();
+        assert!(coordinator.commit_if_current::<()>(next, None, || None).is_none());
+        notify_current_playback(&coordinator, Some(&original), |id| notified.push(id.unwrap().generation));
+        assert_eq!(notified, [original.0, original.0]);
+
+        // Even a same-key LOAD owns a new callback identity once committed.
+        let (replacement, _) = coordinator.begin_navigation_from_eof(next, &key, true).unwrap();
+        coordinator.commit_if_current(replacement, None, || Some(Ok(()))).unwrap().unwrap();
+        notify_current_playback(&coordinator, Some(&original), |_| panic!("stale mirror"));
+        let active = (replacement, key);
+        notify_current_playback(&coordinator, Some(&active), |id| notified.push(id.unwrap().generation));
+        assert_eq!(notified.last(), Some(&replacement));
+        coordinator.begin_navigation_if_not_cancelled(revision, true).unwrap();
+        coordinator.cancel();
+        notify_current_playback(&coordinator, Some(&active), |_| panic!("stopped mirror"));
     }
 
     #[test]

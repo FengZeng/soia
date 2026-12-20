@@ -5,6 +5,7 @@ export type PlaybackEventIdentity = {
 
 export type PlaybackLoadPreparedPayload = PlaybackEventIdentity & {
   resumePosition: number;
+  castAccepted?: boolean;
   requestId?: string | null;
   continuationOf?: number;
 };

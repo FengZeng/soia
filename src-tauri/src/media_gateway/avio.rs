@@ -9,7 +9,7 @@ use super::http::request::{
     blocking_retry_after_delay, retryable_upstream_status, wait_until_source_available_blocking,
     FETCH_REMOTE_MAX_RETRIES, FETCH_REMOTE_RETRY_DELAY,
 };
-use super::http::parse_http_url;
+use super::http::{parse_http_url, AudioUpstream};
 use super::metrics::DownloadSpeedRecorder;
 use super::range::{
     is_parallel_range_excluded_url, parallel_range_enabled, parse_content_range, validate_range_response,
@@ -24,6 +24,7 @@ use log::{debug, warn};
 use reqwest::blocking::{Client as BlockingClient, Response as BlockingResponse};
 use reqwest::header::{CONTENT_LENGTH, CONTENT_RANGE};
 use reqwest::{Method, StatusCode};
+use std::collections::VecDeque;
 use std::io::{ErrorKind, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -38,6 +39,7 @@ use tokio::sync::Semaphore;
 pub(crate) struct FfmpegAvioInput {
     upstream: Arc<HttpUpstream>,
     available_at: Option<i64>,
+    audio_fallbacks: VecDeque<AudioUpstream>,
     app_handle: AppHandle,
     download_speed_meter: DownloadSpeedMeterHandle,
 }
@@ -46,6 +48,7 @@ pub(crate) struct FfmpegByteStream {
     trace: Arc<str>,
     upstream: Arc<HttpUpstream>,
     available_at: Option<i64>,
+    audio_fallbacks: VecDeque<AudioUpstream>,
     client: BlockingClient,
     response: Option<SequentialResponse>,
     sequential_version: Option<RangeVersion>,
@@ -205,12 +208,18 @@ pub(crate) fn create_ffmpeg_avio_input(
     Ok(FfmpegAvioInput {
         upstream: Arc::new(HttpUpstream::new(url, options)),
         available_at,
+        audio_fallbacks: VecDeque::new(),
         app_handle,
         download_speed_meter,
     })
 }
 
 impl FfmpegAvioInput {
+    pub(super) fn with_audio_fallbacks(mut self, tracks: &[crate::ytdlp::AudioFallback]) -> Self {
+        self.audio_fallbacks = tracks.iter().map(AudioUpstream::from).collect();
+        self
+    }
+
     pub(crate) fn open(
         &self,
         cancelled: Arc<AtomicBool>,
@@ -221,6 +230,7 @@ impl FfmpegAvioInput {
             trace: format!("remux_id={remux_id} track={track}").into(),
             upstream: self.upstream.clone(),
             available_at: self.available_at,
+            audio_fallbacks: self.audio_fallbacks.clone(),
             client: build_blocking_client(&self.app_handle)?,
             response: None,
             sequential_version: None,
@@ -305,6 +315,7 @@ impl FfmpegByteStream {
                 Ok(read) => {
                     if read > 0 {
                         self.can_probe_parallel = false;
+                        self.audio_fallbacks.clear();
                     }
                     self.position = self.position.saturating_add(read as u64);
                     return Ok(read);
@@ -382,6 +393,7 @@ impl FfmpegByteStream {
         let (size, _) = response_bounds(&response, 0)?;
         let size = size
             .ok_or_else(|| "media gateway source did not report a content length".to_string())?;
+        self.audio_fallbacks.clear();
         self.size = Some(size);
         Ok(size)
     }
@@ -393,6 +405,7 @@ impl FfmpegByteStream {
         }
         self.can_probe_parallel = false;
         let response = self.request_at(position, None)?;
+        self.audio_fallbacks.clear();
         if position > 0 && response.status() != StatusCode::PARTIAL_CONTENT {
             return Err(AvioFailure::UnsupportedRange);
         }
@@ -417,8 +430,28 @@ impl FfmpegByteStream {
         Ok(())
     }
 
-    fn request_at(&self, position: u64, end: Option<u64>) -> Result<BlockingResponse, AvioFailure> {
-        self.range_request().fetch(position, end, None)
+    fn request_at(&mut self, position: u64, end: Option<u64>) -> Result<BlockingResponse, AvioFailure> {
+        // A speculative parallel probe does not expose a size to the demuxer.
+        // A successful AVSEEK_SIZE, sequential open or parallel read locks the
+        // representation, even if FFmpeg later seeks back to byte zero.
+        let mut result = self.range_request().fetch(position, end, None);
+        if position != 0 || self.position != 0 || self.size.is_some() {
+            return result;
+        }
+        while matches!(result, Err(AvioFailure::Http(403))) {
+            let Some(track) = self.audio_fallbacks.pop_front() else { break; };
+            warn!(
+                "FFmpeg AVIO {} initial audio request rejected status=403 trying fallback remaining={}",
+                self.trace, self.audio_fallbacks.len()
+            );
+            self.upstream = track.upstream;
+            self.available_at = track.available_at;
+            result = self.range_request().fetch(position, end, None);
+            if let Ok(response) = &result {
+                log::info!("FFmpeg AVIO {} audio fallback accepted status={}", self.trace, response.status().as_u16());
+            }
+        }
+        result
     }
 
     fn range_request(&self) -> FfmpegRangeRequest {
@@ -616,6 +649,7 @@ fn response_bounds(
 mod tests {
     use super::*;
     use crate::media_gateway::new_download_speed_meter;
+    use crate::media_gateway::tests::audio::origin as audio_origin;
     use crate::media_gateway::tests::read_origin_request;
     use reqwest::header::HeaderValue;
     use std::time::Duration;
@@ -628,6 +662,7 @@ mod tests {
             trace: "remux_id=7 track=audio".into(),
             upstream: Arc::new(HttpUpstream::new(url, HttpSourceOptions::default())),
             available_at: None,
+            audio_fallbacks: VecDeque::new(),
             client: reqwest::blocking::Client::builder()
                 .no_proxy()
                 .timeout(Duration::from_secs(2))
@@ -643,6 +678,78 @@ mod tests {
             can_probe_parallel: false,
             cancelled: Arc::new(AtomicBool::new(false)),
             download_speed_recorder: DownloadSpeedRecorder::new(new_download_speed_meter()),
+        }
+    }
+
+    #[tokio::test]
+    async fn ffmpeg_first_real_audio_get_can_fall_back_after_an_unpublished_probe() {
+        let (url, tracks, server) = audio_origin(&[
+            ("high", "0-0", 206), ("high", "0-", 403), ("medium", "0-", 206),
+            ("medium", "1-", 206), ("medium", "0-", 403),
+        ]).await;
+        tokio::task::spawn_blocking(move || {
+            let mut source = test_stream(url);
+            source.audio_fallbacks = tracks.iter().map(AudioUpstream::from).collect();
+            // An internal prefetch probe can succeed while the real open fails.
+            drop(source.request_at(0, Some(0)).unwrap());
+            let mut data = [0; 3];
+            assert_eq!(source.read(&mut data), Ok(3));
+            assert_eq!(&data, b"MID");
+            assert_eq!(source.seek(0, AVSEEK_SIZE), Ok(3));
+            assert!(source.read_failure().is_none());
+            assert_eq!(source.seek(1, 0), Ok(1));
+            assert_eq!(source.read(&mut data), Ok(2));
+            assert_eq!(&data[..2], b"ID");
+            // A later 403 at byte zero cannot switch to a different encoding.
+            assert_eq!(source.seek(0, 0), Ok(0));
+            assert_eq!(source.read(&mut data), Err(ErrorKind::PermissionDenied));
+            assert!(source.read_failure().unwrap().contains("Http(403)"));
+        }).await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ffmpeg_size_request_can_choose_audio_but_published_size_pins_it() {
+        let (url, tracks, server) = audio_origin(&[
+            ("high", "0-0", 403), ("medium", "0-0", 206), ("medium", "0-", 403),
+        ]).await;
+        tokio::task::spawn_blocking(move || {
+            let mut source = test_stream(url);
+            source.audio_fallbacks = tracks.iter().map(AudioUpstream::from).collect();
+            assert_eq!(source.seek(0, AVSEEK_SIZE), Ok(3));
+            assert_eq!(source.read(&mut [0]), Err(ErrorKind::PermissionDenied));
+            assert_eq!(source.known_size(), Some(3));
+        }).await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ffmpeg_first_read_after_a_nonzero_seek_is_not_an_audio_open() {
+        let (url, tracks, server) = audio_origin(&[("high", "2-", 403)]).await;
+        tokio::task::spawn_blocking(move || {
+            let mut source = test_stream(url);
+            source.audio_fallbacks = tracks.iter().map(AudioUpstream::from).collect();
+            assert_eq!(source.seek(2, 0), Ok(2));
+            assert_eq!(source.read(&mut [0]), Err(ErrorKind::PermissionDenied));
+            assert!(source.read_failure().unwrap().contains("offset=2"));
+        }).await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ffmpeg_audio_exhaustion_and_non_403_errors_preserve_the_terminal_failure() {
+        for (steps, expected) in [
+            (&[("high", "0-", 403), ("medium", "0-", 403), ("low", "0-", 403)][..], ErrorKind::PermissionDenied),
+            (&[("high", "0-", 404)][..], ErrorKind::NotFound),
+        ] {
+            let (url, tracks, server) = audio_origin(steps).await;
+            tokio::task::spawn_blocking(move || {
+                let mut source = test_stream(url);
+                source.audio_fallbacks = tracks.iter().map(AudioUpstream::from).collect();
+                assert_eq!(source.read(&mut [0]), Err(expected));
+                assert!(source.read_failure().unwrap().contains("offset=0"));
+            }).await.unwrap();
+            server.await.unwrap();
         }
     }
 

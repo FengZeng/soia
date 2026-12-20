@@ -1,4 +1,5 @@
 use super::{read_origin_request, send_lan_media_request};
+use super::audio::origin as audio_origin;
 use crate::media_gateway::backends::{HttpMediaSourceBackend, LocalFileMediaSourceBackend};
 use crate::media_gateway::{HttpSourceOptions, MediaSourceBackend};
 use std::net::{IpAddr, Ipv4Addr};
@@ -37,6 +38,54 @@ async fn relay(method: &str, range: Option<&str>, reply: &str) -> String {
         let ((), response) = tokio::join!(serve, backend_response(&backend, method, range));
         response
     }).await.unwrap()
+}
+
+#[tokio::test]
+async fn loopback_pins_the_first_playable_audio_for_concurrent_opens_and_seeks() {
+    let (url, tracks, server) = audio_origin(&[
+        ("high", "0-", 403), ("medium", "0-", 403), ("low", "0-", 206),
+        ("low", "0-", 206), ("low", "1-", 206),
+    ]).await;
+    let backend = HttpMediaSourceBackend::new(url, HttpSourceOptions {
+        headers: vec![("Cookie".into(), "only=primary".into())], ..Default::default()
+    }).with_audio_fallbacks(&tracks);
+    let (head, get) = tokio::join!(
+        backend_response(&backend, "HEAD", Some("bytes=0-")),
+        backend_response(&backend, "GET", Some("bytes=0-")),
+    );
+    assert!(head.contains("Content-Length: 2\r\n"));
+    assert!(get.ends_with("\r\n\r\nlo"), "{get}");
+    let seek = backend_response(&backend, "GET", Some("bytes=1-")).await;
+    assert!(seek.contains("Content-Range: bytes 1-1/2\r\n"));
+    assert!(seek.ends_with("\r\n\r\no"));
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn loopback_returns_403_when_every_audio_choice_is_forbidden() {
+    let (url, tracks, server) = audio_origin(&[
+        ("high", "", 403), ("medium", "", 403), ("low", "", 403),
+    ]).await;
+    let backend = HttpMediaSourceBackend::new(url, Default::default()).with_audio_fallbacks(&tracks);
+    assert!(backend_response(&backend, "GET", None).await.starts_with("HTTP/1.1 403 "));
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn loopback_never_changes_audio_after_publishing_length_or_on_other_failures() {
+    let (url, tracks, server) = audio_origin(&[
+        ("high", "", 200), ("high", "0-", 403),
+    ]).await;
+    let backend = HttpMediaSourceBackend::new(url, Default::default()).with_audio_fallbacks(&tracks);
+    assert!(backend_response(&backend, "HEAD", None).await.contains("Content-Length: 6\r\n"));
+    assert!(backend_response(&backend, "GET", Some("bytes=0-")).await.starts_with("HTTP/1.1 403 "));
+    server.await.unwrap();
+
+    let (url, tracks, server) = audio_origin(&[("high", "2-", 403), ("high", "", 404)]).await;
+    let backend = HttpMediaSourceBackend::new(url, Default::default()).with_audio_fallbacks(&tracks);
+    assert!(backend_response(&backend, "GET", Some("bytes=2-")).await.starts_with("HTTP/1.1 403 "));
+    assert!(backend_response(&backend, "GET", None).await.starts_with("HTTP/1.1 404 "));
+    server.await.unwrap();
 }
 
 #[tokio::test]

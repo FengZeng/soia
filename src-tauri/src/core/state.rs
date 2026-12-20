@@ -3,6 +3,25 @@ use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) enum CastMirror {
+    #[default]
+    Inactive,
+    Opening,
+    Active,
+    Failed,
+    // The receiver ended before mpv reported the outcome of this load.
+    Returning { interrupted: bool },
+}
+
+pub(crate) fn cast_recovery_error(interrupted: bool) -> &'static str {
+    if interrupted {
+        "The cast stream was interrupted and local playback is unavailable. Retry to play on this device."
+    } else {
+        "Casting ended and local playback is unavailable. Retry to play on this device."
+    }
+}
+
 /// Internal Core state. It intentionally remains separate from the protocol DTO so
 /// implementation details can evolve without becoming client contract.
 #[derive(Clone)]
@@ -12,6 +31,10 @@ pub(crate) struct PlaybackSnapshot {
     pub playback_playlist_id: Option<String>,
     // Do not offer a failed local copy to the receiver while mpv retries online.
     pub download_failed: bool,
+    // The paused mpv copy belongs to this committed load, even while a
+    // subsequent navigation is still resolving the next source.
+    pub mpv_generation: u64,
+    pub cast_mirror: CastMirror,
     pub title: Option<String>,
     pub duration: f64,
     pub position: f64,
@@ -37,6 +60,8 @@ impl Default for PlaybackSnapshot {
             playback_key: None,
             playback_playlist_id: None,
             download_failed: false,
+            mpv_generation: 0,
+            cast_mirror: CastMirror::Inactive,
             title: None,
             duration: 0.0,
             position: 0.0,
@@ -138,6 +163,33 @@ impl PlaybackStatePublisher {
         let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if state.1.playback_key.as_deref() == Some(key) {
             state.1.download_failed = true;
+        }
+    }
+
+    /// Mirror state is private. A failure must not replace receiver progress
+    /// or publish a load error until this playback returns to local output.
+    pub(crate) fn observe_cast_mirror(&self, generation: u64, key: &str, failed: bool) -> CastMirror {
+        let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let playback = &mut state.1;
+        if playback.mpv_generation != generation || playback.playback_key.as_deref() != Some(key) {
+            return CastMirror::Inactive;
+        }
+        let previous = playback.cast_mirror;
+        playback.cast_mirror = match previous {
+            CastMirror::Inactive | CastMirror::Returning { .. } => CastMirror::Inactive,
+            _ if failed => CastMirror::Failed,
+            _ => CastMirror::Active,
+        };
+        previous
+    }
+
+    pub(crate) fn needs_cast_restore(&self, position: f64) -> bool {
+        match self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).1.cast_mirror {
+            CastMirror::Failed => false,
+            // The new mirror already starts paused. A seek to zero before
+            // mpv has opened it fails, and there is no progress to restore.
+            CastMirror::Opening => position > 0.0,
+            _ => true,
         }
     }
 

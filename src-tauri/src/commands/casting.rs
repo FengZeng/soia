@@ -160,7 +160,7 @@ pub(crate) async fn connect_cast_device(
     if result.is_err() && switching_receiver && PlaybackService::current_output_target(&state) == PlaybackOutputTarget::LocalMpv {
         // The old transport was already released. Restore its last position
         // only if the new selection actually displaced it.
-        if let Err(error) = state.playback_service.restore_local_after_cast(position) {
+        if let Err(error) = state.playback_service.restore_local_after_cast(&state, position) {
             log::warn!("Could not restore local playback after receiver switch failed: {error:?}");
         }
         let snapshot = state.playback_service.finish_cast_output(&app, &state, position);
@@ -252,7 +252,7 @@ pub(crate) async fn disconnect_active_cast_locked(
     }
     let result = state.casting_service.disconnect().await;
     let restored = if should_restore_local {
-        let restored = state.playback_service.restore_local_after_cast(last_position);
+        let restored = state.playback_service.restore_local_after_cast(state, last_position);
         let playback_snapshot = state.playback_service.finish_cast_output(app, state, last_position);
         crate::commands::playback::emit_playback_snapshot(app, &playback_snapshot);
         restored.map_err(|error| CastErrorDto {
@@ -302,7 +302,7 @@ fn emit_devices(app: &tauri::AppHandle, devices: &[CastDeviceDto]) {
 }
 
 fn restore_after_poll(app: &tauri::AppHandle, state: &AppState, position: f64, cast: &CastSnapshotDto) {
-    if let Err(error) = state.playback_service.restore_local_after_cast(position) {
+    if let Err(error) = state.playback_service.restore_local_after_cast(state, position) {
         log::warn!("Could not restore local playback after casting: {error:?}");
     }
     let playback = state.playback_service.finish_cast_output(app, state, position);

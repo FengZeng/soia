@@ -112,6 +112,7 @@ pub(crate) fn create_cast_progressive_remux_media_url(
     audio_headers: &[(String, String)],
     video_available_at: Option<i64>,
     audio_available_at: Option<i64>,
+    audio_fallbacks: &[crate::ytdlp::AudioFallback],
 ) -> Result<String, String> {
     if parse_http_url(video_url).is_none() || parse_http_url(audio_url).is_none() {
         return Err("cast progressive remux source URLs must be HTTP(S)".to_string());
@@ -130,7 +131,7 @@ pub(crate) fn create_cast_progressive_remux_media_url(
         audio_headers,
         audio_available_at,
         download_speed_meter.clone(),
-    )?;
+    )?.with_audio_fallbacks(audio_fallbacks);
     let backend = backends::ProgressiveRemuxBackend::new(
         output_format,
         video_url.to_string(),

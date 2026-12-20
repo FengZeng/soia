@@ -102,6 +102,28 @@ fn video_url(id: &str, part: u32) -> String {
     }
 }
 
+fn is_cdn_subdomain(url: &Url, suffix: &str) -> bool {
+    if url.scheme() != "https" || url.port().is_some() || !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    // Url normalizes DNS case and the default port. Match whole DNS labels,
+    // excluding the zone apex, empty labels and malformed subdomains.
+    let Some(host) = url.domain().filter(|host| host.len() <= 253) else { return false; };
+    let Some(prefix) = host.strip_suffix(suffix).and_then(|s| s.strip_suffix('.')) else { return false; };
+    prefix.split('.').all(|label| {
+        !label.is_empty() && label.len() <= 63 && !label.starts_with('-') && !label.ends_with('-')
+            && label.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    })
+}
+
+pub(crate) fn is_video_cdn(url: &Url) -> bool {
+    is_cdn_subdomain(url, "bilivideo.com")
+}
+
+pub(crate) fn is_redirect_cdn(url: &Url) -> bool {
+    is_cdn_subdomain(url, "nexitech.cn")
+}
+
 pub(crate) fn is_page(source: &str) -> bool {
     Url::parse(source.trim()).ok().and_then(|url| parse(&url)).is_some()
 }

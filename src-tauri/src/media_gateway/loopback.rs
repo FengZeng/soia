@@ -15,9 +15,11 @@ pub(crate) fn create_loopback_media_url_with_headers(
     url: &str,
     headers: &[(String, String)],
     available_at: Option<i64>,
+    audio_fallbacks: &[crate::ytdlp::AudioFallback],
 ) -> Option<String> {
     let options = HttpSourceOptions { headers: headers.to_vec(), ..Default::default() };
-    let mut backend = HttpMediaSourceBackend::new(parse_http_url(url)?, options);
+    let mut backend = HttpMediaSourceBackend::new(parse_http_url(url)?, options)
+        .with_audio_fallbacks(audio_fallbacks);
     backend.available_at = available_at;
     let proxied = create_loopback_media_url_for_source(Arc::new(backend))?;
     info!("rewrote yt-dlp stream origin={}", safe_origin(url));

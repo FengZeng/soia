@@ -129,6 +129,7 @@ const playbackFlow = usePlaybackFlow({
 
 const {
     pendingResume,
+    castMirrorPending,
     hideHistory,
     isLoadingForCurrentUrl,
     playPath,
@@ -615,6 +616,7 @@ useAppStartupBindings({
             :media-title="player.state.media.title"
             :is-url-modified="player.isUrlModified.value"
             :is-file-loaded="player.state.media.isFileLoaded"
+            :cast-mirror-pending="castMirrorPending"
             :is-info-open="isInfoOpen"
             :is-playlist-open="isPlaylistOpen"
             :is-loading="isLoadingForCurrentUrl"

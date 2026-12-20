@@ -1,7 +1,7 @@
 use log::{info, warn};
 
 use crate::media_gateway::{HttpSourceOptions, ProgressiveRemuxFormat};
-use crate::ytdlp::{CastDuration, ResolvedCastStreams};
+use crate::ytdlp::{AudioFallback, CastDuration, ResolvedCastStreams};
 use crate::playback_source::resolve::ResolvedPlaybackSourceResult;
 use super::CastMediaDescriptor;
 use std::net::Ipv4Addr;
@@ -35,6 +35,7 @@ pub(crate) enum CastMediaSource {
     ProgressiveRemuxStream {
         duration: CastDuration,
         output_format: ProgressiveRemuxFormat,
+        audio_fallbacks: Vec<AudioFallback>,
         video_url: String,
         audio_url: String,
         video_headers: Vec<(String, String)>,
@@ -126,6 +127,7 @@ impl CastMediaSource {
             }
             Self::ProgressiveRemuxStream {
                 output_format,
+                audio_fallbacks,
                 video_url,
                 audio_url,
                 video_headers,
@@ -145,6 +147,7 @@ impl CastMediaSource {
                     &audio_headers,
                     video_available_at,
                     audio_available_at,
+                    &audio_fallbacks,
                 )?;
                 (
                     url,
@@ -253,6 +256,7 @@ fn cast_source_from_streams(resolved: ResolvedCastStreams) -> CastMediaSource {
         }
         ResolvedCastStreams::VideoAudio {
             duration,
+            audio_fallbacks,
             video_url,
             audio_url,
             video_headers,
@@ -271,6 +275,7 @@ fn cast_source_from_streams(resolved: ResolvedCastStreams) -> CastMediaSource {
             CastMediaSource::ProgressiveRemuxStream {
                 duration,
                 output_format,
+                audio_fallbacks,
                 video_url,
                 audio_url,
                 video_headers,
@@ -407,6 +412,7 @@ mod tests {
     fn remux_source(duration: CastDuration) -> CastMediaSource {
         cast_source_from_streams(ResolvedCastStreams::VideoAudio {
             duration,
+            audio_fallbacks: Vec::new(),
             video_url: "https://example.invalid/video".into(),
             audio_url: "https://example.invalid/audio".into(),
             video_headers: Vec::new(),

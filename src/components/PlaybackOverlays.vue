@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed } from "vue";
+import { settingsLocale, translateSettingsText } from "../i18n";
 
 type StatusOverlayMode = "play" | "pause";
 
@@ -25,20 +26,23 @@ const emit = defineEmits<{
 }>();
 
 const loadErrorText = computed(() => props.loadError?.trim() || "");
+const tr = (message: string) => translateSettingsText(settingsLocale.value, message);
+const localRecovery = computed(() =>
+    loadErrorText.value === "The cast stream was interrupted and local playback is unavailable. Retry to play on this device." ||
+    loadErrorText.value === "Casting ended and local playback is unavailable. Retry to play on this device.",
+);
 const invalidAddressPrefix = "Invalid address.";
 const isInvalidAddress = computed(() =>
     loadErrorText.value.startsWith(invalidAddressPrefix),
 );
-const loadErrorTitle = computed(() =>
-    isInvalidAddress.value
-        ? "Invalid address"
-        : "Unable to open media",
-);
-const loadErrorDescription = computed(() =>
-    isInvalidAddress.value
-        ? loadErrorText.value.slice(invalidAddressPrefix.length).trim()
-        : loadErrorText.value,
-);
+const loadErrorTitle = computed(() => {
+    if (localRecovery.value) return tr("Local playback unavailable");
+    return isInvalidAddress.value ? "Invalid address" : "Unable to open media";
+});
+const loadErrorDescription = computed(() => {
+    if (localRecovery.value) return tr(loadErrorText.value);
+    return isInvalidAddress.value ? loadErrorText.value.slice(invalidAddressPrefix.length).trim() : loadErrorText.value;
+});
 
 const loadingSpeedText = computed(() => {
     const speed = props.loadingSpeedBps ?? 0;
@@ -96,7 +100,7 @@ const seekOverlayRightDisplay = computed(() =>
                     type="button"
                     @click="emit('retry-load')"
                 >
-                    Retry
+                    {{ localRecovery ? tr("Retry") : "Retry" }}
                 </button>
                 <button
                     class="load-error-button"
@@ -104,7 +108,7 @@ const seekOverlayRightDisplay = computed(() =>
                     type="button"
                     @click="emit('dismiss-load-error')"
                 >
-                    Close
+                    {{ localRecovery ? tr("Close") : "Close" }}
                 </button>
             </div>
         </div>

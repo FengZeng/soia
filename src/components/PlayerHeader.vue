@@ -21,6 +21,7 @@ const props = defineProps<{
     mediaTitle: string;
     isUrlModified: boolean;
     isFileLoaded: boolean;
+    castMirrorPending?: boolean;
     isInfoOpen: boolean;
     isPlaylistOpen: boolean;
     isLoading: boolean;
@@ -962,6 +963,7 @@ watch(
 
                 <CastDevicePopover
                     :is-file-loaded="props.isFileLoaded"
+                    :cast-mirror-pending="props.castMirrorPending"
                     @update:open="emit('cast-popover-toggle', $event)"
                 />
 

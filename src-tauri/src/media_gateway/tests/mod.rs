@@ -1,3 +1,4 @@
+pub(super) mod audio;
 mod blocking_http;
 mod http_hls;
 mod http_responses;

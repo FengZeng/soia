@@ -167,6 +167,149 @@ const sourceA = "https://media.example/previous.mp4";
 const sourceB = "/media/B.mp4";
 const sourceC = "/media/C.mp4";
 
+test("a receiver-accepted episode finishes loading without a local file_loaded event", () => {
+  for (const preparedFirst of [false, true]) {
+    const f = fixture();
+    try {
+      f.player.state.media.isFileLoaded = true;
+      const next = { generation: 4, playbackKey: sourceB, requestId: null };
+      const start = () => f.flow.onPlaybackLoadStarted({ ...next, revision: 20 });
+      if (!preparedFirst) start();
+      f.flow.onPlaybackLoadPrepared({ ...next, resumePosition: 0, castAccepted: true });
+      if (preparedFirst) start();
+      f.flow.onSourceLoadState({ loading: true, loadingKey: sourceB, error: null, revision: 20 });
+      f.flow.onSourceLoadState({ loading: false, loadingKey: null, error: null, revision: 21 });
+      assert.equal(f.player.state.media.url, sourceB);
+      assert.equal(f.player.state.media.isFileLoaded, true);
+      assert.equal(f.loading.isLoading.value, false);
+      assert.equal(f.loading.loadError.value, "");
+      assert.equal(f.started.length, 0, "no synthetic local success");
+      assert.equal(f.flow.castMirrorPending.value, true);
+      assert.equal(f.fileLoaded(next), true, "a later local success still binds to this load");
+      assert.equal(f.flow.castMirrorPending.value, false);
+      assert.equal(f.started.length, 1);
+    } finally { f.dispose(); }
+  }
+});
+
+test("a recovery error arriving before the cast load events survives a delayed start", () => {
+  const f = fixture();
+  try {
+    const next = { generation: 4, playbackKey: sourceB, requestId: null };
+    const error = "Casting ended and local playback is unavailable. Retry to play on this device.";
+    f.flow.onSourceLoadState({ loading: false, loadingKey: sourceB, error, revision: 25 });
+    f.flow.onPlaybackLoadPrepared({ ...next, resumePosition: 0, castAccepted: true });
+    f.flow.onPlaybackLoadStarted({ ...next, revision: 20 });
+    assert.equal(f.loading.loadError.value, error);
+    assert.equal(f.loading.failedUrl.value, sourceB);
+    assert.equal(f.loading.isLoading.value, false);
+    f.loading.clearLoadError();
+    f.flow.onSourceLoadState({ loading: false, loadingKey: sourceB, error, revision: 26 });
+    assert.equal(f.loading.loadError.value, "");
+  } finally { f.dispose(); }
+});
+
+test("leaving a cast with no local copy offers a single retry of the affected episode", async () => {
+  const f = fixture();
+  try {
+    f.player.state.media.isFileLoaded = true;
+    const next = { generation: 4, playbackKey: sourceB, requestId: null };
+    f.flow.onPlaybackLoadStarted({ ...next, revision: 20 });
+    f.flow.onPlaybackLoadPrepared({ ...next, resumePosition: 0, castAccepted: true });
+    const error = "The cast stream was interrupted and local playback is unavailable. Retry to play on this device.";
+    const failure = { loading: false, loadingKey: sourceB, error, revision: 25 };
+    f.flow.onSourceLoadState(failure);
+    assert.equal(f.loading.loadError.value, error);
+    assert.equal(f.flow.castMirrorPending.value, false);
+    assert.equal(f.player.state.media.isFileLoaded, false);
+    assert.equal(f.loading.isLoading.value, false);
+    const retry = f.flow.onRetryFailedLoad();
+    await settle();
+    assert.deepEqual(f.loads.map((load) => load.key), [sourceB]);
+    assert.equal(f.loading.loadError.value, "");
+    const reopened = { generation: 5, playbackKey: sourceB, requestId: f.loads[0].requestId };
+    f.flow.onPlaybackLoadStarted({ ...reopened, revision: 29 });
+    f.flow.onPlaybackLoadPrepared({ ...reopened, resumePosition: 12 });
+    f.flow.onPlaybackLoadPrepared({ ...next, resumePosition: 0, castAccepted: true });
+    assert.equal(f.flow.castMirrorPending.value, false);
+    assert.equal(f.loading.isLoading.value, true);
+    f.loads[0].resolve(result(sourceB));
+    await retry;
+    assert.equal(f.fileLoaded(reopened), true);
+    assert.equal(f.player.state.media.isFileLoaded, true);
+    assert.equal(f.loading.isLoading.value, false);
+  } finally { f.dispose(); }
+});
+
+const openCastMirror = (f: ReturnType<typeof fixture>) => {
+  f.player.state.media.isFileLoaded = true;
+  const current = { generation: 4, playbackKey: sourceA, requestId: null };
+  f.flow.onSourceLoadState({ loading: true, loadingKey: sourceA, error: null, revision: 20 });
+  f.flow.onPlaybackLoadStarted({ ...current, revision: 20 });
+  f.flow.onPlaybackLoadPrepared({ ...current, resumePosition: 0, castAccepted: true });
+  f.flow.onSourceLoadState({ loading: false, loadingKey: null, error: null, revision: 21 });
+  return current;
+};
+
+const retryCastMirror = async (f: ReturnType<typeof fixture>, error: string) => {
+  assert.equal(f.loading.isLoading.value, false);
+  assert.equal(f.flow.castMirrorPending.value, false);
+  assert.equal(f.player.state.media.isFileLoaded, false);
+  assert.equal(f.loading.loadError.value, error);
+  const retry = f.flow.onRetryFailedLoad();
+  await settle();
+  assert.deepEqual(f.loads.map((load) => load.key), [sourceA]);
+  const reopened = { generation: 6, playbackKey: sourceA, requestId: f.loads[0].requestId };
+  f.flow.onPlaybackLoadStarted({ ...reopened, revision: 30 });
+  f.flow.onPlaybackLoadPrepared({ ...reopened, resumePosition: 12 });
+  f.loads[0].resolve(result(sourceA));
+  await retry;
+  assert.equal(f.fileLoaded(reopened), true);
+  assert.equal(f.loading.isLoading.value, false);
+  assert.equal(f.loading.loadError.value, "");
+};
+
+test("disconnecting during Next keeps the current mirror's recovery and never waits for the cancelled item", async () => {
+  const f = fixture();
+  try {
+    openCastMirror(f);
+    f.playbackEvents.onEndFile({ reason: "error" });
+    // Direction navigation reserves the current key without announcing a new load.
+    f.flow.onSourceLoadState({ loading: true, loadingKey: sourceA, error: null, revision: 22 });
+    assert.equal(f.loading.isLoading.value, false);
+    assert.equal(f.loading.loadError.value, "");
+    const error = "Casting ended and local playback is unavailable. Retry to play on this device.";
+    f.flow.onSourceLoadState({ loading: false, loadingKey: sourceA, error, revision: 23 });
+    await retryCastMirror(f, error);
+  } finally { f.dispose(); }
+});
+
+test("a rejected cast PlaySource leaves the current mirror eligible for late file_loaded or recovery", async () => {
+  for (const loaded of [true, false]) {
+    const f = fixture();
+    try {
+      const current = openCastMirror(f);
+      f.flow.onSourceLoadState({ loading: true, loadingKey: sourceB, error: null, revision: 22 });
+      f.flow.onSourceLoadState({ loading: false, loadingKey: null, error: null, revision: 23 });
+      assert.equal(f.player.state.media.url, sourceA);
+      assert.equal(f.loading.isLoading.value, false);
+      assert.equal(f.flow.castMirrorPending.value, true);
+      if (loaded) {
+        assert.equal(f.fileLoaded(current), true);
+        assert.equal(f.flow.castMirrorPending.value, false);
+        assert.equal(f.player.state.media.isFileLoaded, true);
+        assert.deepEqual(f.started, [{ url: sourceA, position: 0 }]);
+      } else {
+        // The receiver stopped before the paused local mirror failed.
+        f.flow.onSourceLoadState({ loading: false, loadingKey: null, error: null, revision: 24 });
+        const error = "The cast stream was interrupted and local playback is unavailable. Retry to play on this device.";
+        f.flow.onSourceLoadState({ loading: false, loadingKey: sourceA, error, revision: 25 });
+        await retryCastMirror(f, error);
+      }
+    } finally { f.dispose(); }
+  }
+});
+
 test("cast navigation drops the previous episode title even when prepared arrives before started", () => {
   for (const preparedFirst of [false, true]) {
     const f = fixture();

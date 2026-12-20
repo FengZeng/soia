@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use tauri::AppHandle;
 use url::Url;
 
+mod bilibili_audio;
 pub(crate) mod downloads;
 mod error;
 mod executable;
@@ -39,10 +40,18 @@ struct Candidate {
     score: i64,
 }
 
+#[derive(Clone)]
+pub(crate) struct AudioFallback {
+    pub(crate) url: Url,
+    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) available_at: Option<i64>,
+}
+
 pub(crate) struct ResolvedStream {
     pub(crate) url: String,
     pub(crate) headers: Vec<(String, String)>,
     pub(crate) available_at: Option<i64>,
+    pub(crate) audio_fallbacks: Vec<AudioFallback>,
 }
 
 pub(crate) struct ResolvedMedia {
@@ -349,34 +358,46 @@ async fn extract_media(app: &AppHandle, raw_url: &str) -> Result<ResolvedMedia, 
 
     let value: Value = serde_json::from_slice(&output.stdout)
         .map_err(|error| format!("yt-dlp returned invalid JSON: {error}"))?;
-    let cast_streams = select_cast_streams(&value, &settings.format);
+    let cast_streams = select_cast_streams(raw_url, &value, &settings.format);
     if let Some(streams) = cast_streams {
         cache_cast_resolution(raw_url, &context, streams);
     } else {
         log::debug!("no cast descriptor was produced during playback resolution");
     }
-    let candidates = select_candidates(&value);
-    if candidates.is_empty() {
+    let streams = select_local_streams(raw_url, &value);
+    if streams.is_empty() {
         return Err("yt-dlp did not return a playable URL".to_string());
     }
-    for candidate in &candidates {
-        log_selected_candidate("selected", candidate);
-    }
-    let is_live_playback = is_live_media(&value);
-    let title = extract_media_title(&value);
-
     Ok(ResolvedMedia {
-        streams: candidates
-            .into_iter()
-            .map(|candidate| ResolvedStream {
-                url: candidate.url,
-                headers: candidate.headers,
-                available_at: candidate.available_at,
-            })
-            .collect(),
-        title,
-        is_live_playback,
+        streams,
+        title: extract_media_title(&value),
+        is_live_playback: is_live_media(&value),
     })
+}
+
+fn select_local_streams(raw_url: &str, value: &Value) -> Vec<ResolvedStream> {
+    let mut streams: Vec<_> = select_candidates(value).into_iter().map(|candidate| {
+        log_selected_candidate("selected", &candidate);
+        ResolvedStream {
+            url: candidate.url,
+            headers: candidate.headers,
+            available_at: candidate.available_at,
+            audio_fallbacks: Vec::new(),
+        }
+    }).collect();
+
+    // requested_formats preserves yt-dlp's order. Only attach alternatives
+    // when both halves of a split pair survived local format selection.
+    if let Some(requested) = value.get("requested_formats").and_then(Value::as_array) {
+        if requested.len() == 2 && streams.len() == 2 {
+            for (stream, format) in streams.iter_mut().zip(requested) {
+                if format_has_audio(format) && !format_has_video(format) {
+                    stream.audio_fallbacks = bilibili_audio::fallbacks(raw_url, value, format);
+                }
+            }
+        }
+    }
+    streams
 }
 
 /// A live window must not be advertised as the duration of a recording, even
@@ -414,6 +435,7 @@ pub(crate) enum ResolvedCastStreams {
         duration: CastDuration,
         video_url: String,
         audio_url: String,
+        audio_fallbacks: Vec<AudioFallback>,
         video_headers: Vec<(String, String)>,
         audio_headers: Vec<(String, String)>,
         video_available_at: Option<i64>,
@@ -479,7 +501,7 @@ pub(crate) async fn resolve_for_cast(
     ).await?;
     let value: Value = serde_json::from_slice(&output.stdout)
         .map_err(|error| format!("yt-dlp returned invalid JSON: {error}"))?;
-    let streams = select_cast_streams(&value, &settings.format)
+    let streams = select_cast_streams(raw_url, &value, &settings.format)
         .ok_or_else(|| "yt-dlp did not return a castable URL".to_string())?;
     cache_cast_resolution(raw_url, &context, streams.clone());
     log_cast_stream_selection(&streams);
@@ -497,7 +519,7 @@ fn log_cast_stream_selection(streams: &ResolvedCastStreams) {
     }
 }
 
-fn select_cast_streams(value: &Value, format: &YtdlpFormatSettings) -> Option<ResolvedCastStreams> {
+fn select_cast_streams(raw_url: &str, value: &Value, format: &YtdlpFormatSettings) -> Option<ResolvedCastStreams> {
     let top_headers = parse_headers(value.get("http_headers"));
     let requested: Vec<&Value> = value
         .get("requested_formats")
@@ -549,6 +571,7 @@ fn select_cast_streams(value: &Value, format: &YtdlpFormatSettings) -> Option<Re
                 duration: cast_duration(value),
                 video_url: video_url.to_string(),
                 audio_url: audio_url.to_string(),
+                audio_fallbacks: bilibili_audio::fallbacks(raw_url, value, audio),
                 video_headers: merge_headers(
                     &top_headers,
                     &parse_headers(video.get("http_headers")),
@@ -1369,7 +1392,7 @@ mod tests {
                     { "url": "https://example.invalid/audio", "vcodec": "none", "acodec": "mp4a.40.2" }
                 ]
             });
-            cache_cast_resolution(url, &context, select_cast_streams(&value, &settings).unwrap());
+            cache_cast_resolution(url, &context, select_cast_streams(url, &value, &settings).unwrap());
         }
         for (url, seconds) in parts {
             let Some(ResolvedCastStreams::VideoAudio { duration, .. }) = cached_cast_resolution(url, &context)
@@ -1421,7 +1444,7 @@ mod tests {
             ]
         });
 
-        let streams = select_cast_streams(&value, &YtdlpFormatSettings::default()).expect("cast streams");
+        let streams = select_cast_streams("https://example.com/watch", &value, &YtdlpFormatSettings::default()).expect("cast streams");
         assert!(matches!(
             streams,
             ResolvedCastStreams::Single { url, .. }
@@ -1442,7 +1465,7 @@ mod tests {
             ]
         });
 
-        let streams = select_cast_streams(&value, &YtdlpFormatSettings::default()).expect("cast streams");
+        let streams = select_cast_streams("https://example.com/watch", &value, &YtdlpFormatSettings::default()).expect("cast streams");
         assert!(matches!(
             streams,
             ResolvedCastStreams::Single { url, .. }
@@ -1463,7 +1486,7 @@ mod tests {
             ..YtdlpFormatSettings::default()
         };
 
-        let streams = select_cast_streams(&value, &settings).expect("cast streams");
+        let streams = select_cast_streams("https://example.com/watch", &value, &settings).expect("cast streams");
         assert!(matches!(
             streams,
             ResolvedCastStreams::Single { url, .. }
@@ -1487,7 +1510,7 @@ mod tests {
             ..YtdlpFormatSettings::default()
         };
 
-        let streams = select_cast_streams(&value, &settings).expect("cast streams");
+        let streams = select_cast_streams("https://example.com/watch", &value, &settings).expect("cast streams");
         assert!(matches!(
             streams,
             ResolvedCastStreams::VideoAudio { video_url, .. }
@@ -1509,7 +1532,7 @@ mod tests {
             ]
         });
 
-        let streams = select_cast_streams(&value, &YtdlpFormatSettings::default()).expect("cast streams");
+        let streams = select_cast_streams("https://example.com/watch", &value, &YtdlpFormatSettings::default()).expect("cast streams");
         assert!(matches!(
             streams,
             ResolvedCastStreams::VideoAudio { video_url, audio_url, .. }
@@ -1531,7 +1554,7 @@ mod tests {
             ]
         });
 
-        let streams = select_cast_streams(&value, &YtdlpFormatSettings::default()).expect("cast streams");
+        let streams = select_cast_streams("https://example.com/watch", &value, &YtdlpFormatSettings::default()).expect("cast streams");
         assert!(matches!(
             streams,
             ResolvedCastStreams::VideoAudio {
@@ -1555,7 +1578,7 @@ mod tests {
             "http_headers": { "User-Agent": "test-agent" }
         });
 
-        let streams = select_cast_streams(&value, &YtdlpFormatSettings {
+        let streams = select_cast_streams("https://example.com/watch", &value, &YtdlpFormatSettings {
             max_height: 2160,
             ..YtdlpFormatSettings::default()
         }).expect("cast streams");

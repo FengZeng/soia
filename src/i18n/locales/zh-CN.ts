@@ -35,6 +35,11 @@ export const messages: Record<string, string> = {
     "Auto-Play Next": "自动播放下一个",
     "Casting stopped because the media stream was interrupted. Select the device to cast again.":
         "媒体流中断，投屏已停止。请重新选择设备继续投屏。",
+    "Local playback unavailable": "本机暂时无法播放",
+    "The cast stream was interrupted and local playback is unavailable. Retry to play on this device.":
+        "投屏媒体流中断，本机也未能打开视频。点按“重试”在本机重新播放。",
+    "Casting ended and local playback is unavailable. Retry to play on this device.":
+        "投屏已结束，本机未能打开视频。点按“重试”在本机重新播放。",
     "Disable Subtitles": "禁用字幕",
     "Default Speed": "默认速度",
     "mpv Config File": "mpv 配置文件",

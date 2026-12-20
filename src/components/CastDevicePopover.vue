@@ -7,6 +7,7 @@ import { settingsLocale, translateSettingsText } from "../i18n";
 
 const props = defineProps<{
     isFileLoaded: boolean;
+    castMirrorPending?: boolean;
 }>();
 const emit = defineEmits<{
     (e: "update:open", value: boolean): void;
@@ -18,7 +19,19 @@ const streamInterrupted = computed(() =>
     casting.snapshot.value.phase === "disconnected" &&
     casting.snapshot.value.lastError?.code === "mediaUnavailable",
 );
-const hasError = computed(() => Boolean(casting.error.value || casting.snapshot.value.lastError));
+// isFileLoaded can still refer to the previous episode. Wait for the
+// current mirror before offering recast, and retire the hint on local failure.
+const interruptedPlayback = ref(false);
+watch(streamInterrupted, (interrupted) => {
+    interruptedPlayback.value = interrupted && Boolean(props.isFileLoaded || props.castMirrorPending);
+});
+watch(() => props.isFileLoaded || props.castMirrorPending, (available) => {
+    if (!available) interruptedPlayback.value = false;
+});
+const offerRecast = computed(() => interruptedPlayback.value && props.isFileLoaded && !props.castMirrorPending);
+const hasError = computed(() => Boolean(casting.error.value || (
+    streamInterrupted.value ? offerRecast.value : casting.snapshot.value.lastError
+)));
 const interruptionMessage = computed(() => translateSettingsText(
     settingsLocale.value,
     "Casting stopped because the media stream was interrupted. Select the device to cast again.",
@@ -29,8 +42,8 @@ const errorMessage = computed(() => casting.error.value || (
 ));
 const showInterruption = ref(false);
 // Repeated snapshots during discovery must not restart the notice.
-watch(streamInterrupted, (interrupted, _, onCleanup) => {
-    showInterruption.value = interrupted && !isOpen.value;
+watch(offerRecast, (available, _, onCleanup) => {
+    showInterruption.value = available && !isOpen.value;
     if (!showInterruption.value) return;
     const timer = window.setTimeout(() => { showInterruption.value = false; }, 6000);
     onCleanup(() => window.clearTimeout(timer));
@@ -174,7 +187,7 @@ onUnmounted(() => {
                     <button
                         type="button"
                         :aria-current="isCurrentDevice(device) ? 'true' : undefined"
-                        :disabled="!props.isFileLoaded || casting.isConnecting.value || isCurrentDevice(device)"
+                        :disabled="!props.isFileLoaded || (streamInterrupted && props.castMirrorPending) || casting.isConnecting.value || isCurrentDevice(device)"
                         @click="casting.connect(device)"
                     >
                         <span class="cast-popover__device-icon" :class="{ 'cast-popover__device-icon--active': isCurrentDevice(device) }" aria-hidden="true">

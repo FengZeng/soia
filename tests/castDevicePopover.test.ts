@@ -43,25 +43,34 @@ const createRenderer = (body: Element) => vue.createRenderer<Element, Element>({
 });
 const descendants = (node: Element): Element[] => [node, ...node.children.flatMap(descendants)];
 
-const mountPopover = (client: object) => {
-  const filename = "CastDevicePopover.vue";
-  const { descriptor } = parse(source(`components/${filename}`), { filename });
-  const script = compileScript(descriptor, { id: "popover", inlineTemplate: true });
+const mountPopover = (client: object, recovery?: { error: vue.Ref<string>; pending: vue.Ref<boolean>; retry: () => void }) => {
   const settings = load(source("mock/settings.ts"), { "../constants/theme": load(source("constants/theme.ts"), {}) });
   const i18n = load(source("i18n/index.ts"), {
     vue, "../mock/settings": settings,
     "./locales/en": load(source("i18n/locales/en.ts"), {}),
     "./locales/zh-CN": load(source("i18n/locales/zh-CN.ts"), { "../../mock/settings": settings }),
   }) as { setSettingsLocale(locale: "en" | "zh-CN"): void };
-  const component = load(script.content, {
-    vue: { ...vue, Transition: vue.BaseTransition },
-    "../i18n": i18n,
-    "../composables/useCasting": load(source("composables/useCasting.ts"), { vue }),
-    "../core-client/tauriCastingClient": { tauriCastingClient: client },
-  }) as { default: vue.Component };
+  const component = (filename: string) => {
+    const { descriptor } = parse(source(`components/${filename}`), { filename });
+    const script = compileScript(descriptor, { id: "popover", inlineTemplate: true });
+    return (load(script.content, {
+      vue: { ...vue, Transition: vue.BaseTransition },
+      "../i18n": i18n,
+      "../composables/useCasting": load(source("composables/useCasting.ts"), { vue }),
+      "../core-client/tauriCastingClient": { tauriCastingClient: client },
+    }) as { default: vue.Component }).default;
+  };
   const root = element("root");
   const body = element("body");
-  const app = createRenderer(body).createApp(component.default, { isFileLoaded: true });
+  const popover = component("CastDevicePopover.vue");
+  const overlays = recovery && component("PlaybackOverlays.vue");
+  const app = createRenderer(body).createApp(() => [
+    vue.h(popover, { isFileLoaded: !recovery?.error.value, castMirrorPending: recovery?.pending.value }),
+    overlays && vue.h(overlays, {
+      isLoading: false, loadError: recovery!.error.value, showStatusOverlay: false, statusOverlayMode: "pause",
+      onRetryLoad: recovery!.retry,
+    }),
+  ]);
   const button = (label: string) => {
     const match = descendants(root).find((node) => node.tag === "button" &&
       (node.props["aria-label"] === label || descendants(node).some((child) => child.text === label)));
@@ -139,6 +148,83 @@ test("only an interrupted stream shows a temporary localized notice outside the 
     await settle();
     assert.ok(descendants(root).some((node) => node.text.includes("Failed to resolve new media")));
   } finally { app.unmount(); }
+});
+
+const interruptedClient = () => ({
+    subscribe: () => () => {},
+    getSnapshot: async () => ({
+      revision: 5, phase: "disconnected", sessionId: null,
+      lastError: { code: "mediaUnavailable", message: "Raw error details", deviceId: "tv" },
+    }),
+    getDevices: async () => [],
+    discover: async () => [],
+});
+
+test("an interruption waits for confirmed local playback before offering recast", async () => {
+  const pending = vue.ref(true);
+  const calls: string[] = [];
+  const devices = [{ id: "tv", name: "TV", protocol: "dlna", capabilities: { play: true, pause: true, seek: true } }];
+  const { app, body, button, click } = mountPopover({
+    ...interruptedClient(),
+    getDevices: async () => devices,
+    discover: async () => devices,
+    connect: async (id: string) => {
+      calls.push(id);
+      return { revision: 6, phase: "playing", sessionId: "cast", device: devices[0], lastError: null };
+    },
+  }, {
+    pending, error: vue.ref(""), retry: () => {},
+  });
+  try {
+    await settle();
+    assert.ok(!descendants(body).some((node) => node.props.role === "status"));
+    click("Cast");
+    await settle();
+    assert.equal(button("TV").disabled, true);
+    click("Cast");
+    pending.value = false;
+    await vue.nextTick();
+    assert.ok(descendants(body).some((node) => node.text.includes("Select the device to cast again")));
+    click("Cast");
+    await settle();
+    assert.equal(button("TV").disabled, false);
+    click("TV");
+    await settle();
+    assert.deepEqual(calls, ["tv"]);
+  } finally { app.unmount(); }
+});
+
+test("a local recovery card suppresses duplicate notices in both interruption orders", async () => {
+  const message = "The cast stream was interrupted and local playback is unavailable. Retry to play on this device.";
+  for (const castFirst of [false, true]) {
+    let attempts = 0;
+    const pending = vue.ref(castFirst);
+    const error = vue.ref(castFirst ? "" : message);
+    const { app, body, root, click, setLocale } = mountPopover(interruptedClient(), {
+      pending, error, retry: () => { attempts += 1; },
+    });
+    const notices = () => descendants(body).filter((node) => node.props.role === "status");
+    try {
+      await settle();
+      assert.equal(notices().length, 0, "the previous file's loaded flag cannot trigger a recast hint");
+      pending.value = false;
+      error.value = message;
+      await vue.nextTick();
+      assert.equal(notices().length, 0);
+      assert.equal(descendants(root).filter((node) => node.props.role === "alert").length, 1);
+      setLocale("zh-CN");
+      click("Cast");
+      await settle();
+      const menu = descendants(root).map((node) => node.text).join(" ");
+      assert.match(menu, /投屏媒体流中断，本机也未能打开视频/);
+      assert.doesNotMatch(menu, /Raw error|Select the device|重新选择设备|Retry|Unable to open media/);
+      click("重试");
+      assert.equal(attempts, 1);
+      error.value = "";
+      await vue.nextTick();
+      assert.equal(notices().length, 0, "a new successful load cannot replay the old interruption");
+    } finally { app.unmount(); }
+  }
 });
 
 test("opening the cast menu preserves a control failure and Retry supersedes the background scan", async () => {

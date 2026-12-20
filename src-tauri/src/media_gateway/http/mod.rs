@@ -7,6 +7,7 @@ use super::ProxyHeaders;
 use percent_encoding::percent_decode_str;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT_ENCODING, CONTENT_TYPE, USER_AGENT};
 use reqwest::Response;
+use std::sync::Arc;
 use url::Url;
 
 const HTTP_USER_AGENT: &str = "Lavf/61.7.100";
@@ -26,6 +27,22 @@ pub(crate) struct HttpUpstream {
     pub(super) tls_certificate: Option<String>,
     pub(super) headers: ProxyHeaders,
     pub(super) credential_scope: Option<uuid::Uuid>,
+}
+
+#[derive(Clone)]
+pub(super) struct AudioUpstream {
+    pub(super) upstream: Arc<HttpUpstream>,
+    pub(super) available_at: Option<i64>,
+}
+
+impl From<&crate::ytdlp::AudioFallback> for AudioUpstream {
+    fn from(track: &crate::ytdlp::AudioFallback) -> Self {
+        let options = HttpSourceOptions { headers: track.headers.clone(), ..Default::default() };
+        Self {
+            upstream: Arc::new(HttpUpstream::new(track.url.clone(), options)),
+            available_at: track.available_at,
+        }
+    }
 }
 
 impl HttpUpstream {
@@ -61,6 +78,24 @@ impl HttpUpstream {
             headers.insert(USER_AGENT, HeaderValue::from_static(HTTP_USER_AGENT));
         }
         headers
+    }
+
+    fn public_bilibili_referer(&self) -> Option<HeaderValue> {
+        let mut referers = self.headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case("referer"));
+        let (_, page) = referers.next()?;
+        if referers.next().is_some() {
+            return None;
+        }
+        // Allow the canonical page with or without the site's trailing slash.
+        // Tracking parameters, fragments or repeated part selectors never cross origins.
+        let canonical = crate::playback_source::bilibili::video_key(page)?;
+        if page != &canonical {
+            let (path, query) = canonical.split_at(canonical.find('?').unwrap_or(canonical.len()));
+            if page != &format!("{path}/{query}") {
+                return None;
+            }
+        }
+        HeaderValue::from_str(page).ok()
     }
 
     pub(super) fn hls_child(&self, playlist_url: &Url, child_url: Url, forward_credentials: bool) -> Self {

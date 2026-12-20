@@ -136,7 +136,7 @@ async fn execute_navigation_once(
                 let output = PlaybackService::current_output_target(state);
                 let casting = matches!(output, PlaybackOutputTarget::Cast { .. });
                 let generation = state.playback_load_coordinator.begin_request_if_not_cancelled(
-                    cancellation_revision, key.trim().to_string(), None,
+                    cancellation_revision, key.trim().to_string(), None, casting,
                 )?;
                 reserve_user_navigation(app, state, generation, key.trim(), casting);
                 let plan = NavigationPlan {
@@ -155,13 +155,13 @@ async fn execute_navigation_once(
         PlaybackCommandDto::Previous | PlaybackCommandDto::Next => {
             let admitted = admit_navigation(&state.playback_command_lock, || {
                 let trigger = trigger.filter(|trigger| trigger.is_current(state))?;
+                let output = PlaybackService::current_output_target(state);
+                let casting = matches!(output, PlaybackOutputTarget::Cast { .. });
                 let (generation, epoch) = state.playback_load_coordinator
-                    .begin_navigation_if_not_cancelled(cancellation_revision)?;
+                    .begin_navigation_if_not_cancelled(cancellation_revision, casting)?;
                 let key = state.playback_load_coordinator.navigation_target(epoch).flatten()
                     .or_else(|| state.current_playback_key.lock().ok().and_then(|key| key.clone()))
                     .unwrap_or_default();
-                let output = PlaybackService::current_output_target(state);
-                let casting = matches!(output, PlaybackOutputTarget::Cast { .. });
                 reserve_user_navigation(app, state, generation, &key, casting);
                 Some((generation, epoch, trigger, output))
             }).await;
@@ -275,13 +275,13 @@ async fn resolve_direction_plan(
         let playlist_result = state.playlist_service.resolve_navigation(
             app, &key, direction, &state.navigation_service.playlist_navigation_context(), is_end_of_file,
         ).map_err(|message| CoreErrorDto::NavigationFailed { message })?;
-        if !is_end_of_file {
+        // The desktop must keep the last accepted cast item until receiver
+        // LOAD succeeds. commit_source_load_locked announces its replacement.
+        if !is_end_of_file && matches!(&output, PlaybackOutputTarget::LocalMpv) {
             let stopped = state.playback_load_coordinator.execute_if_current(generation, || {
                 crate::commands::playback::publish_source_load_started(app, state, generation, &key, None);
-                if matches!(&output, PlaybackOutputTarget::LocalMpv) {
-                    let mpv = state.mpv_player.lock().map_err(|error| error.to_string())?;
-                    crate::mpv_command_checked(&mpv, &["stop"])?;
-                }
+                let mpv = state.mpv_player.lock().map_err(|error| error.to_string())?;
+                crate::mpv_command_checked(&mpv, &["stop"])?;
                 Ok::<(), String>(())
             });
             if let Some(Err(message)) = stopped { return Err(CoreErrorDto::NavigationFailed { message }); }
@@ -481,7 +481,7 @@ async fn rollback_cast_navigation(
 ) {
     let _ = state.casting_service.rollback_failed_load().await;
     crate::commands::casting::emit_cast_snapshot(app, &state.casting_service.current_snapshot());
-    if let Err(error) = state.playback_service.restore_local_after_cast(previous.position.max(0.0)) {
+    if let Err(error) = state.playback_service.restore_local_after_cast(state, previous.position.max(0.0)) {
         log::warn!("casting navigation rollback failed: {error:?}");
     }
     let snapshot = state.playback_service.finish_cast_output(app, state, previous.position.max(0.0));
@@ -499,7 +499,7 @@ pub(crate) async fn handle_end_of_file(app: &tauri::AppHandle, ended_generation:
         if state.current_playback_key.lock().ok().and_then(|key| key.clone()).as_deref() != Some(ended_key)
             || PlaybackService::current_output_target(&state) != PlaybackOutputTarget::LocalMpv
         { return; }
-        state.playback_load_coordinator.begin_navigation_from_eof(ended_generation, ended_key)
+        state.playback_load_coordinator.begin_navigation_from_eof(ended_generation, ended_key, false)
     };
     if let Some((generation, epoch)) = attempt {
         let _ = advance_after_eof(app, &state, generation, epoch, None).await;
@@ -523,7 +523,7 @@ pub(crate) async fn advance_cast_after_eof(
         let Some(key) = state.current_playback_key.lock().ok().and_then(|key| key.clone()) else {
             return CastAdvanceOutcome::Unable;
         };
-        let Some(attempt) = state.playback_load_coordinator.begin_navigation_from_eof(expected_generation, &key) else {
+        let Some(attempt) = state.playback_load_coordinator.begin_navigation_from_eof(expected_generation, &key, true) else {
             return CastAdvanceOutcome::Retry(expected_generation);
         };
         attempt
@@ -690,7 +690,7 @@ mod tests {
         ) -> (u64, tokio::task::JoinHandle<bool>) {
             let cancellation_revision = self.coordinator.cancellation_revision();
             let generation = admit_navigation(&self.admission, || self.coordinator
-                .begin_request_if_not_cancelled(cancellation_revision, "B".to_string(), None)
+                .begin_request_if_not_cancelled(cancellation_revision, "B".to_string(), None, true)
             ).await.unwrap();
             let casting = self.casting.clone();
             let admission = self.admission.clone();
@@ -727,7 +727,7 @@ mod tests {
         let cancellation_revision = fixture.coordinator.cancellation_revision();
         let mut next = Box::pin(admit_navigation(&fixture.admission, || {
             let generation = fixture.coordinator.begin_request_if_not_cancelled(
-                cancellation_revision, "C".to_string(), None,
+                cancellation_revision, "C".to_string(), None, true,
             )?;
             Some((generation, fixture.casting.current_snapshot(), fixture.mirror.lock().unwrap().clone()))
         }));
@@ -774,7 +774,7 @@ mod tests {
             started.await.unwrap();
             let cancellation_revision = fixture.coordinator.cancellation_revision();
             let mut next = Box::pin(admit_navigation(&fixture.admission, || fixture.coordinator
-                .begin_navigation_if_not_cancelled(cancellation_revision)
+                .begin_navigation_if_not_cancelled(cancellation_revision, true)
             ));
             std::future::poll_fn(|cx| {
                 assert!(next.as_mut().poll(cx).is_pending());

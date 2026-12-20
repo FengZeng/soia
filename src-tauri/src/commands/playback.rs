@@ -188,6 +188,7 @@ struct PlaybackLoadPreparedPayload {
     generation: u64,
     playback_key: String,
     resume_position: f64,
+    cast_accepted: bool,
     request_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     continuation_of: Option<u64>,
@@ -972,7 +973,7 @@ pub(crate) fn begin_source_load_if_not_cancelled(
     cancellation_revision: u64,
 ) -> Option<u64> {
     let generation = state.playback_load_coordinator.begin_request_if_not_cancelled(
-        cancellation_revision, key.trim().to_string(), request_id.clone(),
+        cancellation_revision, key.trim().to_string(), request_id.clone(), false,
     )?;
     state.playback_load_coordinator.execute_if_current(generation, || {
         publish_source_load_started(app, state, generation, key.trim(), request_id.as_deref());
@@ -1197,7 +1198,7 @@ pub(crate) fn commit_source_load_locked(
             // arrive while the local settings and track preferences are being read.
             if cast.is_some() {
                 if state.casting_service.disconnect_pending() {
-                    return Ok(superseded_load_result());
+                    return None;
                 }
                 publish_source_load_started(app, state, generation, &source_key, request_id.as_deref());
             }
@@ -1211,6 +1212,7 @@ pub(crate) fn commit_source_load_locked(
                     generation,
                     playback_key: source_key.clone(),
                     resume_position,
+                    cast_accepted: cast.is_some(),
                     request_id: request_id.clone(),
                     continuation_of,
                 },
@@ -1227,7 +1229,7 @@ pub(crate) fn commit_source_load_locked(
                 });
             }
             let dispatch_started = Instant::now();
-            match with_mpv_state(state, |mpv_guard| {
+            Some(match with_mpv_state(state, |mpv_guard| {
                 let load_options = crate::core::playback_loading::PlaybackLoadOptions::from_optional(
                     Some(resume_position), Some(auto_play), Some(state.playback_state.current().speed),
                 )?;
@@ -1265,6 +1267,8 @@ pub(crate) fn commit_source_load_locked(
                             snapshot.playback_session_id = Some(uuid::Uuid::now_v7().to_string());
                         }
                         snapshot.set_source(&source_key, effective_title.as_deref());
+                        snapshot.mpv_generation = generation;
+                        snapshot.cast_mirror = crate::core::state::CastMirror::Inactive;
                         snapshot.download_failed = continuation_of.is_some();
                         snapshot.playback_playlist_id = playback_playlist_id;
                         snapshot.source_loading = false;
@@ -1306,7 +1310,7 @@ pub(crate) fn commit_source_load_locked(
                     );
                     Err(error)
                 }
-            }
+            })
         });
     load_result.unwrap_or_else(|| Ok(superseded_load_result()))
 }
@@ -1432,10 +1436,12 @@ mod tests {
             generation: 42,
             playback_key: "/media/resolved.mp4".to_string(),
             resume_position: 12.0,
+            cast_accepted: true,
             request_id: payload.request_id,
             continuation_of: Some(41),
         }).unwrap();
         assert_eq!(prepared["continuationOf"], 41);
+        assert_eq!(prepared["castAccepted"], true);
         assert_eq!(prepared["requestId"], "desktop-open-42");
         assert_eq!(prepared["generation"], 42);
         assert_eq!(prepared["playbackKey"], "/media/resolved.mp4");

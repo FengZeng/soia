@@ -7,14 +7,14 @@ use crate::media_gateway::cast::CastMediaEndpoint;
 use crate::media_gateway::http::client::build_client;
 use crate::media_gateway::http::request::{fetch_remote, wait_until_source_available};
 use crate::media_gateway::http::stream::{read_http_chunk, stream_response};
-use crate::media_gateway::http::content_type;
+use crate::media_gateway::http::{content_type, AudioUpstream};
 use crate::media_gateway::metrics::DownloadSpeedRecorder;
 use crate::media_gateway::wire::{write_response, write_status};
 use crate::media_gateway::{new_download_speed_meter, DownloadSpeedMeterHandle, HttpSourceOptions, HttpUpstream};
 use futures_util::future::BoxFuture;
 use log::{debug, warn};
 use reqwest::header::{ACCEPT_RANGES, CONTENT_RANGE, CONTENT_TYPE};
-use reqwest::{Response, StatusCode};
+use reqwest::{Client, Response, StatusCode};
 use std::sync::OnceLock;
 use std::time::Duration;
 use tauri::AppHandle;
@@ -28,9 +28,23 @@ const ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(2);
 pub(in crate::media_gateway) struct HttpMediaSourceBackend {
     upstream: HttpUpstream,
     pub(in crate::media_gateway) available_at: Option<i64>,
+    audio: Option<AudioChoices>,
     download_speed_meter: DownloadSpeedMeterHandle,
     cast_endpoint: Option<CastMediaEndpoint>,
     loopback_playlist: OnceLock<hls::LoopbackPlaylist>,
+}
+
+struct AudioChoices {
+    fallbacks: Vec<AudioUpstream>,
+    // Zero is the original track. Publish one selection to all overlapping
+    // HEAD/GET requests before returning even a Content-Length to mpv.
+    selected: tokio::sync::Mutex<Option<usize>>,
+}
+
+fn starts_at_zero(range: Option<&str>) -> bool {
+    let Some(value) = range else { return true; };
+    let Some(end) = value.trim().strip_prefix("bytes=0-") else { return false; };
+    end.is_empty() || end.parse::<u64>().is_ok()
 }
 
 impl HttpMediaSourceBackend {
@@ -38,10 +52,69 @@ impl HttpMediaSourceBackend {
         Self {
             upstream: HttpUpstream::new(url, options),
             available_at: None,
+            audio: None,
             download_speed_meter: new_download_speed_meter(),
             cast_endpoint: None,
             loopback_playlist: OnceLock::new(),
         }
+    }
+
+    pub(in crate::media_gateway) fn with_audio_fallbacks(mut self, tracks: &[crate::ytdlp::AudioFallback]) -> Self {
+        if !tracks.is_empty() {
+            self.audio = Some(AudioChoices {
+                fallbacks: tracks.iter().map(AudioUpstream::from).collect(),
+                selected: Default::default(),
+            });
+        }
+        self
+    }
+
+    async fn fetch(
+        &self,
+        app_handle: Option<&AppHandle>,
+        range: Option<&str>,
+    ) -> Result<(&HttpUpstream, Client, Response), String> {
+        let mut upstream = &self.upstream;
+        let mut available_at = self.available_at;
+        let mut selection = None;
+        if let Some(audio) = &self.audio {
+            let selected = audio.selected.lock().await;
+            match *selected {
+                Some(0) => {}
+                Some(index) => {
+                    let chosen = &audio.fallbacks[index - 1];
+                    upstream = &chosen.upstream;
+                    available_at = chosen.available_at;
+                }
+                None => selection = Some((selected, &audio.fallbacks)),
+            }
+        }
+        wait_until_source_available(upstream.url.as_str(), available_at).await;
+        let client = build_client(app_handle, upstream.tls_certificate.as_deref())?;
+        let mut response = fetch_remote(&client, upstream, range).await?;
+        if let Some((mut selected, fallbacks)) = selection {
+            let mut index = 0;
+            if starts_at_zero(range) {
+                for track in fallbacks {
+                    if response.status() != StatusCode::FORBIDDEN {
+                        break;
+                    }
+                    drop(response);
+                    index += 1;
+                    warn!("loopback initial audio request rejected status=403 trying fallback={index}");
+                    upstream = &track.upstream;
+                    wait_until_source_available(upstream.url.as_str(), track.available_at).await;
+                    response = fetch_remote(&client, upstream, range).await?;
+                }
+            }
+            if response.status().is_success() {
+                *selected = Some(index);
+                if index > 0 {
+                    log::info!("loopback audio fallback={index} accepted status={}", response.status().as_u16());
+                }
+            }
+        }
+        Ok((upstream, client, response))
     }
 
     pub(in crate::media_gateway) fn for_cast(
@@ -91,18 +164,11 @@ async fn handle_http_stream_source(
     range: Option<&str>,
     backend: &HttpMediaSourceBackend,
 ) -> Result<(), String> {
-    let upstream = &backend.upstream;
-    let remote_url = upstream.url.as_str();
+    let remote_url = backend.upstream.url.as_str();
     let download_speed_recorder = DownloadSpeedRecorder::new(backend.download_speed_meter.clone());
     debug!("fetch {}", safe_origin(remote_url));
 
-    let fetched = async {
-        wait_until_source_available(remote_url, backend.available_at).await;
-        let client = build_client(app_handle, upstream.tls_certificate.as_deref())?;
-        let response = fetch_remote(&client, upstream, range).await?;
-        Ok::<_, String>((client, response))
-    };
-    let (client, mut response) = match fetched.await {
+    let (upstream, client, mut response) = match backend.fetch(app_handle, range).await {
         Ok(upstream) => upstream,
         Err(error) => {
             warn!(
@@ -142,7 +208,7 @@ async fn handle_http_stream_source(
         };
         warn!(
             "upstream rejected request host={} status={} reason={:?} proxy_configured={} range_requested={} request_headers={:?} response_content_type={:?} response_body_bytes={} response_body_summary={:?}",
-            diagnostic_host(remote_url),
+            diagnostic_host(upstream.url.as_str()),
             code,
             reason,
             app_handle.is_some_and(|app| crate::network::proxy::current_proxy_key(app).ok().flatten().is_some()),
@@ -169,6 +235,11 @@ async fn handle_http_stream_source(
     if let Some(base) = playlist_base(
         &upstream.url, &mut response, method == "HEAD", &download_speed_recorder, &mut prefix,
     ).await? {
+        // A DASH audio alternative must never create HLS children inheriting
+        // the original track's credential scope.
+        if backend.audio.is_some() {
+            return write_status(stream, method, 502, "Bad Gateway", b"expected direct audio").await;
+        }
         let content_type = content_type(&response);
         // Never publish a window on HEAD. Neither the length nor the range
         // support of a rewritten playlist can be inferred from the original.

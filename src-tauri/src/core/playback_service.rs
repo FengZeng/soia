@@ -1,5 +1,5 @@
 use super::cast_history::{CastHistory, SaveReason};
-use super::state::PlaybackSnapshot;
+use super::state::{CastMirror, PlaybackSnapshot};
 use crate::casting::CastProtocolCommand;
 use crate::protocol::{
     CastPhaseDto, CastSnapshotDto, CommandEnvelopeDto, CommandResultDto, CoreErrorDto,
@@ -113,9 +113,11 @@ impl PlaybackService {
         self.execute_local_queued(PlaybackCommandDto::SetPaused { paused: true })
     }
 
-    /// A finished cast leaves the original local source loaded but paused. Restore it to the
-    /// last receiver-confirmed position without routing the commands back to the cast session.
-    pub(crate) fn restore_local_after_cast(&self, position: f64) -> Result<(), CoreErrorDto> {
+    /// Restore the receiver's final position when there is a local copy to seek.
+    pub(crate) fn restore_local_after_cast(&self, state: &AppState, position: f64) -> Result<(), CoreErrorDto> {
+        if !state.playback_state.needs_cast_restore(position) {
+            return Ok(());
+        }
         self.execute_local_queued(PlaybackCommandDto::SeekAbsolute { position })?;
         self.execute_local_queued(PlaybackCommandDto::SetPaused { paused: true })
     }
@@ -157,6 +159,11 @@ impl PlaybackService {
         position: Option<f64>,
         new_media: bool,
     ) {
+        if new_media || matches!(snapshot.cast_mirror, CastMirror::Returning { .. }) {
+            snapshot.cast_mirror = CastMirror::Opening;
+        } else if snapshot.cast_mirror == CastMirror::Inactive {
+            snapshot.cast_mirror = CastMirror::Active;
+        }
         snapshot.is_playing = matches!(cast.phase, CastPhaseDto::Playing);
         snapshot.is_buffering = matches!(cast.phase, CastPhaseDto::Buffering);
         snapshot.download_speed_bps = 0.0;
@@ -197,24 +204,61 @@ impl PlaybackService {
         state: &AppState,
         position: f64,
     ) -> crate::protocol::PlaybackSnapshotDto {
+        self.end_cast_output(app, state, position, true)
+    }
+
+    fn end_cast_output(
+        &self,
+        app: &tauri::AppHandle,
+        state: &AppState,
+        position: f64,
+        returning_to_local: bool,
+    ) -> crate::protocol::PlaybackSnapshotDto {
+        let interrupted = state.casting_service.current_snapshot().last_error
+            .is_some_and(|error| error.code == crate::protocol::CastErrorCodeDto::MediaUnavailable);
         let local_presentation = self
             .local_presentation_before_cast
             .lock()
             .ok()
             .and_then(|mut presentation| presentation.take());
-        let playback = state.playback_state.update(|snapshot| {
-            snapshot.position = position.max(0.0);
-            snapshot.buffered_position = snapshot.position;
-            snapshot.is_playing = false;
-            snapshot.is_buffering = false;
-            snapshot.download_speed_bps = 0.0;
-            if let Some(local_presentation) = local_presentation {
-                snapshot.volume = local_presentation.volume;
-                snapshot.muted = local_presentation.muted;
-            }
+        let playback = state.playback_load_coordinator.with_mpv_event_generation(|generation| {
+            state.playback_state.update(|snapshot| {
+                Self::release_cast_mirror(snapshot, returning_to_local.then_some(generation), interrupted);
+                snapshot.position = position.max(0.0);
+                snapshot.buffered_position = snapshot.position;
+                snapshot.is_playing = false;
+                snapshot.is_buffering = false;
+                snapshot.download_speed_bps = 0.0;
+                if let Some(local_presentation) = local_presentation {
+                    snapshot.volume = local_presentation.volume;
+                    snapshot.muted = local_presentation.muted;
+                }
+            })
         });
         self.cast_history.save(app, state, &playback, SaveReason::Flush);
         playback
+    }
+
+    fn release_cast_mirror(snapshot: &mut PlaybackSnapshot, returning_generation: Option<u64>, interrupted: bool) {
+        let mirror = std::mem::take(&mut snapshot.cast_mirror);
+        // Stop and desktop opens retire this identity, even for the same URL.
+        if returning_generation != Some(snapshot.mpv_generation) {
+            return;
+        }
+        // A reserved receiver navigation cannot commit after disconnect.
+        // Drop its loading flag and recover the previous file in one snapshot.
+        if snapshot.source_loading {
+            snapshot.source_loading = false;
+            snapshot.source_loading_key = None;
+        }
+        match mirror {
+            CastMirror::Opening => snapshot.cast_mirror = CastMirror::Returning { interrupted },
+            CastMirror::Failed => {
+                snapshot.source_loading_key = snapshot.playback_key.clone();
+                snapshot.source_load_error = Some(super::state::cast_recovery_error(interrupted).to_owned());
+            }
+            _ => {}
+        }
     }
 
     fn execute_local_queued(&self, command: PlaybackCommandDto) -> Result<(), CoreErrorDto> {
@@ -411,7 +455,7 @@ impl PlaybackService {
         let previous = state.playback_state.current();
         if let Err(error) = state.casting_service.command(command).await {
             // A failed control relinquishes the receiver, just like a failed poll.
-            if let Err(restore) = self.restore_local_after_cast(previous.position) {
+            if let Err(restore) = self.restore_local_after_cast(state, previous.position) {
                 log::warn!("Could not restore local playback after cast control failed: {restore:?}");
             }
             let snapshot = self.finish_cast_output(app, state, previous.position);
@@ -443,8 +487,8 @@ impl PlaybackService {
             log::debug!("casting: remote stop from playback command failed: {}", error.message);
         }
         let disconnected = state.casting_service.disconnect().await;
-        let restored = self.restore_local_after_cast(position);
-        let snapshot = self.finish_cast_output(app, state, position);
+        let restored = self.restore_local_after_cast(state, position);
+        let snapshot = self.end_cast_output(app, state, position, false);
         if disconnected.is_err() || restored.is_err() {
             crate::commands::playback::emit_playback_snapshot(app, &snapshot);
             crate::commands::casting::emit_cast_snapshot(app, &state.casting_service.current_snapshot());
@@ -685,7 +729,7 @@ fn execute_command(
 #[cfg(test)]
 mod playback_session_tests {
     use super::{
-        cast_playback_control, is_cast_playback_control_request, validate_playback_session,
+        cast_playback_control, is_cast_playback_control_request, validate_playback_session, CastMirror,
         validate_track_selection, PlaybackOutputTarget, PlaybackService, PlaybackSnapshot,
     };
     use crate::casting::CastProtocolCommand;
@@ -693,6 +737,126 @@ mod playback_session_tests {
         CastPhaseDto, CastSnapshotDto, CommandEnvelopeDto, CoreErrorDto, MediaTrackDto, PlaybackCommandDto,
         PlaybackSnapshotDto,
     };
+
+    #[test]
+    fn failed_cast_mirror_keeps_receiver_progress_until_local_retry_is_needed() {
+        let publisher = crate::core::state::PlaybackStatePublisher::new();
+        let cast = CastSnapshotDto {
+            phase: CastPhaseDto::Playing, position: 12.0, duration: 180.0,
+            ..Default::default()
+        };
+        publisher.update(|snapshot| {
+            snapshot.set_source("part-4", None);
+            snapshot.mpv_generation = 4;
+        });
+        // A local error follows the normal open-error path.
+        assert_eq!(publisher.observe_cast_mirror(4, "part-4", true), CastMirror::Inactive);
+        publisher.update(|snapshot| PlaybackService::apply_cast_presentation(snapshot, &cast, Some(12.0), true));
+        assert_eq!(publisher.observe_cast_mirror(3, "part-4", true), CastMirror::Inactive);
+        assert_eq!(publisher.observe_cast_mirror(4, "part-3", true), CastMirror::Inactive);
+        assert!(publisher.needs_cast_restore(12.0));
+        assert_eq!(publisher.observe_cast_mirror(4, "part-4", true), CastMirror::Opening);
+        let playing = publisher.update(|snapshot| {
+            PlaybackService::apply_cast_presentation(snapshot, &cast, Some(32.0), false);
+        });
+        assert!(playing.is_playing && playing.source_load_error.is_none());
+        assert_eq!(playing.position, 32.0);
+        assert!(!publisher.needs_cast_restore(32.0));
+        let returned = publisher.update(|snapshot| PlaybackService::release_cast_mirror(snapshot, Some(4), true));
+        assert_eq!(returned.source_loading_key.as_deref(), Some("part-4"));
+        assert!(returned.source_load_error.unwrap().contains("cast stream was interrupted"));
+        assert_eq!(returned.position, 32.0);
+        assert_eq!(publisher.observe_cast_mirror(4, "part-4", true), CastMirror::Inactive);
+    }
+
+    #[test]
+    fn disconnect_during_cast_navigation_recovers_the_original_mirror_in_either_error_order() {
+        use crate::core::playback_loading::PlaybackLoadCoordinator;
+        use crate::core::state::PlaybackStatePublisher;
+        for failed_first in [false, true] {
+            let coordinator = PlaybackLoadCoordinator::new();
+            let publisher = PlaybackStatePublisher::new();
+            let original = coordinator.begin_target("part-4".into());
+            publisher.update(|snapshot| {
+                snapshot.set_source("part-4", None);
+                snapshot.mpv_generation = original;
+                PlaybackService::apply_cast_presentation(snapshot, &Default::default(), Some(12.0), true);
+            });
+            if failed_first {
+                assert_eq!(publisher.observe_cast_mirror(original, "part-4", true), CastMirror::Opening);
+            }
+            let (next, _) = coordinator.begin_navigation_if_not_cancelled(0, true).unwrap();
+            publisher.update(|snapshot| {
+                snapshot.source_loading = true;
+                snapshot.source_loading_key = Some("part-5".into());
+            });
+            coordinator.reset_direction_target(Some("part-4".into()));
+            let returned = coordinator.with_mpv_event_generation(|generation| {
+                publisher.update(|snapshot| PlaybackService::release_cast_mirror(snapshot, Some(generation), false))
+            });
+            assert_eq!(returned.playback_key.as_deref(), Some("part-4"));
+            assert!(!returned.source_loading);
+            assert_eq!(returned.position, 12.0);
+            assert_eq!(coordinator.current(), next);
+            if failed_first {
+                assert_eq!(returned.source_loading_key.as_deref(), Some("part-4"));
+                assert!(returned.source_load_error.unwrap().contains("Casting ended"));
+            } else {
+                assert!(returned.source_loading_key.is_none() && returned.source_load_error.is_none());
+                let mirror = publisher.observe_cast_mirror(original, "part-4", true);
+                assert_eq!(mirror, CastMirror::Returning { interrupted: false });
+                assert!(coordinator.execute_if_mpv_current(original, || ()).is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn cast_mirror_opening_when_receiver_ends_keeps_the_reason_for_late_mpv_errors() {
+        for interrupted in [false, true] {
+            let publisher = crate::core::state::PlaybackStatePublisher::new();
+            publisher.update(|snapshot| {
+                snapshot.set_source("part-4", None);
+                snapshot.mpv_generation = 4;
+                PlaybackService::apply_cast_presentation(snapshot, &Default::default(), None, true);
+            });
+            assert!(!publisher.needs_cast_restore(0.0));
+            assert!(publisher.needs_cast_restore(12.0));
+            let returned = publisher.update(|snapshot| PlaybackService::release_cast_mirror(snapshot, Some(4), interrupted));
+            assert!(returned.source_load_error.is_none());
+            assert_eq!(publisher.observe_cast_mirror(3, "part-4", true), CastMirror::Inactive);
+            assert_eq!(publisher.observe_cast_mirror(4, "part-4", true), CastMirror::Returning { interrupted });
+            // A subsequent local load at this same key has its normal errors.
+            publisher.update(|snapshot| snapshot.mpv_generation = 5);
+            assert_eq!(publisher.observe_cast_mirror(5, "part-4", true), CastMirror::Inactive);
+        }
+    }
+
+    #[test]
+    fn recovered_replaced_or_stopped_cast_mirrors_do_not_leave_a_retry() {
+        for case in ["loaded", "next", "stop", "loading", "return"] {
+            let publisher = crate::core::state::PlaybackStatePublisher::new();
+            publisher.update(|snapshot| {
+                snapshot.set_source("part-4", None);
+                snapshot.mpv_generation = 4;
+                PlaybackService::apply_cast_presentation(snapshot, &Default::default(), None, true);
+            });
+            assert_eq!(publisher.observe_cast_mirror(4, "part-4", true), CastMirror::Opening);
+            if case == "loaded" {
+                assert_eq!(publisher.observe_cast_mirror(4, "part-4", false), CastMirror::Failed);
+            }
+            let returned = publisher.update(|snapshot| {
+                if case == "next" {
+                    snapshot.set_source("part-5", None);
+                    PlaybackService::apply_cast_presentation(snapshot, &Default::default(), None, true);
+                }
+                snapshot.source_loading = case == "loading";
+                let returning = match case { "stop" => None, "loading" => Some(5), _ => Some(4) };
+                PlaybackService::release_cast_mirror(snapshot, returning, false);
+            });
+            assert_eq!(returned.source_load_error.is_some(), case == "return", "{case}");
+            assert!(publisher.needs_cast_restore(32.0));
+        }
+    }
 
     #[test]
     fn cast_navigation_clears_the_previous_media_duration() {

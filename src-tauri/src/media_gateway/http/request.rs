@@ -1,8 +1,9 @@
-use super::{clear_url_userinfo, HttpUpstream};
+use super::{clear_url_userinfo, has_userinfo, HttpUpstream};
 use crate::logging::safe_origin;
+use crate::playback_source::bilibili;
 use log::{debug, info};
 use reqwest::blocking::{Client as BlockingClient, Response as BlockingResponse};
-use reqwest::header::{HeaderMap, HeaderValue, IF_RANGE, LOCATION, RANGE};
+use reqwest::header::{HeaderMap, HeaderValue, IF_RANGE, LOCATION, RANGE, REFERER};
 use reqwest::{Client, Method, Response, StatusCode};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -37,14 +38,28 @@ impl From<reqwest::Error> for HttpRequestError {
 struct HttpRedirect {
     url: Url,
     forward_credentials: bool,
+    bilibili_referer: Option<HeaderValue>,
     hops: usize,
 }
 
 impl HttpRedirect {
-    fn new(url: &Url) -> Self {
-        let mut url = url.clone();
+    fn new(upstream: &HttpUpstream) -> Self {
+        let mut url = upstream.url.clone();
+        let bilibili_referer = if bilibili::is_video_cdn(&url) {
+            upstream.public_bilibili_referer()
+        } else { None };
         clear_url_userinfo(&mut url);
-        Self { url, forward_credentials: true, hops: 0 }
+        Self { url, forward_credentials: true, bilibili_referer, hops: 0 }
+    }
+
+    fn request_headers(&self, upstream: &HttpUpstream) -> HeaderMap {
+        let mut headers = upstream.request_headers(self.forward_credentials);
+        if !self.forward_credentials {
+            if let Some(page) = &self.bilibili_referer {
+                headers.insert(REFERER, page.clone());
+            }
+        }
+        headers
     }
 
     fn follow(
@@ -78,6 +93,14 @@ impl HttpRedirect {
             return Err(HttpRequestError::Policy("pinned HTTPS server redirected to another origin"));
         }
 
+        // Only the original bilivideo origin and its nexitech CDN chain may
+        // retain the public page. Never re-enable it after an untrusted hop.
+        if self.bilibili_referer.is_some()
+            && !(self.forward_credentials && same_origin && !has_userinfo(&next))
+            && !bilibili::is_redirect_cdn(&next)
+        {
+            self.bilibili_referer = None;
+        }
         // A later hop can reuse public headers, but cannot regain stripped credentials.
         self.forward_credentials &= same_origin;
         clear_url_userinfo(&mut next);
@@ -96,7 +119,7 @@ pub(crate) fn send_blocking_http_request(
     headers_timeout: Duration,
     cancelled: impl Fn() -> bool,
 ) -> Result<BlockingResponse, HttpRequestError> {
-    let mut redirect = HttpRedirect::new(&upstream.url);
+    let mut redirect = HttpRedirect::new(upstream);
     let deadline = Instant::now() + headers_timeout;
     loop {
         if cancelled() {
@@ -106,7 +129,7 @@ pub(crate) fn send_blocking_http_request(
             return Err(HttpRequestError::Policy("upstream response headers timed out"));
         }
         let mut request = client.request(method.clone(), redirect.url.clone())
-            .headers(upstream.request_headers(redirect.forward_credentials));
+            .headers(redirect.request_headers(upstream));
         if let Some((username, password)) = upstream.basic_auth.as_ref().filter(|_| redirect.forward_credentials) {
             request = request.basic_auth(username, Some(password));
         }
@@ -138,10 +161,10 @@ pub(in crate::media_gateway) async fn send_http_request(
     range: Option<&str>,
     if_range: Option<&HeaderValue>,
 ) -> Result<Response, HttpRequestError> {
-    let mut redirect = HttpRedirect::new(&upstream.url);
+    let mut redirect = HttpRedirect::new(upstream);
     loop {
         let mut request = client.get(redirect.url.clone())
-            .headers(upstream.request_headers(redirect.forward_credentials));
+            .headers(redirect.request_headers(upstream));
         if let Some((username, password)) = upstream.basic_auth.as_ref().filter(|_| redirect.forward_credentials) {
             request = request.basic_auth(username, Some(password));
         }
@@ -296,6 +319,126 @@ fn retry_after_delay_value(value: &str) -> Option<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::HttpSourceOptions;
+    use reqwest::header::{AUTHORIZATION, COOKIE, USER_AGENT};
+
+    const AUDIO: &str = "https://audio.bilivideo.com/track";
+    const EDGE: &str = "https://edge.nexitech.cn/track";
+    const PAGE: &str = "https://www.bilibili.com/video/BV1PY411e7J6?p=4";
+
+    fn source(url: &str, referer: &str) -> HttpUpstream {
+        HttpUpstream::new(Url::parse(url).unwrap(), HttpSourceOptions {
+            basic_auth: Some(("user".into(), "password".into())),
+            headers: vec![
+                ("ReFeReR".into(), referer.into()),
+                ("Cookie".into(), "session=private".into()),
+                ("Authorization".into(), "Bearer private".into()),
+                ("User-Agent".into(), "test player".into()),
+            ],
+            ..Default::default()
+        })
+    }
+
+    fn follow(redirect: &mut HttpRedirect, location: &str) {
+        let mut headers = HeaderMap::new();
+        headers.insert(LOCATION, HeaderValue::from_str(location).unwrap());
+        assert!(redirect.follow(StatusCode::FOUND, &headers, false).unwrap());
+    }
+
+    fn assert_cross_origin(upstream: &HttpUpstream, redirect: &HttpRedirect, expected: Option<&str>) {
+        let headers = redirect.request_headers(upstream);
+        assert!(!redirect.forward_credentials); // gates Basic auth and HLS inheritance
+        assert!(!headers.contains_key(COOKIE));
+        assert!(!headers.contains_key(AUTHORIZATION));
+        assert_eq!(headers[USER_AGENT], "test player");
+        assert_eq!(headers.get(REFERER).map(|value| value.to_str().unwrap()), expected);
+    }
+
+    #[test]
+    fn bilibili_cdn_retains_only_a_public_page_on_trusted_redirects() {
+        for page in [
+            "https://www.bilibili.com/video/BV1PY411e7J6", PAGE,
+            "https://www.bilibili.com/video/BV1PY411e7J6/?p=4",
+        ] {
+            let upstream = source("https://AUDIO.bilivideo.com:443/track", page);
+            let mut redirect = HttpRedirect::new(&upstream);
+            follow(&mut redirect, "/same-origin");
+            assert!(redirect.forward_credentials);
+            assert_eq!(redirect.request_headers(&upstream)[COOKIE], "session=private");
+            follow(&mut redirect, "https://node-1.edge.nexitech.cn:443/track");
+            assert_cross_origin(&upstream, &redirect, Some(page));
+            follow(&mut redirect, EDGE);
+            assert_cross_origin(&upstream, &redirect, Some(page));
+        }
+    }
+
+    #[test]
+    fn bilibili_referer_requires_credential_free_https_cdn_subdomains_on_every_hop() {
+        for initial in [
+            "http://audio.bilivideo.com/track", "https://audio.bilivideo.com:8443/track",
+            "https://user@audio.bilivideo.com/track", "https://bilivideo.com/track",
+            "https://notbilivideo.com/track", "https://audio.bilivideo.com.example.org/track",
+            "https://other.nexitech.cn/track",
+        ] {
+            let upstream = source(initial, PAGE);
+            let mut redirect = HttpRedirect::new(&upstream);
+            follow(&mut redirect, EDGE);
+            assert_cross_origin(&upstream, &redirect, None);
+        }
+        let upstream = source(AUDIO, PAGE);
+        for (location, pinned) in [("http://edge.nexitech.cn/track", false), (EDGE, true)] {
+            let mut redirect = HttpRedirect::new(&upstream);
+            let mut headers = HeaderMap::new();
+            headers.insert(LOCATION, HeaderValue::from_static(location));
+            assert!(matches!(
+                redirect.follow(StatusCode::FOUND, &headers, pinned),
+                Err(HttpRequestError::Policy(_))
+            ));
+        }
+        for target in [
+            "https://nexitech.cn/track", "https://notnexitech.cn/track",
+            "https://edge.nexitech.cn.example.org/track", "https://edge..nexitech.cn/track",
+            "https://user:pass@edge.nexitech.cn/track", "https://edge.nexitech.cn:8443/track",
+            "https://other.bilivideo.com/track", "https://other.example.org/track",
+        ] {
+            let mut redirect = HttpRedirect::new(&upstream);
+            follow(&mut redirect, target);
+            assert_cross_origin(&upstream, &redirect, None);
+            follow(&mut redirect, EDGE);
+            assert_cross_origin(&upstream, &redirect, None);
+        }
+        let mut redirect = HttpRedirect::new(&upstream);
+        follow(&mut redirect, EDGE);
+        follow(&mut redirect, "https://other.example.org/track");
+        assert_cross_origin(&upstream, &redirect, None);
+        follow(&mut redirect, EDGE);
+        assert_cross_origin(&upstream, &redirect, None);
+    }
+
+    #[test]
+    fn bilibili_cdn_rejects_custom_ambiguous_or_sensitive_referers() {
+        for page in [
+            "", "https://www.bilibili.com/", "https://www.bilibili.com/video/BVinvalid",
+            "http://www.bilibili.com/video/BV1PY411e7J6",
+            "https://www.bilibili.com.example.org/video/BV1PY411e7J6",
+            "https://user@www.bilibili.com/video/BV1PY411e7J6",
+            "https://www.bilibili.com:8443/video/BV1PY411e7J6",
+            "https://www.bilibili.com/video/BV1PY411e7J6?p=4&token=private",
+            "https://www.bilibili.com/video/BV1PY411e7J6?p=4#private",
+            "https://www.bilibili.com/video/BV1PY411e7J6?p=2&p=4",
+            "https://www.bilibili.com/video/BV1PY411e7J6?p=0",
+        ] {
+            let upstream = source(AUDIO, page);
+            let mut redirect = HttpRedirect::new(&upstream);
+            follow(&mut redirect, EDGE);
+            assert_cross_origin(&upstream, &redirect, None);
+        }
+        let mut upstream = source(AUDIO, PAGE);
+        upstream.headers.push(("referer".into(), "https://other.example.org/".into()));
+        let mut redirect = HttpRedirect::new(&upstream);
+        follow(&mut redirect, EDGE);
+        assert_cross_origin(&upstream, &redirect, None);
+    }
 
     #[test]
     fn retry_after_honors_seconds_and_limits_untrusted_delays() {

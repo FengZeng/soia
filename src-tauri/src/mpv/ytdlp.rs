@@ -33,6 +33,7 @@ fn proxied_stream_url(stream: &crate::ytdlp::ResolvedStream) -> String {
         &stream.url,
         &stream.headers,
         stream.available_at,
+        &stream.audio_fallbacks,
     )
     .unwrap_or_else(|| stream.url.clone())
 }

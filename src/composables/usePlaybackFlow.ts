@@ -172,6 +172,7 @@ export const usePlaybackFlow = ({
     let currentLoadKey: string | null = null;
     let minimumSourceRevision: number | null = null;
     let completedLoadGeneration: number | null = null;
+    let receiverAcceptedGeneration: number | null = null;
     let latestSourceLoadState: SourceLoadState | null = null;
     let currentPreparedGeneration: number | null = null;
     let currentPreparedKey: string | null = null;
@@ -180,7 +181,8 @@ export const usePlaybackFlow = ({
     let cancelledGeneration = -1;
     let pendingLoadRequest: PendingPlaybackRequest | null = null;
     let failedLoadRetry: (() => Promise<unknown>) | null = null;
-    const pendingResume = ref<{ url: string; position: number } | null>(null);
+    const pendingResume = ref<{ url: string; position: number; castAccepted?: boolean } | null>(null);
+    const castMirrorPending = computed(() => pendingResume.value?.castAccepted === true);
     const hideHistory = ref(false);
     const playbackPreferences = ref<PlaybackPreferences>({
         ...DEFAULT_PLAYBACK_PREFERENCES,
@@ -435,7 +437,8 @@ export const usePlaybackFlow = ({
         if (minimumSourceRevision !== null && (state.revision === undefined || state.revision < minimumSourceRevision)) return;
         const sourceKey = state.loadingKey || loadingUrl.value || player.state.media.url;
         if (cancelledSourceKeys.has(sourceKey)) return;
-        if (state.loading && currentLoadGeneration !== null && completedLoadGeneration === currentLoadGeneration) return;
+        if (state.loading && (completedLoadGeneration === currentLoadGeneration ||
+            receiverAcceptedGeneration === currentLoadGeneration)) return;
         if (pendingLoadRequest) {
             // Started supplies the snapshot revision boundary; prepared also binds
             // the canonical source before success events may update loaded/history.
@@ -525,7 +528,7 @@ export const usePlaybackFlow = ({
         }
     };
 
-    const onPlaybackLoadPrepared = ({ playbackKey, resumePosition, requestId, generation, continuationOf }: PlaybackLoadPreparedPayload) => {
+    const onPlaybackLoadPrepared = ({ playbackKey, resumePosition, requestId, generation, continuationOf, castAccepted }: PlaybackLoadPreparedPayload) => {
         if (isRetiredLoadGeneration(generation) || isUnrelatedContinuation(generation, continuationOf)) return;
         const isLocalRequest = requestId?.startsWith(`${playlistSourceClientId}-`);
         if (isLocalRequest) {
@@ -559,7 +562,13 @@ export const usePlaybackFlow = ({
         currentPreparedKey = playbackKey;
         setEventSource(playbackKey, !!isLocalRequest);
         loadingUrl.value = playbackKey;
-        pendingResume.value = { url: playbackKey, position: resumePosition };
+        pendingResume.value = { url: playbackKey, position: resumePosition, ...(castAccepted && { castAccepted }) };
+        if (castAccepted) {
+            // The receiver has accepted this item. Its paused local copy can
+            // still report file_loaded later, or fail without affecting the TV.
+            receiverAcceptedGeneration = generation;
+            finishLoading();
+        }
     };
 
     const acceptPlaybackEvent = (identity: PlaybackEventIdentity | null | undefined) => {
@@ -803,6 +812,7 @@ export const usePlaybackFlow = ({
 
     const onUpdateUrl = (value: string) => {
         loadRequestId += 1;
+        pendingResume.value = null;
         pendingLoadRequest = null;
         currentLoadContextId = null;
         currentLoadGeneration = null;
@@ -843,6 +853,7 @@ export const usePlaybackFlow = ({
         rememberCancelledSources(url, currentLoadGeneration);
         const stopRequestId = ++loadRequestId;
         const isCurrentStop = () => stopRequestId === loadRequestId;
+        pendingResume.value = null;
         pendingLoadRequest = null;
         currentLoadContextId = null;
         currentLoadGeneration = null;
@@ -921,6 +932,7 @@ export const usePlaybackFlow = ({
         isLoading,
         loadingUrl,
         pendingResume,
+        castMirrorPending,
         hideHistory,
         isLoadingForCurrentUrl,
         playPath,

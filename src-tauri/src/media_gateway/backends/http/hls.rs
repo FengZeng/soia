@@ -197,6 +197,7 @@ fn rewrite_playlist_url(
     let child = HttpMediaSourceBackend {
         upstream,
         available_at: None,
+        audio: None,
         download_speed_meter: backend.download_speed_meter.clone(),
         cast_endpoint: backend.cast_endpoint.clone(),
         loopback_playlist: Default::default(),

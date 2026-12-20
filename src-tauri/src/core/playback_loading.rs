@@ -63,12 +63,26 @@ pub(crate) struct PlaybackLoadCoordinator {
 
 struct PlaybackLoadAttempt {
     generation: u64,
+    // A receiver navigation can fail without replacing the paused mpv file.
+    // Keep its event identity until the receiver accepts the new source.
+    mpv_event_generation: u64,
     cancellation_revision: u64,
     resolution_error: Option<String>,
     target_key: Option<String>,
     navigation_epoch: Option<u64>,
     request_id: Option<String>,
     download_fallback: Option<DownloadedPlaybackFallback>,
+}
+
+impl PlaybackLoadAttempt {
+    fn advance(&mut self, cast_navigation: bool) {
+        self.generation = self.generation.saturating_add(1);
+        if !cast_navigation {
+            self.mpv_event_generation = self.generation;
+        }
+        self.resolution_error = None;
+        self.download_fallback = None;
+    }
 }
 
 pub(crate) struct PendingPlaybackLoad {
@@ -100,6 +114,7 @@ impl PlaybackLoadCoordinator {
             changed,
             attempt: Mutex::new(PlaybackLoadAttempt {
                 generation: 0,
+                mpv_event_generation: 0,
                 cancellation_revision: 0,
                 resolution_error: None,
                 target_key: None,
@@ -125,12 +140,10 @@ impl PlaybackLoadCoordinator {
             playback_key: attempt.target_key.take(),
             request_id: attempt.request_id.take(),
         };
-        attempt.generation = attempt.generation.saturating_add(1);
+        attempt.advance(false);
         attempt.cancellation_revision = attempt.cancellation_revision.saturating_add(1);
-        attempt.resolution_error = None;
         attempt.target_key = None;
         attempt.navigation_epoch = None;
-        attempt.download_fallback = None;
         self.changed.send_replace(attempt.generation);
         (attempt.generation, cancelled)
     }
@@ -149,15 +162,14 @@ impl PlaybackLoadCoordinator {
         cancellation_revision: u64,
         key: String,
         request_id: Option<String>,
+        cast_navigation: bool,
     ) -> Option<u64> {
         let mut attempt = self.attempt.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if attempt.cancellation_revision != cancellation_revision { return None; }
-        attempt.generation = attempt.generation.saturating_add(1);
-        attempt.resolution_error = None;
+        attempt.advance(cast_navigation);
         attempt.target_key = Some(key);
         attempt.navigation_epoch = None;
         attempt.request_id = request_id;
-        attempt.download_fallback = None;
         self.changed.send_replace(attempt.generation);
         Some(attempt.generation)
     }
@@ -165,12 +177,10 @@ impl PlaybackLoadCoordinator {
     #[cfg(test)]
     pub(crate) fn begin_request(&self, key: String, request_id: Option<String>) -> u64 {
         let mut attempt = self.attempt.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        attempt.generation = attempt.generation.saturating_add(1);
-        attempt.resolution_error = None;
+        attempt.advance(false);
         attempt.target_key = Some(key);
         attempt.navigation_epoch = None;
         attempt.request_id = request_id;
-        attempt.download_fallback = None;
         self.changed.send_replace(attempt.generation);
         attempt.generation
     }
@@ -178,36 +188,30 @@ impl PlaybackLoadCoordinator {
     #[cfg(test)]
     pub(crate) fn begin_navigation(&self) -> (u64, u64) {
         let mut attempt = self.attempt.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        attempt.generation = attempt.generation.saturating_add(1);
-        attempt.resolution_error = None;
+        attempt.advance(false);
         attempt.request_id = None;
-        attempt.download_fallback = None;
         let generation = attempt.generation;
         let epoch = *attempt.navigation_epoch.get_or_insert(generation);
         self.changed.send_replace(generation);
         (attempt.generation, epoch)
     }
 
-    pub(crate) fn begin_navigation_if_not_cancelled(&self, cancellation_revision: u64) -> Option<(u64, u64)> {
+    pub(crate) fn begin_navigation_if_not_cancelled(&self, cancellation_revision: u64, cast_navigation: bool) -> Option<(u64, u64)> {
         let mut attempt = self.attempt.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if attempt.cancellation_revision != cancellation_revision { return None; }
-        attempt.generation = attempt.generation.saturating_add(1);
-        attempt.resolution_error = None;
+        attempt.advance(cast_navigation);
         attempt.request_id = None;
-        attempt.download_fallback = None;
         let generation = attempt.generation;
         let epoch = *attempt.navigation_epoch.get_or_insert(generation);
         self.changed.send_replace(generation);
         Some((generation, epoch))
     }
 
-    pub(crate) fn begin_navigation_from_eof(&self, expected: u64, ended_key: &str) -> Option<(u64, u64)> {
+    pub(crate) fn begin_navigation_from_eof(&self, expected: u64, ended_key: &str, cast_navigation: bool) -> Option<(u64, u64)> {
         let mut attempt = self.attempt.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if attempt.generation != expected { return None; }
-        attempt.generation = attempt.generation.saturating_add(1);
-        attempt.resolution_error = None;
+        attempt.advance(cast_navigation);
         attempt.request_id = None;
-        attempt.download_fallback = None;
         let generation = attempt.generation;
         attempt.target_key = Some(ended_key.to_string());
         attempt.navigation_epoch = Some(generation);
@@ -299,13 +303,15 @@ impl PlaybackLoadCoordinator {
         &self,
         generation: u64,
         download_fallback: Option<DownloadedPlaybackFallback>,
-        commit: impl FnOnce() -> Result<T, String>,
+        commit: impl FnOnce() -> Option<Result<T, String>>,
     ) -> Option<Result<T, String>> {
         let mut attempt = self.attempt.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if attempt.generation != generation {
             return None;
         }
-        let result = commit();
+        // A disconnect may veto the handoff even after the receiver replied.
+        let result = commit()?;
+        attempt.mpv_event_generation = generation;
         // mpv can report an open failure immediately after receiving the command.
         // Arm the retry under the same guard as the commit so the event sees it.
         attempt.download_fallback = if result.is_ok() { download_fallback } else { None };
@@ -337,12 +343,23 @@ impl PlaybackLoadCoordinator {
             return None;
         }
         // The same playlist target and request remain active. Retire just the failed mpv load.
-        attempt.generation = attempt.generation.saturating_add(1);
-        attempt.resolution_error = None;
-        attempt.download_fallback = None;
+        attempt.advance(false);
         self.changed.send_replace(attempt.generation);
         on_started(attempt.generation);
         Some(attempt.generation)
+    }
+
+    /// For mpv notifications only. Preparation and command admission still use
+    /// the latest request generation, even when a cast attempt is abandoned.
+    pub(crate) fn execute_if_mpv_current<T>(&self, generation: u64, execute: impl FnOnce() -> T) -> Option<T> {
+        self.with_mpv_event_generation(|current| (current == generation).then(execute))
+    }
+
+    /// Serialize release with navigation cancellation so its final loading
+    /// snapshot cannot clear a recovery error published by the disconnect.
+    pub(crate) fn with_mpv_event_generation<T>(&self, apply: impl FnOnce(u64) -> T) -> T {
+        let attempt = self.attempt.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        apply(attempt.mpv_event_generation)
     }
 
     pub(crate) fn execute_if_current<T>(
@@ -506,7 +523,7 @@ mod tests {
         let coordinator = PlaybackLoadCoordinator::new();
         let key = "https://www.youtube.com/watch?v=X0-3a2B_yZ1";
         let generation = coordinator.begin_target(key.to_string());
-        coordinator.commit_if_current(generation, Some(download_fallback(key)), || Ok(()))
+        coordinator.commit_if_current(generation, Some(download_fallback(key)), || Some(Ok(())))
             .unwrap().unwrap();
 
         assert!(coordinator.take_download_fallback(generation, "other").is_none());
@@ -526,18 +543,18 @@ mod tests {
         let key = "https://www.youtube.com/watch?v=X0-3a2B_yZ1";
         let generation = coordinator.begin_target(key.to_string());
         let result = coordinator.commit_if_current(generation, Some(download_fallback(key)), || {
-            Err::<(), _>("command failed".to_string())
+            Some(Err::<(), _>("command failed".to_string()))
         });
         assert!(result.unwrap().is_err());
         assert!(coordinator.take_download_fallback(generation, key).is_none());
 
-        coordinator.commit_if_current(generation, Some(download_fallback(key)), || Ok(()))
+        coordinator.commit_if_current(generation, Some(download_fallback(key)), || Some(Ok(())))
             .unwrap().unwrap();
         let new_generation = coordinator.begin_target(key.to_string());
         assert!(coordinator.take_download_fallback(generation, key).is_none());
         assert!(coordinator.take_download_fallback(new_generation, key).is_none());
 
-        coordinator.commit_if_current(new_generation, Some(download_fallback(key)), || Ok(()))
+        coordinator.commit_if_current(new_generation, Some(download_fallback(key)), || Some(Ok(())))
             .unwrap().unwrap();
         let (cancelled_generation, _) = coordinator.cancel();
         assert!(coordinator.take_download_fallback(new_generation, key).is_none());
@@ -551,9 +568,9 @@ mod tests {
         let ended = "previous.mp4";
         let key = "https://www.youtube.com/watch?v=X0-3a2B_yZ1";
         let previous = coordinator.begin_target(ended.to_string());
-        let (generation, epoch) = coordinator.begin_navigation_from_eof(previous, ended).unwrap();
+        let (generation, epoch) = coordinator.begin_navigation_from_eof(previous, ended, false).unwrap();
         assert!(coordinator.advance_navigation_target(epoch, key.to_string()));
-        coordinator.commit_if_current(generation, Some(download_fallback(key)), || Ok(()))
+        coordinator.commit_if_current(generation, Some(download_fallback(key)), || Some(Ok(())))
             .unwrap().unwrap();
 
         let fallback = coordinator.take_download_fallback(generation, key).unwrap();
@@ -562,7 +579,7 @@ mod tests {
         assert_eq!(announced, Some(retry));
         assert!(retry > generation);
         assert!(coordinator.begin_download_retry(generation, key, |_| panic!("duplicate retry")).is_none());
-        coordinator.commit_if_current(retry, None, || Ok(())).unwrap().unwrap();
+        coordinator.commit_if_current(retry, None, || Some(Ok(()))).unwrap().unwrap();
         assert_eq!(coordinator.current(), retry);
         assert_eq!(coordinator.navigation_target(epoch), Some(Some(fallback.playback_key)));
         assert!(coordinator.take_download_fallback(retry, key).is_none());
@@ -583,18 +600,18 @@ mod tests {
     fn stop_fences_queued_requests_without_dropping_later_navigation_intents() {
         let coordinator = PlaybackLoadCoordinator::new();
         let before_stop = coordinator.cancellation_revision();
-        let first = coordinator.begin_request_if_not_cancelled(before_stop, "A".to_string(), None).unwrap();
-        let (second, epoch) = coordinator.begin_navigation_if_not_cancelled(before_stop).unwrap();
-        let (third, next_epoch) = coordinator.begin_navigation_if_not_cancelled(before_stop).unwrap();
+        let first = coordinator.begin_request_if_not_cancelled(before_stop, "A".to_string(), None, false).unwrap();
+        let (second, epoch) = coordinator.begin_navigation_if_not_cancelled(before_stop, false).unwrap();
+        let (third, next_epoch) = coordinator.begin_navigation_if_not_cancelled(before_stop, false).unwrap();
         assert!(first < second && second < third);
         assert_eq!(epoch, next_epoch);
         let (stopped, _) = coordinator.cancel();
-        assert!(coordinator.begin_request_if_not_cancelled(before_stop, "old queued source".to_string(), None).is_none());
-        assert!(coordinator.begin_navigation_if_not_cancelled(before_stop).is_none());
+        assert!(coordinator.begin_request_if_not_cancelled(before_stop, "old queued source".to_string(), None, false).is_none());
+        assert!(coordinator.begin_navigation_if_not_cancelled(before_stop, false).is_none());
         assert_eq!(coordinator.current(), stopped);
         let after_stop = coordinator.cancellation_revision();
         assert_ne!(after_stop, before_stop);
-        let latest = coordinator.begin_request_if_not_cancelled(after_stop, "new source".to_string(), Some("request".to_string())).unwrap();
+        let latest = coordinator.begin_request_if_not_cancelled(after_stop, "new source".to_string(), Some("request".to_string()), false).unwrap();
         assert!(latest > stopped);
     }
 
@@ -743,10 +760,10 @@ mod tests {
         let (ended, epoch) = coordinator.begin_navigation();
         let direct = coordinator.begin_target("new direct source".to_string());
         assert!(!coordinator.advance_navigation_target(epoch, "old adjacent source".to_string()));
-        assert!(coordinator.begin_navigation_from_eof(ended, "A").is_none());
+        assert!(coordinator.begin_navigation_from_eof(ended, "A", false).is_none());
         assert_eq!(coordinator.current(), direct);
         let stopped = coordinator.begin();
-        assert!(coordinator.begin_navigation_from_eof(direct, "new direct source").is_none());
+        assert!(coordinator.begin_navigation_from_eof(direct, "new direct source", false).is_none());
         assert_eq!(coordinator.current(), stopped);
     }
 
@@ -771,7 +788,7 @@ mod tests {
         let (failed, abandoned_epoch) = coordinator.begin_navigation();
         assert!(coordinator.advance_navigation_target(abandoned_epoch, "unavailable.mp4".to_string()));
 
-        let (next, epoch) = coordinator.begin_navigation_from_eof(failed, "A.mp4").unwrap();
+        let (next, epoch) = coordinator.begin_navigation_from_eof(failed, "A.mp4", false).unwrap();
         assert!(next > failed);
         assert_eq!(coordinator.navigation_target(epoch).flatten().as_deref(), Some("A.mp4"));
         assert!(coordinator.navigation_target(abandoned_epoch).is_none());
@@ -825,7 +842,7 @@ mod tests {
             let (next, _) = coordinator.begin_navigation();
             assert!(coordinator.run_until_current(current, async { 7 }).await.is_none());
             assert_eq!(coordinator.run_until_current(next, async { 8 }).await, Some(8));
-            let (after_eof, _) = coordinator.begin_navigation_from_eof(next, "new").unwrap();
+            let (after_eof, _) = coordinator.begin_navigation_from_eof(next, "new", false).unwrap();
             assert!(coordinator.run_until_current(next, async { 9 }).await.is_none());
             assert_eq!(coordinator.run_until_current(after_eof, async { 10 }).await, Some(10));
         });
