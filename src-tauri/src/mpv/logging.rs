@@ -2,67 +2,149 @@ use super::ffi::{
     mpv_event_id, mpv_request_log_messages, mpv_wait_event, mpv_wakeup, MpvEventLogMessage,
 };
 use log::warn;
+use std::collections::hash_map::RandomState;
 use std::ffi::{c_void, CStr};
+use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{Builder, JoinHandle};
 use std::time::{Duration, Instant};
 
-// Each START_FILE replaces the previous sample, including redirects and retries.
-pub(super) enum FileTiming {
-    Idle,
-    Opening(Instant),
-    Loaded(Instant),
+// START_FILE begins a separate sample for each redirect or retry. Keep the
+// original start through PLAYBACK_RESTART so a later failure still has a time.
+#[derive(Default)]
+pub(super) struct FileTiming {
+    started: Option<Instant>,
+    loaded: Option<Instant>,
 }
 
 impl FileTiming {
+    pub(super) fn opening(now: Instant) -> Self {
+        Self { started: Some(now), loaded: None }
+    }
+
     pub(super) fn loaded(&mut self, now: Instant) -> Option<u128> {
-        match std::mem::replace(self, Self::Loaded(now)) {
-            Self::Opening(start) => Some(now.duration_since(start).as_millis()),
-            _ => None,
-        }
+        self.loaded = Some(now);
+        self.started.map(|start| now.duration_since(start).as_millis())
     }
 
     pub(super) fn ready(&mut self, now: Instant) -> Option<u128> {
-        let Self::Loaded(loaded) = self else { return None };
-        let elapsed = now.duration_since(*loaded).as_millis();
-        *self = Self::Idle;
-        Some(elapsed)
+        self.loaded.take().map(|loaded| now.duration_since(loaded).as_millis())
     }
+
+    pub(super) fn reached_eof(&mut self) {
+        // With keep-open, a seek can resume this file without a new START_FILE.
+        self.loaded = None;
+    }
+
+    pub(super) fn end(&mut self, now: Instant) -> Option<u128> {
+        std::mem::take(self).started.map(|start| now.duration_since(start).as_millis())
+    }
+}
+
+// Stable names from libmpv's mpv_error enum. Preserve the numeric code too,
+// including for new error codes introduced by a newer runtime.
+fn error_name(code: i32) -> &'static str {
+    match code {
+        -1 => "event_queue_full",
+        -2 => "nomem",
+        -3 => "uninitialized",
+        -4 => "invalid_parameter",
+        -5 => "option_not_found",
+        -6 => "option_format",
+        -7 => "option_error",
+        -8 => "property_not_found",
+        -9 => "property_format",
+        -10 => "property_unavailable",
+        -11 => "property_error",
+        -12 => "command",
+        -13 => "loading_failed",
+        -14 => "ao_init_failed",
+        -15 => "vo_init_failed",
+        -16 => "nothing_to_play",
+        -17 => "unknown_format",
+        -18 => "unsupported",
+        -19 => "not_implemented",
+        -20 => "generic",
+        _ => "unknown",
+    }
+}
+
+pub(super) fn failure_line(generation: Option<u64>, elapsed_ms: Option<u128>, code: i32, retry: bool) -> String {
+    let generation = generation.map_or_else(|| "unknown".to_owned(), |n| n.to_string());
+    let elapsed = elapsed_ms.map_or_else(|| "unknown".to_owned(), |n| n.to_string());
+    let reason = error_name(code);
+    let suffix = if retry { " retry=online" } else { "" };
+    format!("Playback failed generation={generation} elapsed_ms={elapsed} error={code} reason={reason}{suffix}")
 }
 
 // FFmpeg can alternate the same diagnostic and help text for every affected
 // keyframe. Keep the first occurrence and count exact repeats per input.
 #[derive(Default)]
 struct DecoderWarnings {
-    entries: Vec<(String, String, usize)>,
+    keys: RandomState,
+    entries: Vec<WarningEntry>,
     deadline: Option<Instant>,
+    revision: usize,
+}
+
+struct WarningEntry {
+    fingerprint: u64,
+    prefix: String,
+    text: String,
+    repeats: usize,
 }
 
 impl DecoderWarnings {
     const WINDOW: Duration = Duration::from_secs(120);
     const CAPACITY: usize = 16;
+    const MAX_BYTES: usize = 2048;
 
-    fn record(&mut self, prefix: &str, text: &str, now: Instant, emit: &impl Fn(&str, &str, &str)) {
-        if let Some((_, _, count)) = self.entries.iter_mut().find(|(p, t, _)| p == prefix && t == text) {
-            *count += 1;
+    // Counts collected under a previous filter must not appear in a newly
+    // enabled destination or suppress the first warning after a level change.
+    fn discard_stale(&mut self) {
+        let revision = crate::logging::filter_revision();
+        if self.revision != revision {
+            self.entries.clear();
+            self.deadline = None;
+            self.revision = revision;
+        }
+    }
+
+    fn record(&mut self, level: &str, prefix: &str, text: &str, now: Instant, emit: &impl Fn(&str, &str, &str)) {
+        if level != "warn" || !(prefix == "ffmpeg" || prefix.starts_with("ffmpeg/"))
+            || prefix.len() + text.len() > Self::MAX_BYTES
+        {
+            emit(level, prefix, text);
             return;
         }
-        emit("warn", prefix, text);
-        // Bound retained memory and avoid caching raw secrets or merging
-        // different messages that would look identical after redaction.
-        if self.entries.len() < Self::CAPACITY && prefix.len() + text.len() <= 2048
-            && crate::logging::sanitize(text) == text
-        {
+        self.discard_stale();
+        // Different URLs can redact to the same origin. Compare the original
+        // input with a per-reader random key, and retain only sanitized strings.
+        let fingerprint = self.keys.hash_one((prefix, text));
+        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.fingerprint == fingerprint) {
+            entry.repeats += 1;
+            return;
+        }
+        let prefix = crate::logging::sanitize(prefix);
+        let text = crate::logging::sanitize(text);
+        emit(level, &prefix, &text);
+        if self.entries.len() < Self::CAPACITY && prefix.len() + text.len() <= Self::MAX_BYTES {
             self.deadline.get_or_insert(now + Self::WINDOW);
-            self.entries.push((prefix.to_owned(), text.to_owned(), 0));
+            self.entries.push(WarningEntry {
+                fingerprint,
+                prefix: prefix.into_owned(),
+                text: text.into_owned(),
+                repeats: 0,
+            });
         }
     }
 
     fn flush(&mut self, emit: &impl Fn(&str, &str, &str)) {
-        for (prefix, text, count) in self.entries.drain(..) {
-            if count > 0 {
-                emit("warn", &prefix, &format!("repeats={count} {text}"));
+        self.discard_stale();
+        for entry in self.entries.drain(..) {
+            if entry.repeats > 0 {
+                emit("warn", &entry.prefix, &format!("repeats={} {}", entry.repeats, entry.text));
             }
         }
         self.deadline = None;
@@ -146,7 +228,8 @@ unsafe fn read_logs(ctx: *mut c_void, stop: &AtomicBool, emit: impl Fn(&str, &st
             warnings.deadline.map_or(-1.0, |end| end.saturating_duration_since(Instant::now()).as_secs_f64())
         };
         let Some(event) = (unsafe { mpv_wait_event(ctx, timeout).as_ref() }) else { break };
-        if warnings.deadline.is_some_and(|end| Instant::now() >= end) {
+        let now = Instant::now();
+        if warnings.deadline.is_some_and(|end| now >= end) {
             warnings.flush(&emit);
         }
         match event.event_id {
@@ -166,11 +249,7 @@ unsafe fn read_logs(ctx: *mut c_void, stop: &AtomicBool, emit: impl Fn(&str, &st
                 let prefix = unsafe { CStr::from_ptr(msg.prefix) }.to_string_lossy();
                 let text = unsafe { CStr::from_ptr(msg.text) }.to_string_lossy();
                 let text = text.trim_end_matches(['\r', '\n']);
-                if level == "warn" && (prefix == "ffmpeg" || prefix.starts_with("ffmpeg/")) {
-                    warnings.record(&prefix, text, Instant::now(), &emit);
-                } else {
-                    emit(&level, &prefix, text);
-                }
+                warnings.record(&level, &prefix, text, now, &emit);
             }
             _ => {}
         }
@@ -184,25 +263,128 @@ mod tests {
 
     #[test]
     fn counts_interleaved_warnings_per_decoder_and_resets_between_files() {
+        let late_sei = concat!(
+            "h264: Late SEI is not implemented. Update your FFmpeg version to the newest one from Git. ",
+            "If the problem still occurs, it means that your file has a feature which has not been implemented.",
+        );
+        let help = concat!(
+            "h264: If you want to help, upload a sample of this file to https://streams.videolan.org/upload/ ",
+            "and contact the ffmpeg-devel mailing list. (ffmpeg-devel@ffmpeg.org)",
+        );
+        let safe_help = help.replace("videolan.org/upload/", "videolan.org");
         let now = Instant::now();
         let mut warnings = DecoderWarnings::default();
         let lines = std::cell::RefCell::new(Vec::new());
         let emit = |_: &str, prefix: &str, text: &str| lines.borrow_mut().push(format!("{prefix} {text}"));
         for _ in 0..7 {
-            warnings.record("ffmpeg/video", "Late SEI", now, &emit);
-            warnings.record("ffmpeg/video", "Help", now, &emit);
+            warnings.record("warn", "ffmpeg/video", late_sei, now, &emit);
+            warnings.record("warn", "ffmpeg/video", help, now, &emit);
         }
-        warnings.record("ffmpeg/audio", "Help", now, &emit);
+        warnings.record("warn", "ffmpeg/audio", help, now, &emit);
         assert_eq!(lines.borrow().len(), 3);
         assert_eq!(warnings.deadline, Some(now + DecoderWarnings::WINDOW));
         warnings.flush(&emit);
         assert!(warnings.deadline.is_none());
-        warnings.record("ffmpeg/video", "Late SEI", now, &emit);
+        warnings.record("warn", "ffmpeg/video", late_sei, now, &emit);
         assert_eq!(*lines.borrow(), [
-            "ffmpeg/video Late SEI", "ffmpeg/video Help", "ffmpeg/audio Help",
-            "ffmpeg/video repeats=6 Late SEI",
-            "ffmpeg/video repeats=6 Help", "ffmpeg/video Late SEI",
+            format!("ffmpeg/video {late_sei}"),
+            format!("ffmpeg/video {safe_help}"),
+            format!("ffmpeg/audio {safe_help}"),
+            format!("ffmpeg/video repeats=6 {late_sei}"),
+            format!("ffmpeg/video repeats=6 {safe_help}"),
+            format!("ffmpeg/video {late_sei}"),
         ]);
+    }
+
+    #[test]
+    fn distinguishes_private_urls_without_storing_or_emitting_their_secrets() {
+        let now = Instant::now();
+        let mut warnings = DecoderWarnings::default();
+        let lines = std::cell::RefCell::new(Vec::new());
+        let emit = |_: &str, _: &str, text: &str| lines.borrow_mut().push(text.to_owned());
+        for path in ["one", "two", "two", "one", "two"] {
+            let text = format!("failed https://private:pass@host/live/{path}?token=private");
+            warnings.record("warn", "ffmpeg", &text, now, &emit);
+        }
+        assert_eq!(warnings.entries.len(), 2);
+        assert!(warnings.entries.iter().all(|entry| entry.text == "failed https://host"));
+        warnings.flush(&emit);
+        assert_eq!(*lines.borrow(), [
+            "failed https://host", "failed https://host",
+            "repeats=1 failed https://host", "repeats=2 failed https://host",
+        ]);
+    }
+
+    #[test]
+    fn changed_filters_discard_repeat_counts_on_next_warning_or_flush() {
+        let now = Instant::now();
+        let mut warnings = DecoderWarnings::default();
+        let lines = std::cell::RefCell::new(Vec::new());
+        let emit = |_: &str, _: &str, text: &str| lines.borrow_mut().push(text.to_owned());
+        for _ in 0..2 {
+            warnings.record("warn", "ffmpeg", "first", now, &emit);
+        }
+        // Simulate a stale cache without changing process-wide filters.
+        warnings.revision = warnings.revision.wrapping_sub(1);
+        let later = now + Duration::from_secs(1);
+        for _ in 0..2 {
+            warnings.record("warn", "ffmpeg", "first", later, &emit);
+        }
+        assert_eq!(warnings.deadline, Some(later + DecoderWarnings::WINDOW));
+        warnings.revision = warnings.revision.wrapping_sub(1);
+        warnings.flush(&emit);
+        assert_eq!(*lines.borrow(), ["first", "first"]);
+    }
+
+    #[test]
+    fn errors_other_modules_and_overflow_are_never_coalesced() {
+        let now = Instant::now();
+        let mut warnings = DecoderWarnings::default();
+        let count = std::cell::Cell::new(0);
+        let emit = |_: &str, _: &str, _: &str| count.set(count.get() + 1);
+        let long = "x".repeat(DecoderWarnings::MAX_BYTES);
+        for _ in 0..2 {
+            warnings.record("error", "ffmpeg/video", "error", now, &emit);
+            warnings.record("warn", "cplayer", "warning", now, &emit);
+            warnings.record("warn", "ffmpeg", &long, now, &emit);
+        }
+        assert_eq!(count.get(), 6);
+        assert!(warnings.entries.is_empty());
+        for i in 0..DecoderWarnings::CAPACITY {
+            warnings.record("warn", "ffmpeg", &i.to_string(), now, &emit);
+        }
+        for _ in 0..2 {
+            warnings.record("warn", "ffmpeg", "overflow", now, &emit);
+        }
+        assert_eq!(warnings.entries.len(), DecoderWarnings::CAPACITY);
+        assert_eq!(count.get(), 8 + DecoderWarnings::CAPACITY);
+    }
+
+    #[test]
+    fn failure_time_runs_from_file_start_even_after_the_first_restart() {
+        let start = Instant::now();
+        let end = start + Duration::from_millis(18598);
+        let mut timing = FileTiming::opening(start);
+        assert_eq!(failure_line(Some(1), timing.end(end), -17, false),
+            "Playback failed generation=1 elapsed_ms=18598 error=-17 reason=unknown_format");
+        assert_eq!(timing.end(end), None);
+        timing = FileTiming::opening(start);
+        assert_eq!(timing.loaded(start + Duration::from_secs(1)), Some(1000));
+        assert_eq!(timing.ready(start + Duration::from_millis(1100)), Some(100));
+        assert_eq!(failure_line(Some(2), timing.end(end), -13, true),
+            "Playback failed generation=2 elapsed_ms=18598 error=-13 reason=loading_failed retry=online");
+        assert_eq!(failure_line(None, None, -99, false),
+            "Playback failed generation=unknown elapsed_ms=unknown error=-99 reason=unknown");
+    }
+
+    #[test]
+    fn keep_open_eof_cancels_pending_readiness_but_preserves_failure_time() {
+        let start = Instant::now();
+        let mut timing = FileTiming::opening(start);
+        timing.loaded(start + Duration::from_millis(60));
+        timing.reached_eof();
+        assert_eq!(timing.ready(start + Duration::from_millis(200)), None);
+        assert_eq!(timing.end(start + Duration::from_secs(2)), Some(2000));
     }
 
     #[test]
@@ -210,7 +392,7 @@ mod tests {
         let start = Instant::now();
         let loaded = start + Duration::from_millis(83);
         let ready = loaded + Duration::from_millis(24);
-        let mut timing = FileTiming::Opening(start);
+        let mut timing = FileTiming::opening(start);
         assert_eq!(timing.loaded(loaded), Some(83));
         assert_eq!(timing.ready(ready), Some(24));
         assert_eq!(timing.ready(ready + Duration::from_secs(5)), None);
@@ -219,9 +401,9 @@ mod tests {
     #[test]
     fn unmatched_load_and_replacement_do_not_reuse_other_file_times() {
         let now = Instant::now();
-        let mut timing = FileTiming::Idle;
+        let mut timing = FileTiming::default();
         assert_eq!(timing.loaded(now), None);
-        timing = FileTiming::Opening(now + Duration::from_millis(12));
+        timing = FileTiming::opening(now + Duration::from_millis(12));
         assert_eq!(timing.ready(now + Duration::from_millis(20)), None);
         assert_eq!(timing.loaded(now + Duration::from_millis(50)), Some(38));
     }

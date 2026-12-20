@@ -4,7 +4,7 @@ use super::ffi::{
     mpv_node, mpv_observe_property, mpv_wait_event, MpvEventEndFile, MpvEventProperty, MpvEventStartFile,
 };
 use super::hdr_output::HdrOutputController;
-use super::logging::FileTiming;
+use super::logging::{failure_line, FileTiming};
 use super::series_match::SeriesMatcher;
 use crate::media_gateway::{PlaybackEntries, PlaybackEntryEnd};
 use crate::AppState;
@@ -483,7 +483,7 @@ fn emit_end_file_and_progress(
         0 => info!("Playback finished"),
         2 => info!("Playback stopped"),
         3 => debug!("Player quit"),
-        4 => debug!("Playback ended with an error"),
+        4 => {} // The failure was reported with the mpv error code in END_FILE.
         5 => debug!("Playback redirected"),
         _ => info!("Playback ended reason={reason}"),
     }
@@ -840,7 +840,7 @@ pub(super) fn mpv_event_loop(
     let mut seek_speed_refresh_active = false;
     let mut next_seek_speed_refresh_at: Option<Instant> = None;
     let mut notify_start: bool = false;
-    let mut file_timing = FileTiming::Idle;
+    let mut file_timing = FileTiming::default();
     let mut monitor_log_file = true;
     let mut width: i64 = 0;
     let mut height: i64 = 0;
@@ -1053,7 +1053,7 @@ pub(super) fn mpv_event_loop(
                     external_tracks.complete(&app_handle, event_client, (*event).reply_usrdata, (*event).error, &loaded_playback);
                 }
                 mpv_event_id::MPV_EVENT_START_FILE => {
-                    file_timing = FileTiming::Opening(event_at);
+                    file_timing = FileTiming::opening(event_at);
                     external_tracks.cancel_all(event_client);
                     debug!("Opening file");
                     set_render_target_visible(&app_handle, true);
@@ -1476,7 +1476,7 @@ pub(super) fn mpv_event_loop(
                                         );
                                     }
                                     if eof_reached_value {
-                                        file_timing = FileTiming::Idle;
+                                        file_timing.reached_eof();
                                         eof_reached.store(true, Ordering::SeqCst);
                                         is_playing.store(false, Ordering::Relaxed);
                                         last_is_buffering = false;
@@ -1932,7 +1932,7 @@ pub(super) fn mpv_event_loop(
                     }
                 }
                 mpv_event_id::MPV_EVENT_END_FILE => {
-                    file_timing = FileTiming::Idle;
+                    let elapsed_ms = file_timing.end(event_at);
                     external_tracks.cancel_all(event_client);
                     is_current_file_loaded = false;
                     is_playing.store(false, Ordering::Relaxed);
@@ -1968,12 +1968,15 @@ pub(super) fn mpv_event_loop(
                             &app_handle, &state, identity.0, &identity.1, resumed,
                         )
                     });
+                    if reason == 4 {
+                        let generation = failed_playback.map(|(generation, _)| *generation);
+                        warn!("{}", failure_line(generation, elapsed_ms, playback_error, retrying_download));
+                    }
                     if let Some((generation, key)) = failed_playback.filter(|_| !retrying_download) {
                         let state: tauri::State<'_, AppState> = app_handle.state();
                         // Read before taking the coordinator's current-generation guard.
                         let resolution_error = state.playback_load_coordinator.resolution_error(*generation);
                         let _ = state.playback_load_coordinator.execute_if_current(*generation, || {
-                            warn!("Playback failed generation={generation} error={playback_error}");
                             crate::commands::playback::publish_source_load_state(
                                 &app_handle,
                                 &state,
@@ -2017,7 +2020,7 @@ pub(super) fn mpv_event_loop(
                     wake_lock_manager.update(false);
                 }
                 mpv_event_id::MPV_EVENT_IDLE => {
-                    file_timing = FileTiming::Idle;
+                    file_timing = FileTiming::default();
                     playback_entries.idle();
                     external_tracks.cancel_all(event_client);
                     seek_speed_refresh_active = false;

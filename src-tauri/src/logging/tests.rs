@@ -68,7 +68,11 @@ fn routes_rust_and_mpv_and_flushes_on_panic() {
         log::debug!(target: "reqwest", "dependency-debug");
         mpv_message("v", "demux", "verbose-file-only");
         mpv_message("info", "stream", "https://host/stream/private?key=private");
+        let old_revision = filter_revision();
+        LOGGER.set_level(Level::Trace);
+        assert_eq!(filter_revision(), old_revision);
         LOGGER.set_level(Level::Error);
+        assert_ne!(filter_revision(), old_revision);
         assert_eq!(mpv_msg_level(), "all=info");
         mpv_message("info", "stream", "terminal-only");
         log::error!("shared-error");
@@ -140,6 +144,40 @@ fn terminal_filters_use_display_tags_and_subscribe_to_native_overrides() {
     assert_eq!(logger.mpv_filter(Level::Error as usize), "all=trace");
 
     let logger = Logger::new("off,soia_lib::mpv=trace");
-    assert!(logger.enabled(&Metadata::builder().target("soia::player").level(Level::Trace).build()));
+    assert!(logger.enabled(&Metadata::builder().target("soia_lib::mpv::handle").level(Level::Trace).build()));
+    assert!(!logger.enabled(&Metadata::builder().target("soia_lib::commands::playback").level(Level::Trace).build()));
     assert_eq!(logger.mpv_filter(Level::Trace as usize), "all=no");
+}
+
+
+#[test]
+fn terminal_keeps_original_module_boundaries_and_regex_filters() {
+    fn matches(filters: &str, target: &str, text: &str) -> bool {
+        let filter = TerminalFilter::new(filters);
+        filter.matches(&Record::builder().target(target).level(Level::Debug)
+            .args(format_args!("{text}")).build())
+    }
+
+    let bootstrap = "off,soia_lib::app_bootstrap=trace";
+    assert!(matches(bootstrap, "soia_lib::app_bootstrap", "start"));
+    assert!(!matches(bootstrap, "soia_lib::mpv::handle", "start"));
+    assert!(!matches(bootstrap, "soia_lib::logging", "start"));
+
+    let network = "off,soia_lib::network=trace";
+    assert!(matches(network, "soia_lib::network::protocols::smb", "scan"));
+    assert!(matches(network, "soia_lib::network::protocols::dlna", "scan"));
+    assert!(!matches(network, "soia_lib::media_gateway", "scan"));
+
+    for filters in ["off,soia_lib::mpv::handle/START_FILE", "off,soia::mpv::handle=debug/START_FILE"] {
+        assert!(matches(filters, "soia_lib::mpv::handle", "START_FILE"));
+        assert!(!matches(filters, "soia_lib::mpv::handle", "ignored"));
+        assert!(!matches(filters, "soia_lib::mpv::event_loop", "START_FILE"));
+    }
+
+    let mixed = "off,soia::player=debug,soia_lib::mpv::handle=warn";
+    assert!(matches(mixed, "soia_lib::mpv::event_loop", "start"));
+    assert!(!matches(mixed, "soia_lib::mpv::handle", "start"));
+    let native = "off,mpv::ffmpeg/video=trace/h264,hevc";
+    assert!(matches(native, "mpv::ffmpeg/video", "h264,hevc"));
+    assert!(!matches(native, "mpv::ffmpeg/video", "aac"));
 }

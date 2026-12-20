@@ -9,14 +9,14 @@ mod tests;
 
 use crate::mpv::MpvHandle;
 use chrono::Local;
-use log::{Level, LevelFilter, Log, Metadata, Record};
+use log::{Level, Log, Metadata, Record};
 pub(crate) use redact::{safe_origin, sanitize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
 use tauri::Manager;
-use tags::source_tag;
+use tags::{source_tag, TerminalFilter};
 use worker::LogWriter;
 
 const MAX_LINE_BYTES: usize = 16 * 1024;
@@ -26,8 +26,8 @@ static LOGGER: LazyLock<Logger> = LazyLock::new(|| {
 });
 
 struct Logger {
-    terminal: env_logger::Logger,
-    terminal_mpv_level: LevelFilter,
+    terminal: TerminalFilter,
+    filter_revision: AtomicUsize,
     stderr: Option<LogWriter>,
     file: OnceLock<(PathBuf, LogWriter)>,
     file_level: AtomicUsize,
@@ -35,10 +35,9 @@ struct Logger {
 
 impl Logger {
     fn new(filters: &str) -> Self {
-        let (terminal, terminal_mpv_level) = tags::terminal_filter(filters);
         Self {
-            terminal,
-            terminal_mpv_level,
+            terminal: TerminalFilter::new(filters),
+            filter_revision: AtomicUsize::new(0),
             stderr: LogWriter::terminal().ok(),
             file: OnceLock::new(),
             file_level: AtomicUsize::new(Level::Info as usize),
@@ -55,14 +54,16 @@ impl Logger {
         }
         // Verbose dependency logs can include full request headers and payloads.
         let module = metadata.target().split("::").next();
-        if metadata.level() > Level::Warn && !matches!(module, Some("soia" | "mpv")) {
+        if metadata.level() > Level::Warn && !matches!(module, Some("soia" | "soia_lib" | "soia_protocol" | "mpv")) {
             return None;
         }
         self.active_file().map(|(_, writer)| writer)
     }
 
     fn set_level(&self, level: Level) {
-        self.file_level.store(level as usize, Ordering::Relaxed);
+        if self.file_level.swap(level as usize, Ordering::Relaxed) != level as usize {
+            self.filter_revision.fetch_add(1, Ordering::Release);
+        }
         let mut max_level = self.terminal.filter();
         if self.active_file().is_some() {
             max_level = max_level.max(level.to_level_filter());
@@ -75,7 +76,7 @@ impl Logger {
         // Subscribe once at the more verbose of the two destinations. Each
         // destination still filters independently when the message arrives.
         let level = Level::iter().filter(|&level| {
-            level as usize <= file_level || level <= self.terminal_mpv_level
+            level as usize <= file_level || level <= self.terminal.mpv_level
         }).last();
         match level {
             Some(Level::Trace) => "all=trace",
@@ -90,20 +91,16 @@ impl Logger {
 
 impl Log for Logger {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-        let metadata = Metadata::builder()
-            .target(source_tag(metadata.target())).level(metadata.level()).build();
-        self.file_for(&metadata).is_some() || self.terminal.enabled(&metadata)
+        self.file_for(metadata).is_some() || self.terminal.enabled(metadata)
     }
 
     fn log(&self, record: &Record<'_>) {
-        let record = Record::builder().target(source_tag(record.target()))
-            .level(record.level()).args(*record.args()).build();
         let file = self.file_for(record.metadata());
-        let terminal = self.terminal.matches(&record);
+        let terminal = self.terminal.matches(record);
         if file.is_none() && !terminal {
             return;
         }
-        let line: Arc<str> = format_line(record.level(), record.target(), &record.args().to_string()).into();
+        let line: Arc<str> = format_line(record.level(), source_tag(record.target()), &record.args().to_string()).into();
         if let Some(writer) = file {
             writer.enqueue(line.clone());
         }
@@ -239,6 +236,10 @@ pub(crate) fn level_name(level: Level) -> &'static str {
         Level::Debug => "Debug",
         Level::Trace => "Trace",
     }
+}
+
+pub(crate) fn filter_revision() -> usize {
+    LOGGER.filter_revision.load(Ordering::Acquire)
 }
 
 pub(crate) fn mpv_msg_level() -> &'static str {

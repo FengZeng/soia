@@ -1,4 +1,4 @@
-use log::{Level, LevelFilter, Log, Metadata};
+use log::{Level, LevelFilter, Log, Metadata, Record};
 
 // Keep display names and terminal filters independent of Rust's module layout.
 // Explicit targets (e.g. power events from the player) pass through unchanged.
@@ -30,37 +30,99 @@ pub(super) fn source_tag(target: &str) -> &str {
     }
 }
 
-pub(super) fn terminal_filter(filters: &str) -> (env_logger::Logger, LevelFilter) {
-    let mut builder = env_logger::Builder::new();
-    let mut mpv_targets = vec!["mpv"];
-    let mut directives = Vec::new();
-    for directive in filters.split(',').map(str::trim) {
-        let (target, suffix) = directive.split_at(directive.find('=').unwrap_or(directive.len()));
-        if target.starts_with("mpv::") {
-            // A native prefix like ffmpeg/video contains env_logger's regex
-            // separator. Register such targets directly when a level is given.
-            if target.contains('/') {
-                if let Some(level) = suffix.strip_prefix('=').and_then(|s| s.trim().parse().ok()) {
-                    builder.filter_module(target, level);
-                    mpv_targets.push(target);
-                    continue;
+pub(super) struct TerminalFilter {
+    env: env_logger::Logger,
+    // Only needed when a Rust module and its displayed tag differ.
+    soia_prefixes: Vec<String>,
+    pub(super) mpv_level: LevelFilter,
+}
+
+impl TerminalFilter {
+    pub(super) fn new(filters: &str) -> Self {
+        let mut builder = env_logger::Builder::new();
+        let mut mpv_targets = vec!["mpv"];
+        let mut directives = Vec::new();
+        let mut soia_prefixes = Vec::new();
+        let mut parts = filters.split(',');
+        while let Some(directive) = parts.next() {
+            let directive = directive.trim();
+            // A slash in a native target is part of its name. All other
+            // slashes start env_logger's message regex, which may contain commas.
+            if let Some((name, value)) = directive.split_once('=') {
+                if name.starts_with("mpv::") && name.contains('/') {
+                    let level = value.split('/').next().unwrap_or_default().trim();
+                    if let Ok(level) = level.parse::<LevelFilter>() {
+                        builder.filter_module(name, level);
+                        mpv_targets.push(name);
+                        if let Some((_, regex)) = value.split_once('/') {
+                            directives.push(format!("/{regex}"));
+                            directives.extend(parts.map(str::to_owned));
+                            break;
+                        }
+                        continue;
+                    }
                 }
             }
-            mpv_targets.push(target.split('/').next().unwrap_or(target));
+            let (name, suffix) = directive.split_at(directive.find(['=', '/']).unwrap_or(directive.len()));
+            let name = if name == "soia::mpv" || name.starts_with("soia::mpv::") {
+                name.replacen("soia::", "soia_lib::", 1)
+            } else {
+                name.to_owned()
+            };
+            if name.starts_with("soia") {
+                soia_prefixes.push(name.clone());
+            } else if name.starts_with("mpv::") {
+                mpv_targets.push(directive.split(['=', '/']).next().unwrap());
+            }
+            directives.push(format!("{name}{suffix}"));
+            if suffix.contains('/') {
+                directives.extend(parts.map(str::to_owned));
+                break;
+            }
         }
-        directives.push(format!("{}{suffix}", source_tag(target)));
+        builder.parse_filters(&directives.join(","));
+        for target in ["reqwest", "hyper", "hyper_util", "tauri_plugin_updater"] {
+            builder.filter_module(target, LevelFilter::Warn);
+        }
+        let env = builder.build();
+        // Subscribe at the highest requested native level, then filter each record.
+        let mpv_level = Level::iter().filter(|&level| {
+            mpv_targets.iter().any(|target| {
+                env.enabled(&Metadata::builder().target(target).level(level).build())
+            })
+        }).last().map(|level| level.to_level_filter()).unwrap_or(LevelFilter::Off);
+        soia_prefixes.sort_by_key(|name| std::cmp::Reverse(name.len()));
+        Self { env, soia_prefixes, mpv_level }
     }
-    builder.parse_filters(&directives.join(","));
-    for target in ["reqwest", "hyper", "hyper_util", "tauri_plugin_updater"] {
-        builder.filter_module(target, LevelFilter::Warn);
+
+    pub(super) fn filter(&self) -> LevelFilter {
+        self.env.filter()
     }
-    let terminal = builder.build();
-    // libmpv has one subscription for all modules. Include verbose overrides
-    // for individual prefixes, then let the terminal filter each record.
-    let mpv_level = Level::iter().filter(|&level| {
-        mpv_targets.iter().any(|target| {
-            terminal.enabled(&Metadata::builder().target(target).level(level).build())
-        })
-    }).last().map(|level| level.to_level_filter()).unwrap_or(LevelFilter::Off);
-    (terminal, mpv_level)
+
+    // Use env_logger's longest-prefix rule across both namespaces. A raw
+    // module directive must never turn into a directive for its entire group.
+    fn target<'a>(&self, raw: &'a str) -> &'a str {
+        let tag = source_tag(raw);
+        if raw != tag {
+            for name in &self.soia_prefixes {
+                if raw.starts_with(name) {
+                    return raw;
+                }
+                if tag.starts_with(name) {
+                    return tag;
+                }
+            }
+        }
+        raw
+    }
+
+    pub(super) fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        self.env.enabled(&Metadata::builder()
+            .target(self.target(metadata.target())).level(metadata.level()).build())
+    }
+
+    pub(super) fn matches(&self, record: &Record<'_>) -> bool {
+        self.env.matches(&Record::builder().target(self.target(record.target()))
+            .level(record.level()).args(*record.args()).build())
+    }
 }
