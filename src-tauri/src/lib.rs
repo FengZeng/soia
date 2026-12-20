@@ -12,6 +12,7 @@ mod core;
 mod ffmpeg;
 mod check_update;
 mod commands;
+mod logging;
 mod media_extensions;
 mod media_gateway;
 mod mpv;
@@ -66,34 +67,6 @@ struct NowPlayingState {
 }
 
 type AppResult<T> = Result<T, String>;
-
-fn init_logging() {
-    let mut builder =
-        env_logger::Builder::from_env(env_logger::Env::default().filter_or("RUST_LOG", "info"));
-    builder
-        .filter_module("reqwest", log::LevelFilter::Warn)
-        .filter_module("hyper", log::LevelFilter::Warn)
-        .filter_module("hyper_util", log::LevelFilter::Warn)
-        .filter_module("tauri_plugin_updater", log::LevelFilter::Warn);
-    builder.format(|buf, record| {
-        use std::io::Write;
-
-        let time = chrono::Utc::now()
-            .with_timezone(&chrono::FixedOffset::east_opt(8 * 3600).expect("valid UTC+08:00"))
-            .format("%H:%M:%S%.3f");
-
-        let level = match record.level() {
-            log::Level::Error => "e",
-            log::Level::Warn => "w",
-            log::Level::Info => "i",
-            log::Level::Debug => "d",
-            log::Level::Trace => "t",
-        };
-
-        writeln!(buf, "{} [{}] {}", time, level, record.args())
-    });
-    let _ = builder.try_init();
-}
 
 fn json_value_to_string(value: serde_json::Value) -> AppResult<String> {
     match value {
@@ -486,6 +459,7 @@ fn handle_run_event(app_handle: &tauri::AppHandle, event: tauri::RunEvent) {
             #[cfg(desktop)]
             ytdlp::downloads::shutdown();
             cleanup_casting_on_exit(app_handle);
+            log::logger().flush();
         }
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         tauri::RunEvent::Opened { urls } => {
@@ -549,11 +523,12 @@ fn install_frontend_ready_window_show(app: &mut tauri::App) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    init_logging();
+    logging::init();
 
     let mut builder = tauri::Builder::default()
         .manage(OpenFileState::default())
         .setup(|app| {
+            logging::start_file(app.handle());
             store::media_db::initialize_db(app.handle())?;
             #[cfg(desktop)]
             ytdlp::downloads::reclaim_staging_on_startup(app.handle());

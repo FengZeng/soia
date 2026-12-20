@@ -15,10 +15,8 @@ use std::sync::{Arc, Mutex};
 use tauri::Manager;
 use tokio::time::{interval, Duration};
 
-const LOG_LEVEL_SETTING_LABEL: &str = "SOIA_LOG_LEVEL";
 const NETWORK_PARALLEL_DOWNLOAD_SETTING_LABEL: &str = "NETWORK_PARALLEL_DOWNLOAD";
 const DEFAULT_SPEED_SETTING_LABEL: &str = "Default Speed";
-const DEFAULT_LOG_LEVEL: &str = "Info";
 const UPDATE_POLL_INTERVAL_SECS: u64 = 60 * 60;
 
 pub(crate) fn setup(app: &mut tauri::App) -> Result<(), Box<dyn Error>> {
@@ -339,19 +337,6 @@ fn configure_mpv_startup(app: &tauri::App) -> Result<(), Box<dyn Error>> {
         .lock()
         .map_err(|e| io::Error::other(e.to_string()))?;
 
-    if let Some(log_path) = resolve_log_file_path(app) {
-        rotate_log_file(&log_path);
-        if let Some(parent) = log_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                let _ = fs::create_dir_all(parent);
-            }
-        }
-        mpv_guard.set_option_string("log-file", log_path.to_string_lossy().as_ref());
-    }
-
-    let log_level = resolve_log_level(app);
-    mpv_guard.set_option_string("msg-level", to_mpv_msg_level(&log_level));
-
     #[cfg(debug_assertions)]
     {
         match crate::network::proxy::resolve_settings(&app.handle().clone(), None, None) {
@@ -443,86 +428,6 @@ mod tests {
         assert_eq!(parse_default_playback_speed(Some("invalid".to_string())), 1.0);
         assert_eq!(parse_default_playback_speed(Some("0x".to_string())), 1.0);
         assert_eq!(parse_default_playback_speed(Some("NaNx".to_string())), 1.0);
-    }
-}
-
-fn resolve_log_file_path(app: &tauri::App) -> Option<PathBuf> {
-    app.path()
-        .app_log_dir()
-        .ok()
-        .map(|dir| dir.join("soia.log"))
-}
-
-fn rotate_log_file(log_path: &PathBuf) {
-    let metadata = match fs::metadata(log_path) {
-        Ok(metadata) => metadata,
-        Err(_) => return,
-    };
-    if !metadata.is_file() || metadata.len() == 0 {
-        return;
-    }
-
-    let backup_path = log_path.with_file_name("soia.prev.log");
-    if backup_path.exists() {
-        if let Err(err) = fs::remove_file(&backup_path) {
-            warn!(
-                "Failed to remove old log backup {}: {}",
-                backup_path.display(),
-                err
-            );
-            return;
-        }
-    }
-
-    if let Err(err) = fs::rename(log_path, &backup_path) {
-        warn!("Failed to rotate log file {}: {}", log_path.display(), err);
-    }
-}
-
-fn resolve_log_level(app: &tauri::App) -> String {
-    load_setting_value(&app.handle(), LOG_LEVEL_SETTING_LABEL)
-        .and_then(|value| {
-            let trimmed = value.trim().to_string();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed)
-            }
-        })
-        .and_then(|value| normalize_log_level(&value))
-        .unwrap_or_else(|| DEFAULT_LOG_LEVEL.to_string())
-}
-
-fn normalize_log_level(level: &str) -> Option<String> {
-    let trimmed = level.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-
-    let raw = trimmed
-        .split_once('=')
-        .map(|(_, suffix)| suffix.trim())
-        .unwrap_or(trimmed);
-    let token = raw.to_ascii_lowercase();
-    let normalized = match token.as_str() {
-        "error" | "err" => "Error",
-        "warn" | "warning" => "Warn",
-        "info" | "v" | "verbose" => "Info",
-        "debug" => "Debug",
-        "trace" => "Trace",
-        _ => return None,
-    };
-    Some(normalized.to_string())
-}
-
-fn to_mpv_msg_level(level: &str) -> &'static str {
-    match level {
-        "Error" => "all=error",
-        "Warn" => "all=warn",
-        "Info" => "all=info",
-        "Debug" => "all=debug",
-        "Trace" => "all=trace",
-        _ => "all=info",
     }
 }
 

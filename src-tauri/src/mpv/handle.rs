@@ -9,6 +9,7 @@ use super::ffi::{
     soia_utils_render_context_update, soia_utils_render_target_resize,
     soia_utils_set_render_target_visible, soia_utils_uses_render_context, SoiaUtils,
 };
+use super::logging::MpvLogReader;
 use super::stream_https::HttpsStreamRegistry;
 use crate::check_update::SoiaAuthToken;
 use log::{info, warn};
@@ -27,6 +28,8 @@ const WALLPAPER_MODE_SETTING_LABEL: &str = "WALLPAPER_MODE";
 const WALLPAPER_MODE_ENABLED_VALUE: &str = "Enable";
 
 const MPV_INITIAL_OPTIONS: &[(&str, &str)] = &[
+    ("log-file", ""),
+    ("terminal", "no"),
     ("ytdl", "no"),
     // ("target-prim", "bt.709"),
     // ("target-trc", "srgb"),
@@ -39,6 +42,7 @@ const MPV_INITIAL_OPTIONS: &[(&str, &str)] = &[
 
 pub struct MpvHandle {
     ctx: AtomicPtr<c_void>,
+    log_reader: Mutex<Option<MpvLogReader>>,
     is_playing: Arc<AtomicBool>,
     is_rendering: Arc<AtomicBool>,
     eof_reached: Arc<AtomicBool>,
@@ -69,6 +73,16 @@ fn release_mpv_context(ctx: &AtomicPtr<c_void>, terminate: bool) {
     }
 }
 
+fn set_initial_option(ctx: *mut c_void, name: &str, value: &str) {
+    let (Ok(c_name), Ok(c_value)) = (CString::new(name), CString::new(value)) else {
+        return;
+    };
+    let result = unsafe { mpv_set_option_string(ctx, c_name.as_ptr(), c_value.as_ptr()) };
+    if result < 0 {
+        warn!("Failed to set initial mpv option {name}: {result}");
+    }
+}
+
 fn set_mpv_initial_options(ctx: *mut c_void, audio_settings: &crate::audio_output::AudioSettings) {
     let audio_options = crate::audio_output::build_mpv_options(audio_settings);
     let audio_exclusive = if audio_options.audio_exclusive {
@@ -78,6 +92,7 @@ fn set_mpv_initial_options(ctx: *mut c_void, audio_settings: &crate::audio_outpu
     };
     let mut options = MPV_INITIAL_OPTIONS.to_vec();
     options.extend([
+        ("msg-level", crate::logging::mpv_msg_level()),
         ("audio-fallback-to-null", "yes"),
         ("audio-spdif", audio_options.audio_spdif.as_str()),
         ("audio-device", audio_options.audio_device.as_str()),
@@ -85,16 +100,7 @@ fn set_mpv_initial_options(ctx: *mut c_void, audio_settings: &crate::audio_outpu
         ("audio-channels", audio_options.audio_channels),
     ]);
     for (name, value) in options {
-        let Ok(c_name) = CString::new(name) else {
-            continue;
-        };
-        let Ok(c_value) = CString::new(value) else {
-            continue;
-        };
-        let result = unsafe { mpv_set_option_string(ctx, c_name.as_ptr(), c_value.as_ptr()) };
-        if result < 0 {
-            warn!("Failed to set initial mpv option {name}={value}: {result}");
-        }
+        set_initial_option(ctx, name, value);
     }
 }
 
@@ -187,7 +193,9 @@ impl MpvHandle {
             );
         }
 
+        let mut log_reader = unsafe { MpvLogReader::subscribe(ctx) };
         if let Some(config_path) = mpv_config_path.filter(|path| path.is_file()) {
+            set_initial_option(ctx, "msg-level", crate::logging::mpv_msg_level());
             match CString::new(config_path.to_string_lossy().as_bytes()) {
                 Ok(path) => {
                     let result = unsafe { mpv_load_config_file(ctx, path.as_ptr()) };
@@ -206,11 +214,15 @@ impl MpvHandle {
 
         let init_result = unsafe { mpv_initialize(ctx) };
         if init_result < 0 {
+            drop(log_reader);
             unsafe { mpv_destroy(ctx) };
             return Err(format!(
                 "Initialize MPV context failed (error code: {})",
                 init_result
             ));
+        }
+        if let Some(reader) = log_reader.as_mut() {
+            reader.start(crate::logging::mpv_message);
         }
 
         let mode: i32;
@@ -281,6 +293,7 @@ impl MpvHandle {
             )
         };
         if soia_utils.is_null() {
+            drop(log_reader);
             unsafe { mpv_destroy(ctx) };
             return Err("Failed to create SoiaUtils instance".to_string());
         }
@@ -295,6 +308,7 @@ impl MpvHandle {
 
         let handle = MpvHandle {
             ctx: AtomicPtr::new(ctx),
+            log_reader: Mutex::new(log_reader),
             is_playing: Arc::new(AtomicBool::new(false)),
             is_rendering: Arc::new(AtomicBool::new(false)),
             eof_reached: Arc::new(AtomicBool::new(false)),
@@ -534,17 +548,21 @@ impl MpvHandle {
     }
 
     pub fn terminate(&self) {
+        self.shutdown(true);
+    }
+
+    fn shutdown(&self, terminate: bool) {
         self.stop_event_listener();
         self.stop_render_loop();
-        shutdown_mpv_and_soia(&self.ctx, &self.soia_utils, true);
+        let mut reader = self.log_reader.lock().unwrap_or_else(|error| error.into_inner());
+        drop(reader.take());
+        shutdown_mpv_and_soia(&self.ctx, &self.soia_utils, terminate);
     }
 }
 
 impl Drop for MpvHandle {
     fn drop(&mut self) {
-        self.stop_event_listener();
-        self.stop_render_loop();
-        shutdown_mpv_and_soia(&self.ctx, &self.soia_utils, false);
+        self.shutdown(false);
     }
 }
 
@@ -559,6 +577,46 @@ mod tests {
     impl Drop for HeadlessPlayer {
         fn drop(&mut self) {
             unsafe { mpv_terminate_destroy(self.0) }
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn mpv_logs_follow_runtime_level_without_native_file_output() {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        ensure_numeric_locale_for_mpv();
+        let temp = tempfile::tempdir().unwrap();
+        let log = temp.path().join("soia.log");
+        let config = temp.path().join("mpv.conf");
+        std::fs::write(&config, format!("log-file='{}'\n", log.display())).unwrap();
+        let config = CString::new(config.to_string_lossy().as_bytes()).unwrap();
+        unsafe {
+            let ctx = mpv_create();
+            assert!(!ctx.is_null());
+            let _player = HeadlessPlayer(ctx);
+            let mut reader = MpvLogReader::subscribe(ctx).unwrap();
+            assert!(mpv_load_config_file(ctx, config.as_ptr()) >= 0);
+            set_mpv_initial_options(ctx, &Default::default());
+            for (name, value) in [("vo", "null"), ("ao", "null"), ("msg-level", "all=warn")] {
+                set_initial_option(ctx, name, value);
+            }
+            assert!(mpv_initialize(ctx) >= 0);
+            let (tx, rx) = std::sync::mpsc::channel();
+            reader.start(move |level, prefix, text| {
+                if level == "info" && !prefix.is_empty() && text.starts_with("soia-test-") {
+                    let _ = tx.send(text.to_string());
+                }
+            });
+            let print = |text: &CStr| {
+                let args = [c"print-text".as_ptr(), text.as_ptr(), std::ptr::null()];
+                assert!(mpv_command(ctx, args.as_ptr()) >= 0);
+            };
+            print(c"soia-test-hidden");
+            set_initial_option(ctx, "msg-level", "all=info");
+            print(c"soia-test-visible");
+            assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), "soia-test-visible");
+            drop(reader);
+            assert!(!log.exists());
         }
     }
 

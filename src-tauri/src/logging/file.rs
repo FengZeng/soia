@@ -1,0 +1,179 @@
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufWriter, ErrorKind, Write};
+use std::path::{Path, PathBuf};
+
+const MAX_BYTES: usize = 10 * 1024 * 1024;
+
+pub(super) struct LogFile {
+    path: PathBuf,
+    writer: Option<BufWriter<File>>,
+    bytes: usize,
+    // Keep the lock across renames and until the writer has been dropped.
+    _lock: File,
+}
+
+impl LogFile {
+    pub(super) fn open(path: &Path) -> io::Result<Self> {
+        let name = path.file_name().ok_or_else(|| io::Error::other("Missing log file name"))?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let lock = file_options().read(true).write(true).truncate(false)
+            .open(path.with_file_name(format!(".{}.lock", name.to_string_lossy())))?;
+        lock.try_lock()?;
+
+        rotate_nonempty(path)?;
+        Ok(Self {
+            path: path.to_owned(),
+            writer: Some(open_writer(path)?),
+            bytes: 0,
+            _lock: lock,
+        })
+    }
+
+    pub(super) fn write_line(&mut self, line: &str) -> io::Result<()> {
+        let mut end = line.len().min(MAX_BYTES - 1);
+        while !line.is_char_boundary(end) {
+            end -= 1;
+        }
+        let line = &line[..end];
+        let size = line.len() + 1;
+        if self.bytes + size > MAX_BYTES {
+            self.flush()?;
+            // Windows may refuse to rename a file while it is open.
+            drop(self.writer.take());
+            rotate_nonempty(&self.path)?;
+            self.writer = Some(open_writer(&self.path)?);
+            self.bytes = 0;
+        }
+        writeln!(self.writer()?, "{line}")?;
+        self.bytes += size;
+        Ok(())
+    }
+
+    pub(super) fn flush(&mut self) -> io::Result<()> {
+        self.writer()?.flush()
+    }
+
+    fn writer(&mut self) -> io::Result<&mut BufWriter<File>> {
+        self.writer.as_mut().ok_or_else(|| io::Error::other("Log file is closed"))
+    }
+}
+
+fn file_options() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options.create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+}
+
+fn open_writer(path: &Path) -> io::Result<BufWriter<File>> {
+    file_options().append(true).open(path).map(BufWriter::new)
+}
+
+fn log_size(path: &Path) -> io::Result<Option<u64>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => Ok(Some(metadata.len())),
+        Ok(_) => Err(io::Error::other("Expected a regular log file")),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn rotate_nonempty(path: &Path) -> io::Result<()> {
+    if log_size(path)?.unwrap_or(0) == 0 {
+        return Ok(());
+    }
+    let previous = path.with_extension("prev.log");
+    let second = path.with_extension("prev.2.log");
+    let third = path.with_extension("prev.3.log");
+    for (from, to) in [(&second, &third), (&previous, &second)] {
+        if log_size(from)?.is_some() {
+            fs::rename(from, to)?;
+        }
+    }
+    fs::rename(path, previous)
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_three_previous_sessions_and_skips_empty_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("logs/soia.log");
+        for session in ["one", "two", "three", "four", "five"] {
+            let mut log = LogFile::open(&path).unwrap();
+            log.write_line(session).unwrap();
+            log.flush().unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), format!("{session}\n"));
+        }
+        drop(LogFile::open(&path).unwrap());
+        drop(LogFile::open(&path).unwrap());
+        for (ext, expected) in [("prev.log", "five\n"), ("prev.2.log", "four\n"), ("prev.3.log", "three\n")] {
+            assert_eq!(fs::read_to_string(path.with_extension(ext)).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn rolls_whole_lines_at_the_byte_limit_without_splitting_utf8() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("soia.log");
+        let mut log = LogFile::open(&path).unwrap();
+        log.write_line(&"a".repeat(MAX_BYTES - 1)).unwrap();
+        log.write_line(&"🦀".repeat(MAX_BYTES / 4)).unwrap();
+        log.write_line("next").unwrap();
+        log.flush().unwrap();
+        assert_eq!(fs::metadata(path.with_extension("prev.2.log")).unwrap().len(), MAX_BYTES as u64);
+        let previous = fs::read_to_string(path.with_extension("prev.log")).unwrap();
+        assert_eq!(previous.len(), MAX_BYTES - 3);
+        assert!(previous.ends_with("🦀\n"));
+        assert_eq!(fs::read_to_string(path).unwrap(), "next\n");
+    }
+
+    #[test]
+    fn another_instance_cannot_rotate_the_active_log() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("soia.log");
+        let mut first = LogFile::open(&path).unwrap();
+        first.write_line("running").unwrap();
+        first.flush().unwrap();
+        assert!(matches!(LogFile::open(&path), Err(error) if error.kind() == ErrorKind::WouldBlock));
+        let other = path.with_file_name("soia.2.log");
+        LogFile::open(&other).unwrap().write_line("second").unwrap();
+        drop(LogFile::open(&other).unwrap());
+        assert_eq!(fs::read_to_string(temp.path().join("soia.2.prev.log")).unwrap(), "second\n");
+        assert!(!temp.path().join("soia.prev.log").exists());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "running\n");
+        drop(first);
+        assert!(LogFile::open(&path).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_files_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        drop(LogFile::open(&temp.path().join("soia.log")).unwrap());
+        for name in ["soia.log", ".soia.log.lock"] {
+            let permissions = fs::metadata(temp.path().join(name)).unwrap().permissions();
+            assert_eq!(permissions.mode() & 0o077, 0);
+        }
+    }
+
+    #[test]
+    fn failed_rotation_preserves_the_current_log() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("soia.log");
+        fs::write(&path, "keep me").unwrap();
+        fs::create_dir(path.with_extension("prev.log")).unwrap();
+        assert!(LogFile::open(&path).is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), "keep me");
+    }
+}

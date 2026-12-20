@@ -61,7 +61,7 @@ impl WakeLockManager {
                 self.lock = Some(lock);
                 self.is_active = true;
                 #[cfg(debug_assertions)]
-                println!("[WakeLock] enabled");
+                info!("[WakeLock] enabled");
             }
             Err(e) => {
                 self.lock = None;
@@ -76,7 +76,7 @@ impl WakeLockManager {
         self.is_active = false;
 
         #[cfg(debug_assertions)]
-        println!("[WakeLock] disabled");
+        info!("[WakeLock] disabled");
     }
 }
 

@@ -1,5 +1,4 @@
 mod autoplay;
-mod diagnostics;
 mod dlna_end;
 mod dlna_tail;
 mod evidence;
@@ -7,7 +6,6 @@ mod evidence;
 mod tests;
 
 use self::autoplay::CastAutoplay;
-use self::diagnostics::log_dlna_autoplay;
 pub(crate) use self::evidence::CastEndOfFile;
 use crate::casting::{CastLoadError, CastLoadGuard, CastMediaSource, CastProtocolCommand};
 use crate::commands::navigation::CastAdvanceOutcome;
@@ -381,9 +379,9 @@ pub(crate) fn start_cast_status_poll(app: tauri::AppHandle, session_id: String, 
                     };
                     emit_cast_snapshot(&app, &disconnected);
                     if is_dlna {
-                        log_dlna_autoplay(&app, format!(
-                            "disconnected failures={consecutive_failures} position={last_confirmed_position}"
-                        ));
+                        log::info!(
+                            "casting: DLNA disconnected failures={consecutive_failures} position={last_confirmed_position}"
+                        );
                     }
                     if let Err(error) = state
                         .playback_service
@@ -440,7 +438,7 @@ pub(crate) fn start_cast_status_poll(app: tauri::AppHandle, session_id: String, 
                 drop(playback_command_lock);
                 let outcome = crate::commands::navigation::advance_cast_after_eof(&app, &state, &plan.end, generation).await;
                 if is_dlna {
-                    log_dlna_autoplay(&app, format!("autoplay evidence={:?} outcome={outcome:?}", plan.end.evidence));
+                    log::info!("casting: DLNA autoplay evidence={:?} outcome={outcome:?}", plan.end.evidence);
                 }
                 autoplay.record_outcome(&outcome, Instant::now());
                 if matches!(&outcome, CastAdvanceOutcome::Advanced) {

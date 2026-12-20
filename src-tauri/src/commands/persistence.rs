@@ -1,14 +1,12 @@
 use crate::store::installation_store::{DailyActionResult, InstallationState};
 use crate::store::play_history::PlayHistoryEntry;
 use crate::store::ui_state_store::UiState;
-use crate::{mpv_set_option_string_checked, with_mpv, AppState};
+use crate::{logging, with_mpv, AppState};
 use std::path::{Path, PathBuf};
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use std::process::Command;
 use tauri::Manager;
 
-const LOG_LEVEL_SETTING_LABEL: &str = "SOIA_LOG_LEVEL";
-const DEFAULT_LOG_LEVEL: &str = "Info";
 const DEFAULT_SOIA_BUNDLE_IDENTIFIER: &str = "com.soia.player";
 
 #[derive(serde::Serialize)]
@@ -100,56 +98,11 @@ pub(crate) fn save_ui_state(app: tauri::AppHandle, state: UiState) -> Result<(),
     crate::store::ui_state_store::save_ui_state(&app, state)
 }
 
-fn configured_log_level(configured_level: Option<String>) -> Option<String> {
-    configured_level
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-}
-
 fn configured_ytdl_path(configured_path: Option<String>) -> Option<String> {
     configured_path
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
         .filter(|value| is_existing_ytdl_path(value))
-}
-
-fn normalize_log_level(level: &str) -> Option<String> {
-    let trimmed = level.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-
-    let raw = trimmed
-        .split_once('=')
-        .map(|(_, suffix)| suffix.trim())
-        .unwrap_or(trimmed);
-    let token = raw.to_ascii_lowercase();
-    let normalized = match token.as_str() {
-        "error" | "err" => "Error",
-        "warn" | "warning" => "Warn",
-        "info" | "v" | "verbose" => "Info",
-        "debug" => "Debug",
-        "trace" => "Trace",
-        _ => return None,
-    };
-    Some(normalized.to_string())
-}
-
-fn to_mpv_msg_level(level: &str) -> &'static str {
-    match level {
-        "Error" => "all=error",
-        "Warn" => "all=warn",
-        "Info" => "all=info",
-        "Debug" => "all=debug",
-        "Trace" => "all=trace",
-        _ => "all=info",
-    }
-}
-
-fn persisted_log_level(app: &tauri::AppHandle) -> Option<String> {
-    crate::store::ui_state_store::load_setting_value(app, LOG_LEVEL_SETTING_LABEL)
-        .ok()
-        .flatten()
 }
 
 fn persisted_ytdl_path(app: &tauri::AppHandle) -> Option<String> {
@@ -162,28 +115,9 @@ fn persisted_ytdl_cookies_from_browser(app: &tauri::AppHandle) -> Option<String>
     crate::store::ui_state_store::load_ytdl_cookies_from_browser(app)
 }
 
-fn default_log_path(app: &tauri::AppHandle) -> Option<PathBuf> {
-    app.path()
-        .app_log_dir()
-        .ok()
-        .map(|dir| dir.join("soia.log"))
-}
-
 fn default_ytdl_path() -> Option<String> {
     let candidate = PathBuf::from("/opt/homebrew/bin/yt-dlp");
     is_usable_ytdl_file(&candidate).then(|| candidate.to_string_lossy().to_string())
-}
-
-fn resolve_current_log_path(app: &tauri::AppHandle) -> Option<PathBuf> {
-    default_log_path(app)
-}
-
-fn resolve_current_log_level(app: &tauri::AppHandle, configured_level: Option<String>) -> String {
-    configured_log_level(configured_level)
-        .and_then(|value| normalize_log_level(&value))
-        .or_else(|| persisted_log_level(app))
-        .and_then(|value| normalize_log_level(&value))
-        .unwrap_or_else(|| DEFAULT_LOG_LEVEL.to_string())
 }
 
 fn resolve_current_ytdl_path(
@@ -262,17 +196,6 @@ fn is_usable_ytdl_file(path: &Path) -> bool {
     {
         true
     }
-}
-
-fn ensure_log_parent_dir(log_path: &Path) -> Result<(), String> {
-    if let Some(parent) = log_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                format!("Failed to create log directory {}: {}", parent.display(), e)
-            })?;
-        }
-    }
-    Ok(())
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -556,9 +479,7 @@ fn filter_existing_shader_files(paths: &[String]) -> Vec<String> {
 
 #[tauri::command]
 pub(crate) fn open_log_directory(app: tauri::AppHandle) -> Result<(), String> {
-    let log_path = resolve_current_log_path(&app)
-        .ok_or_else(|| "Current log path is unavailable".to_string())?;
-    let directory = log_path.parent().map(PathBuf::from).unwrap_or(log_path);
+    let directory = app.path().app_log_dir().map_err(|e| e.to_string())?;
     open_directory(&directory)
 }
 
@@ -568,25 +489,11 @@ pub(crate) fn apply_logging_settings(
     app: tauri::AppHandle,
     log_level: Option<String>,
 ) -> Result<LoggingSettingsState, String> {
-    let resolved_log_path = resolve_current_log_path(&app);
-    let resolved_log_level = resolve_current_log_level(&app, log_level);
-    let mpv_log_level = to_mpv_msg_level(&resolved_log_level);
-
-    if let Some(path) = resolved_log_path.as_ref() {
-        ensure_log_parent_dir(path)?;
-    }
-
-    with_mpv(&state, |mpv_guard| {
-        if let Some(path) = resolved_log_path.as_ref() {
-            mpv_set_option_string_checked(mpv_guard, "log-file", &path.to_string_lossy())?;
-        }
-        mpv_set_option_string_checked(mpv_guard, "msg-level", mpv_log_level)?;
-        Ok(())
-    })?;
-
+    let level = logging::resolve_level(&app, log_level.as_deref());
+    with_mpv(&state, |mpv| logging::apply_level(mpv, level))?;
     Ok(LoggingSettingsState {
-        log_path: resolved_log_path.map(|path| path.to_string_lossy().into_owned()),
-        log_level: resolved_log_level,
+        log_path: logging::file_path().map(|path| path.to_string_lossy().into_owned()),
+        log_level: logging::level_name(level).to_string(),
     })
 }
 

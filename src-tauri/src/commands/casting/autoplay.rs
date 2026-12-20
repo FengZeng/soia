@@ -1,6 +1,5 @@
 //! Coordinates one cast session's end observations and bounded autoplay attempts.
 //! The poller owns the command lock and all receiver I/O.
-use super::diagnostics::log_dlna_autoplay;
 use super::dlna_end::DlnaEndDetector;
 use super::evidence::{vetoes_end, CastEndEvidence, CastEndOfFile};
 use crate::casting::{CastReceiverStatus, DlnaMediaStatus};
@@ -136,7 +135,7 @@ impl<'a> CastAutoplay<'a> {
             navigation::is_auto_play_enabled(app)
         })?;
         if let Some(history) = history.filter(|_| snapshot.phase == CastPhaseDto::Stopped) {
-            log_dlna_autoplay(app, history.describe(
+            log::info!("casting: DLNA {}", history.describe(
                 sample, sampled_at, delivery(), evidence, plan.advance_generation.is_some(),
             ));
         }

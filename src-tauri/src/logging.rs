@@ -1,0 +1,243 @@
+//! Rust and libmpv share one formatter and one file writer. RUST_LOG only
+//! filters the terminal; the in-app log level can change at runtime.
+mod file;
+mod redact;
+mod worker;
+#[cfg(all(test, any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+mod tests;
+
+use crate::mpv::MpvHandle;
+use chrono::Local;
+use log::{Level, LevelFilter, Log, Metadata, Record};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, OnceLock};
+use tauri::Manager;
+use worker::LogWriter;
+
+const MAX_LINE_BYTES: usize = 16 * 1024;
+
+static LOGGER: LazyLock<Logger> = LazyLock::new(|| {
+    let mut builder =
+        env_logger::Builder::from_env(env_logger::Env::default().filter_or("RUST_LOG", "info"));
+    for target in ["reqwest", "hyper", "hyper_util", "tauri_plugin_updater"] {
+        builder.filter_module(target, LevelFilter::Warn);
+    }
+    Logger::new(builder.build())
+});
+
+struct Logger {
+    terminal: env_logger::Logger,
+    stderr: Option<LogWriter>,
+    file: OnceLock<(PathBuf, LogWriter)>,
+    file_level: AtomicUsize,
+}
+
+impl Logger {
+    fn new(terminal: env_logger::Logger) -> Self {
+        Self {
+            terminal,
+            stderr: LogWriter::terminal().ok(),
+            file: OnceLock::new(),
+            file_level: AtomicUsize::new(Level::Info as usize),
+        }
+    }
+
+    fn active_file(&self) -> Option<&(PathBuf, LogWriter)> {
+        self.file.get().filter(|(_, writer)| writer.active())
+    }
+
+    fn file_for(&self, metadata: &Metadata<'_>) -> Option<&LogWriter> {
+        if metadata.level() as usize > self.file_level.load(Ordering::Relaxed) {
+            return None;
+        }
+        // Verbose dependency logs can include full request headers and payloads.
+        let module = metadata.target().split("::").next();
+        if metadata.level() > Level::Warn && !matches!(module, Some("soia_lib" | "soia_protocol" | "mpv")) {
+            return None;
+        }
+        self.active_file().map(|(_, writer)| writer)
+    }
+
+    fn set_level(&self, level: Level) {
+        self.file_level.store(level as usize, Ordering::Relaxed);
+        log::set_max_level(self.terminal.filter().max(level.to_level_filter()));
+    }
+
+    fn mpv_filter(&self, file_level: usize) -> &'static str {
+        let file_level = if self.active_file().is_some() { file_level } else { 0 };
+        // Subscribe once at the more verbose of the two destinations. Each
+        // destination still filters independently when the message arrives.
+        let level = Level::iter().filter(|&level| {
+            level as usize <= file_level
+                || self.terminal.enabled(&Metadata::builder().target("mpv").level(level).build())
+        }).last();
+        match level {
+            Some(Level::Trace) => "all=trace",
+            Some(Level::Debug) => "all=debug",
+            Some(Level::Info) => "all=info",
+            Some(Level::Warn) => "all=warn",
+            _ => "all=error",
+        }
+    }
+}
+
+impl Log for Logger {
+    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        self.file_for(metadata).is_some() || self.terminal.enabled(metadata)
+    }
+
+    fn log(&self, record: &Record<'_>) {
+        let file = self.file_for(record.metadata());
+        let terminal = self.terminal.matches(record);
+        if file.is_none() && !terminal {
+            return;
+        }
+        let target = record.target();
+        let source = if target == "mpv" {
+            format!("mpv::{}", record.module_path().unwrap_or("core"))
+        } else {
+            target.replacen("soia_lib", "soia", 1)
+        };
+        let line: Arc<str> = format_line(record.level(), &source, &record.args().to_string()).into();
+        if let Some(writer) = file {
+            writer.enqueue(line.clone());
+        }
+        if terminal {
+            if let Some(writer) = &self.stderr {
+                writer.enqueue(line);
+            } else {
+                let _ = writeln!(std::io::stderr(), "{line}");
+            }
+        }
+    }
+
+    fn flush(&self) {
+        if let Some((_, writer)) = self.active_file() {
+            writer.flush(None);
+        }
+        if let Some(writer) = &self.stderr {
+            writer.flush(None);
+        }
+    }
+}
+
+fn format_line(level: Level, source: &str, text: &str) -> String {
+    let tag = match level {
+        Level::Error => 'e',
+        Level::Warn => 'w',
+        Level::Info => 'i',
+        Level::Debug => 'd',
+        Level::Trace => 't',
+    };
+    let time = Local::now().format("%H:%M:%S%.3f");
+    let text = redact::sanitize(text);
+    let mut line = format!("{time} [{tag}] [{source}] {text}");
+    // Bound queued memory after redaction, so a limit inside user:password@host
+    // can never leave an incomplete credential for the sanitizer to miss.
+    if line.len() > MAX_LINE_BYTES {
+        let mut end = MAX_LINE_BYTES;
+        while !line.is_char_boundary(end) {
+            end -= 1;
+        }
+        line.truncate(end);
+        line.push_str("… [truncated]");
+    }
+    line
+}
+
+pub(crate) fn init() {
+    if log::set_logger(&*LOGGER).is_err() {
+        let _ = writeln!(std::io::stderr(), "Could not install Soia logger");
+        return;
+    }
+    log::set_max_level(LOGGER.terminal.filter());
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Some((_, writer)) = LOGGER.active_file() {
+            let line = format_line(Level::Error, "soia::panic", &info.to_string());
+            writer.flush(Some(line));
+        }
+        previous(info);
+    }));
+}
+
+pub(crate) fn start_file(app: &tauri::AppHandle) {
+    let level = resolve_level(app, None);
+    let result = app.path().app_log_dir().map_err(std::io::Error::other)
+        .and_then(|dir| LogWriter::file(&dir));
+    match result {
+        Ok(writer) => {
+            let _ = LOGGER.file.set(writer);
+            LOGGER.set_level(level);
+            log::info!(
+                "Soia {} started on {} {} ({})",
+                env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH,
+                Local::now().format("%Y-%m-%d %:z")
+            );
+        }
+        Err(error) => log::warn!("Could not start file logging: {error}"),
+    }
+}
+
+pub(crate) fn file_path() -> Option<&'static Path> {
+    LOGGER.active_file().map(|(path, _)| path.as_path())
+}
+
+fn parse_level(value: &str) -> Option<Level> {
+    let raw = value.split_once('=').map(|(_, suffix)| suffix).unwrap_or(value);
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "error" | "err" => Some(Level::Error),
+        "warn" | "warning" => Some(Level::Warn),
+        "info" | "v" | "verbose" => Some(Level::Info),
+        "debug" => Some(Level::Debug),
+        "trace" => Some(Level::Trace),
+        _ => None,
+    }
+}
+
+pub(crate) fn resolve_level(app: &tauri::AppHandle, configured: Option<&str>) -> Level {
+    configured.and_then(parse_level).or_else(|| {
+        crate::store::ui_state_store::load_setting_value(app, "SOIA_LOG_LEVEL")
+            .ok().flatten().as_deref().and_then(parse_level)
+    }).unwrap_or(Level::Info)
+}
+
+pub(crate) fn level_name(level: Level) -> &'static str {
+    match level {
+        Level::Error => "Error",
+        Level::Warn => "Warn",
+        Level::Info => "Info",
+        Level::Debug => "Debug",
+        Level::Trace => "Trace",
+    }
+}
+
+pub(crate) fn mpv_msg_level() -> &'static str {
+    LOGGER.mpv_filter(LOGGER.file_level.load(Ordering::Relaxed))
+}
+
+pub(crate) fn apply_level(mpv: &MpvHandle, level: Level) -> Result<(), String> {
+    let filter = LOGGER.mpv_filter(level as usize);
+    if filter != mpv_msg_level() {
+        crate::mpv_set_option_string_checked(mpv, "msg-level", filter)?;
+    }
+    LOGGER.set_level(level);
+    Ok(())
+}
+
+pub(crate) fn mpv_message(level: &str, prefix: &str, text: &str) {
+    let level = match level {
+        "fatal" | "error" => Level::Error,
+        "warn" => Level::Warn,
+        "v" | "debug" => Level::Debug,
+        "trace" => Level::Trace,
+        _ => Level::Info,
+    };
+    // Keep a stable filter target for RUST_LOG=mpv=... and use the libmpv
+    // module prefix for the human-readable source.
+    log::logger().log(&Record::builder()
+        .target("mpv").module_path(Some(prefix)).level(level)
+        .args(format_args!("{text}")).build());
+}

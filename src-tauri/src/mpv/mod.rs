@@ -4,6 +4,7 @@ mod external_tracks;
 mod ffi;
 mod handle;
 mod hdr_output;
+mod logging;
 mod series_match;
 mod stream_https;
 mod ytdlp;

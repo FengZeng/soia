@@ -1717,18 +1717,11 @@ fn parse_m3u_playlist(content: &str, base: &PlaylistBase<'_>) -> ParsedPlaylistF
     for (index, line) in content.lines().enumerate() {
         let trimmed = line.trim().trim_start_matches('\u{feff}');
         if trimmed.is_empty() {
-            log::debug!("playlist parse: skip empty line {}", index + 1);
             continue;
         }
         if let Some(stripped) = trimmed.strip_prefix("#EXTINF:") {
             pending_title = parse_extinf_title(stripped);
             pending_icon = parse_extinf_icon(stripped, base);
-            log::debug!(
-                "playlist parse: line {} extinf title={:?} icon={:?}",
-                index + 1,
-                pending_title,
-                pending_icon
-            );
             continue;
         }
         if trimmed.starts_with("#EXT-X-") {
@@ -1748,7 +1741,6 @@ fn parse_m3u_playlist(content: &str, base: &PlaylistBase<'_>) -> ParsedPlaylistF
             }
         }
         if trimmed.starts_with('#') {
-            log::debug!("playlist parse: line {} comment/metadata", index + 1);
             continue;
         }
 
@@ -1758,13 +1750,6 @@ fn parse_m3u_playlist(content: &str, base: &PlaylistBase<'_>) -> ParsedPlaylistF
         };
         let title = pending_title.take();
         let icon = pending_icon.take();
-        log::debug!(
-            "playlist parse: line {} entry path={} title={:?} icon={:?}",
-            index + 1,
-            path,
-            title,
-            icon
-        );
         entries.push(ParsedPlaylistEntry { path, title, icon });
     }
 
@@ -1782,7 +1767,8 @@ fn parse_playlist_source_inner(
 
     if let Ok(url) = url::Url::parse(trimmed) {
         if matches!(url.scheme(), "http" | "https") {
-            log::info!("playlist parse: start url={}", url);
+            let origin = url.origin().ascii_serialization();
+            log::info!("playlist parse: start origin={origin}");
             let client = crate::network::proxy::configure_blocking_client_builder(
                 app,
                 reqwest::blocking::Client::builder().timeout(Duration::from_secs(20)),
@@ -1792,19 +1778,14 @@ fn parse_playlist_source_inner(
             let response = client.get(url.clone()).send().map_err(|e| e.to_string())?;
             let status = response.status();
             if !status.is_success() {
-                log::warn!("playlist parse: fetch failed url={} status={}", url, status);
+                log::warn!("playlist parse: fetch failed origin={origin} status={status}");
                 return Err(format!("Playlist request failed: {}", status));
             }
             let content = response.text().map_err(|e| e.to_string())?;
-            log::debug!(
-                "playlist parse: loaded {} bytes from {}",
-                content.len(),
-                url
-            );
-            let parsed = parse_m3u_playlist(&content, &PlaylistBase::Remote(url.clone()));
+            let parsed = parse_m3u_playlist(&content, &PlaylistBase::Remote(url));
             log::info!(
-                "playlist parse: done url={} entries={} has_hls_tags={}",
-                url,
+                "playlist parse: done origin={origin} bytes={} entries={} has_hls_tags={}",
+                content.len(),
                 parsed.entries.len(),
                 parsed.metadata.has_hls_tags
             );
@@ -1813,28 +1794,17 @@ fn parse_playlist_source_inner(
     }
 
     let input_path = PathBuf::from(trimmed);
-    log::info!(
-        "playlist parse: start path={}",
-        input_path.to_string_lossy()
-    );
+    log::info!("playlist parse: start source=local");
     if !input_path.is_file() {
-        log::warn!(
-            "playlist parse: file not found path={}",
-            input_path.to_string_lossy()
-        );
+        log::warn!("playlist parse: local file not found");
         return Err("Playlist file not found".to_string());
     }
     let content = std::fs::read_to_string(&input_path).map_err(|e| e.to_string())?;
-    log::debug!(
-        "playlist parse: loaded {} bytes from {}",
-        content.len(),
-        input_path.to_string_lossy()
-    );
     let base_dir = input_path.parent().unwrap_or_else(|| Path::new(""));
     let parsed = parse_m3u_playlist(&content, &PlaylistBase::Local(base_dir));
     log::info!(
-        "playlist parse: done path={} entries={} has_hls_tags={}",
-        input_path.to_string_lossy(),
+        "playlist parse: done source=local bytes={} entries={} has_hls_tags={}",
+        content.len(),
         parsed.entries.len(),
         parsed.metadata.has_hls_tags
     );

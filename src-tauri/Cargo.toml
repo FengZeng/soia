@@ -46,6 +46,7 @@ libc = "0.2"
 cfg-if = "1.0"
 log = "0.4"
 env_logger = "0.11"
+regex = "1"
 chrono = "0.4"
 uuid = { version = "1", features = ["v4", "v7"] }
 qrcode = "0.14"

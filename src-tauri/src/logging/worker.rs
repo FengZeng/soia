@@ -1,0 +1,199 @@
+//! Separate bounded queues keep slow disks and redirected stderr from
+//! blocking playback, the libmpv event reader, or each other.
+use super::file::LogFile;
+use super::format_line;
+use log::Level;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+const QUEUE_SIZE: usize = 2048;
+const FLUSH_INTERVAL: Duration = Duration::from_millis(250);
+const FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
+
+enum Message {
+    Line(Arc<str>),
+    Flush { panic: Option<String>, done: SyncSender<()> },
+}
+
+pub(super) struct LogWriter {
+    sender: SyncSender<Message>,
+    dropped: Arc<AtomicUsize>,
+    thread: thread::JoinHandle<()>,
+}
+
+enum Output {
+    File(LogFile),
+    Terminal,
+}
+
+impl Output {
+    fn write_line(&mut self, line: &str) -> io::Result<()> {
+        match self {
+            Self::File(file) => file.write_line(line),
+            Self::Terminal => writeln!(io::stderr().lock(), "{line}"),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::File(file) => file.flush(),
+            Self::Terminal => io::stderr().flush(),
+        }
+    }
+}
+
+impl LogWriter {
+    pub(super) fn file(dir: &Path) -> io::Result<(PathBuf, Self)> {
+        // Reuse numbered slots for concurrent instances, never rotate a live log.
+        let mut path = dir.join("soia.log");
+        let mut instance = 1;
+        let file = loop {
+            match LogFile::open(&path) {
+                Ok(file) => break file,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    instance += 1;
+                    path = dir.join(format!("soia.{instance}.log"));
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        Ok((path, Self::start("soia-log", Output::File(file))?))
+    }
+
+    pub(super) fn terminal() -> io::Result<Self> {
+        Self::start("soia-stderr", Output::Terminal)
+    }
+
+    fn start(name: &'static str, output: Output) -> io::Result<Self> {
+        let (sender, receiver) = mpsc::sync_channel(QUEUE_SIZE);
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let count = dropped.clone();
+        let thread = thread::Builder::new().name(name.into()).spawn(move || {
+            if let Err(error) = run(output, receiver, &count) {
+                // Logging through the facade here would enqueue to ourselves.
+                let _ = writeln!(io::stderr(), "{name} stopped: {error}");
+            }
+        })?;
+        Ok(Self { sender, dropped, thread })
+    }
+
+    pub(super) fn active(&self) -> bool {
+        !self.thread.is_finished()
+    }
+
+    pub(super) fn enqueue(&self, line: Arc<str>) {
+        if let Err(TrySendError::Full(_)) = self.sender.try_send(Message::Line(line)) {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    // Only shutdown or a panic waits for I/O. Bound both the time to get a
+    // barrier into a saturated queue and the wait for its acknowledgement.
+    pub(super) fn flush(&self, panic: Option<String>) {
+        let deadline = Instant::now() + FLUSH_TIMEOUT;
+        let (done, ack) = mpsc::sync_channel(1);
+        let mut barrier = Message::Flush { panic, done };
+        loop {
+            match self.sender.try_send(barrier) {
+                Ok(()) => break,
+                Err(TrySendError::Full(message)) if Instant::now() < deadline => {
+                    barrier = message;
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Err(_) => return,
+            }
+        }
+        let _ = ack.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+    }
+}
+
+fn run(mut output: Output, receiver: Receiver<Message>, dropped: &AtomicUsize) -> io::Result<()> {
+    let mut next_flush: Option<Instant> = None;
+    loop {
+        let message = match next_flush {
+            Some(deadline) => receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())),
+            None => receiver.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        };
+        let mut done = None;
+        match message {
+            Ok(Message::Line(line)) => {
+                output.write_line(&line)?;
+                let now = Instant::now();
+                if now < *next_flush.get_or_insert(now + FLUSH_INTERVAL) {
+                    continue;
+                }
+            }
+            Ok(Message::Flush { panic, done: ack }) => {
+                if let Some(line) = panic {
+                    output.write_line(&line)?;
+                }
+                done = Some(ack);
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return output.flush(),
+        }
+        let lost = dropped.swap(0, Ordering::Relaxed);
+        if lost > 0 {
+            output.write_line(&format_line(
+                Level::Warn, "soia::logging", &format!("Queue full, dropped {lost} log messages"),
+            ))?;
+        }
+        output.flush()?;
+        if let Some(ack) = done {
+            let _ = ack.send(());
+        }
+        next_flush = None;
+    }
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn reports_dropped_lines_when_a_full_queue_drains() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("soia.log");
+        let file = LogFile::open(&path).unwrap();
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let (start, gate) = mpsc::channel();
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let count = dropped.clone();
+        let thread = thread::spawn(move || {
+            gate.recv().unwrap();
+            run(Output::File(file), receiver, &count).unwrap();
+        });
+        let writer = LogWriter { sender, dropped, thread };
+        writer.enqueue("first".into());
+        writer.enqueue("second".into());
+        assert_eq!(writer.dropped.load(Ordering::Relaxed), 1);
+        start.send(()).unwrap();
+        writer.flush(None);
+        let text = fs::read_to_string(path).unwrap();
+        assert!(text.starts_with("first\n"));
+        assert!(text.contains("dropped 1 log messages"));
+        assert!(!text.contains("second"));
+    }
+
+    #[test]
+    fn rotation_failure_disables_the_writer_without_truncating() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, writer) = LogWriter::file(dir.path()).unwrap();
+        fs::create_dir(path.with_extension("prev.log")).unwrap();
+        writer.enqueue("x".repeat(10 * 1024 * 1024 - 1).into());
+        writer.enqueue("rotate".into());
+        writer.flush(None);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while writer.active() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!writer.active());
+        assert_eq!(fs::metadata(path).unwrap().len(), 10 * 1024 * 1024);
+    }
+}

@@ -184,6 +184,14 @@ pub(crate) struct MpvEvent {
 }
 
 #[repr(C)]
+pub(super) struct MpvEventLogMessage {
+    pub prefix: *const c_char,
+    pub level: *const c_char,
+    pub text: *const c_char,
+    pub log_level: c_int,
+}
+
+#[repr(C)]
 #[derive(Debug)]
 pub(crate) struct MpvEventStartFile {
     pub playlist_entry_id: i64,
@@ -227,7 +235,9 @@ unsafe extern "C" {
         name: *const c_char,
         format: mpv_format,
     ) -> c_int;
+    pub(super) fn mpv_request_log_messages(ctx: *mut c_void, min_level: *const c_char) -> c_int;
     pub(super) fn mpv_wait_event(ctx: *mut c_void, timeout: f64) -> *mut MpvEvent;
+    pub(super) fn mpv_wakeup(ctx: *mut c_void);
     pub(super) fn mpv_error_string(error: c_int) -> *const c_char;
     pub(super) fn mpv_get_property_string(ctx: *mut c_void, name: *const c_char) -> *mut c_char;
     pub(super) fn mpv_get_property(ctx: *mut c_void, name: *const c_char, format: mpv_format, data: *mut c_void) -> c_int;

@@ -349,8 +349,9 @@ export const useGeneralSettingsSection = (isWindowsPlatform: boolean) => {
         const applied = await applyLoggingSettings(requestedLogLevel);
         if (!applied) return;
 
-        if (logPathItem && applied.logPath && logPathItem.value !== applied.logPath) {
-            logPathItem.value = applied.logPath;
+        const activeLogPath = applied.logPath ?? "";
+        if (logPathItem && logPathItem.value !== activeLogPath) {
+            logPathItem.value = activeLogPath;
         }
         if (
             logLevelItem &&
