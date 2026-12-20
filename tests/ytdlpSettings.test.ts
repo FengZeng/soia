@@ -9,6 +9,7 @@ import ts from "typescript";
 const require = createRequire(import.meta.url);
 const previousPath = "/previous/yt-dlp";
 const discoveredPath = "/default/yt-dlp";
+const missingPath = "/missing/yt-dlp";
 const pathLabel = "SOIA_YTDL_PATH";
 const cookiesLabel = "SOIA_YTDL_COOKIES_FROM_BROWSER";
 const folderLabel = "SOIA_YOUTUBE_DOWNLOAD_DIR";
@@ -16,8 +17,9 @@ const folderLabel = "SOIA_YOUTUBE_DOWNLOAD_DIR";
 type ApplyLoggingSettings = typeof import("../src/composables/useUiStateStore.ts").applyLoggingSettings;
 
 const fixture = async (hasStoredPath = true, applyLoggingSettings: ApplyLoggingSettings = async () => null) => {
-  const requests: Array<{ path: string | undefined; cookies: string | undefined; discover: boolean | undefined }> = [];
+  const requests: Array<{ path: string | undefined; cookies: string | undefined }> = [];
   const persisted = { path: hasStoredPath ? previousPath : undefined, cookies: "chrome" };
+  const discovery: { path: string | null } = { path: discoveredPath };
   const picker = {
     selection: null as string | null,
     requests: [] as Array<{ directory: boolean; defaultPath?: string }>,
@@ -42,12 +44,11 @@ const fixture = async (hasStoredPath = true, applyLoggingSettings: ApplyLoggingS
   } as unknown as Window & typeof globalThis;
 
   const io = {
-    applyYtdlSettings: async (requestedPath?: string, cookies?: string, height?: number, codec?: string, discover?: boolean) => {
-      requests.push({ path: requestedPath, cookies, discover });
-      // Match the Core contract: omitted values reload persistence; explicit empty/Off clear.
-      runtime.path = requestedPath === undefined
-        ? (persisted.path === "" && discover ? discoveredPath : persisted.path ?? discoveredPath) || null
-        : requestedPath || null;
+    applyYtdlSettings: async (requestedPath?: string, cookies?: string, height?: number, codec?: string) => {
+      requests.push({ path: requestedPath, cookies });
+      // Omission reloads persistence. An empty path explicitly requests discovery.
+      const selected = requestedPath ?? persisted.path;
+      runtime.path = selected === missingPath ? null : selected || discovery.path;
       runtime.cookies = cookies === undefined ? persisted.cookies : cookies === "Off" ? null : cookies || null;
       return {
         ytdlPath: runtime.path,
@@ -113,6 +114,7 @@ const fixture = async (hasStoredPath = true, applyLoggingSettings: ApplyLoggingS
     storage,
     runtime,
     persisted,
+    discovery,
     requests,
     setting: (label: string) => {
       const item = section.settingGroups.value.flatMap((group) => group.items).find((item) => item.label === label);
@@ -237,29 +239,45 @@ test("Browser Cookies Off clears runtime cookies before the old persisted value 
     f.setting(cookiesLabel).value = "Off";
     await f.apply();
     assert.equal(f.persisted.cookies, "chrome");
-    assert.deepEqual(f.requests.at(-1), { path: previousPath, cookies: "Off", discover: false });
+    assert.deepEqual(f.requests.at(-1), { path: previousPath, cookies: "Off" });
     assert.equal(f.runtime.cookies, null);
     assert.equal(f.setting(cookiesLabel).value, "Off");
   } finally { f.dispose(); }
 });
 
-test("an unset executable setting keeps default discovery and fills in the discovered path", async () => {
+test("discovery follows PATH across Settings reloads without saving the detected executable", async () => {
   const f = await fixture(false);
   try {
     assert.equal(f.persisted.path, undefined);
-    assert.equal(f.requests[0].path, undefined);
-    assert.equal(f.requests[0].discover, true);
+    assert.equal(f.requests[0].path, "");
     assert.equal(f.runtime.path, discoveredPath);
-    assert.equal(f.setting(pathLabel).value, discoveredPath);
-    f.setting(pathLabel).value = "";
+    assert.equal(f.setting(pathLabel).value, "");
+    f.setting(pathLabel).value = "  ";
     await f.apply();
-    assert.equal(f.runtime.path, null);
-    f.persisted.path = "";
+    assert.equal(f.setting(pathLabel).value, "");
+    const saved = f.section.toPersistedGroups();
+    f.persisted.path = saved.flatMap((group) => group.items).find((item) => item.label === pathLabel)?.value;
+    assert.equal(f.persisted.path, "");
+
+    f.discovery.path = "/updated/yt-dlp";
+    await f.section.loadGeneralSettings(saved);
+    assert.equal(f.requests.at(-1)?.path, "");
+    assert.equal(f.runtime.path, f.discovery.path);
+    assert.equal(f.setting(pathLabel).value, "");
+    f.setting(cookiesLabel).value = "Off";
+    await f.apply();
+    assert.deepEqual(f.requests.at(-1), { path: "", cookies: "Off" });
+  } finally { f.dispose(); }
+});
+
+test("reset requests discovery before the previous manual path has been overwritten", async () => {
+  const f = await fixture();
+  try {
     await f.reset();
-    assert.equal(f.requests.at(-1)?.path, undefined);
-    assert.equal(f.requests.at(-1)?.discover, true);
+    assert.equal(f.persisted.path, previousPath);
+    assert.equal(f.requests.at(-1)?.path, "");
     assert.equal(f.runtime.path, discoveredPath);
-    assert.equal(f.setting(pathLabel).value, discoveredPath);
+    assert.equal(f.setting(pathLabel).value, "");
   } finally { f.dispose(); }
 });
 
@@ -269,8 +287,31 @@ test("clearing the executable path does not restore it from stale persistence or
     f.setting(pathLabel).value = "";
     await f.apply();
     assert.equal(f.persisted.path, previousPath);
-    assert.deepEqual(f.requests.at(-1), { path: "", cookies: "chrome", discover: false });
-    assert.equal(f.runtime.path, null);
+    assert.deepEqual(f.requests.at(-1), { path: "", cookies: "chrome" });
+    assert.equal(f.runtime.path, discoveredPath);
     assert.equal(f.setting(pathLabel).value, "");
+  } finally { f.dispose(); }
+});
+
+test("a missing manual executable stays visible with an error until cleared, even if PATH is empty", async () => {
+  const f = await fixture();
+  try {
+    const item = f.setting(pathLabel);
+    assert.equal(item.type, "path");
+    item.value = missingPath;
+    await f.apply();
+    assert.equal(f.runtime.path, null);
+    assert.equal(item.value, missingPath);
+    assert.match(item.validationMessage ?? "", /unavailable/i);
+
+    f.discovery.path = null;
+    item.value = "  ";
+    const saved = f.section.toPersistedGroups();
+    assert.equal(saved.flatMap((group) => group.items).find((entry) => entry.label === pathLabel)?.value, "");
+    await f.apply();
+    assert.equal(f.requests.at(-1)?.path, "");
+    assert.equal(f.runtime.path, null);
+    assert.equal(item.value, "");
+    assert.equal(item.validationMessage, undefined);
   } finally { f.dispose(); }
 });

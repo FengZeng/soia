@@ -58,7 +58,7 @@ pub(crate) fn format_failure_message(detail: &str) -> String {
     } else if text.contains("unsupported url") {
         "The webpage extractor does not support this URL."
     } else if text.contains("yt-dlp is not configured") {
-        "The video download tool is not configured. Select the yt-dlp executable in Settings > Video Download Tool (yt-dlp)."
+        "yt-dlp was not found. Add it to PATH or select its executable in Settings > Video Download Tool (yt-dlp)."
     } else if text.contains("yt-dlp failed to start") {
         "The video download tool could not be started. Check Video Download Tool (yt-dlp) in Settings."
     } else {
@@ -143,7 +143,7 @@ mod tests {
     fn explains_missing_and_unusable_tool_configuration() {
         assert_eq!(
             format_failure_message("yt-dlp is not configured"),
-            "The video download tool is not configured. Select the yt-dlp executable in Settings > Video Download Tool (yt-dlp).",
+            "yt-dlp was not found. Add it to PATH or select its executable in Settings > Video Download Tool (yt-dlp).",
         );
         assert!(format_failure_message("yt-dlp failed to start: No such file or directory")
             .contains("Video Download Tool (yt-dlp)"));

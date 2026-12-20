@@ -291,7 +291,7 @@ const toPersistedGroups = (groups: SettingGroup[]): StoredSettingGroup[] =>
         title: group.title,
         items: group.items.map((item) => ({
             label: item.label,
-            value: item.value,
+            value: item.label === YTDL_PATH_SETTING_LABEL ? item.value.trim() : item.value,
             ...(item.label === DELAY_SLIDER_MAX_SETTING_LABEL
                 ? { usesDefault: Number(item.value) === DEFAULT_DELAY_SLIDER_MAX }
                 : {}),
@@ -350,62 +350,46 @@ export const useGeneralSettingsSection = (isWindowsPlatform: boolean) => {
     };
 
     const buildYtdlRequest = (groups: SettingGroup[]) => ({
-        ytdlPath: findYtdlPathItem(groups)?.value.trim() ?? null,
+        ytdlPath: findYtdlPathItem(groups)?.value.trim() ?? "",
         ytdlCookiesFromBrowser: findYtdlCookiesFromBrowserItem(groups)?.value ?? null,
         ytdlMaxResolution: findYtdlMaxResolutionItem(groups)?.value ?? null,
         ytdlVideoCodec: findYtdlVideoCodecItem(groups)?.value ?? null,
     });
 
-    const applyYtdlOptions = (groups: SettingGroup[], discoverYtdlPath = false): Promise<void> => {
+    const applyYtdlOptions = (groups: SettingGroup[], refreshPath = false): Promise<void> => {
         const request = buildYtdlRequest(groups);
         const requestKey = JSON.stringify(request);
+        const ytdlPathItem = findYtdlPathItem(groups);
+        if (ytdlPathItem && !request.ytdlPath) {
+            ytdlPathItem.value = "";
+            clearYtdlPathValidation(ytdlPathItem);
+        }
         const applyRequest = async () => {
-            if (!discoverYtdlPath && requestKey === lastAppliedYtdlRequestKey) {
+            if (!refreshPath && requestKey === lastAppliedYtdlRequestKey) {
                 return;
             }
 
-            // Explicit empty/Off values clear runtime options before persistence catches up.
-            const requestedYtdlPath = discoverYtdlPath && !request.ytdlPath
-                ? undefined
-                : request.ytdlPath ?? undefined;
-            const requestedCookiesFromBrowser = request.ytdlCookiesFromBrowser ?? undefined;
+            // An explicit empty path requests discovery even if storage still has a manual path.
             const applied = await applyYtdlSettings(
-                requestedYtdlPath,
-                requestedCookiesFromBrowser,
+                request.ytdlPath,
+                request.ytdlCookiesFromBrowser ?? undefined,
                 parseMaxHeight(request.ytdlMaxResolution ?? undefined),
                 request.ytdlVideoCodec ?? undefined,
-                discoverYtdlPath,
             );
             if (applied) {
                 lastAppliedYtdlRequestKey = requestKey;
             }
 
-            // A response may normalize only the form values that produced its request.
+            // A discovered executable is a runtime choice, never a manual override.
+            if (!request.ytdlPath || !ytdlPathItem) return;
             if (JSON.stringify(buildYtdlRequest(groups)) !== requestKey) return;
-            const ytdlPathItem = findYtdlPathItem(groups);
-            if (!applied) {
-                if (requestedYtdlPath) {
-                    markYtdlPathUnavailable(ytdlPathItem);
-                }
-                return;
-            }
-
-            if (requestedYtdlPath && !applied.ytdlPath) {
+            if (!applied?.ytdlPath) {
                 markYtdlPathUnavailable(ytdlPathItem);
                 return;
             }
 
-            if (ytdlPathItem) {
-                clearYtdlPathValidation(ytdlPathItem);
-                const appliedYtdlPath = applied.ytdlPath ?? "";
-                if (ytdlPathItem.value !== appliedYtdlPath) {
-                    ytdlPathItem.value = appliedYtdlPath;
-                }
-                lastAppliedYtdlRequestKey = JSON.stringify({
-                    ...request,
-                    ytdlPath: appliedYtdlPath,
-                });
-            }
+            clearYtdlPathValidation(ytdlPathItem);
+            ytdlPathItem.value = request.ytdlPath;
         };
 
         // Keep updates ordered even when the settings panel is closed and reopened.
@@ -563,10 +547,10 @@ export const useGeneralSettingsSection = (isWindowsPlatform: boolean) => {
         }, STREAM_PROXY_APPLY_DELAY_MS);
     };
 
-    const initializeStorageBackedOptions = async (groups: SettingGroup[], discoverYtdlPath = false) => {
+    const initializeStorageBackedOptions = async (groups: SettingGroup[]) => {
         await Promise.all([
             applyLoggingOptions(groups, true),
-            applyYtdlOptions(groups, discoverYtdlPath),
+            applyYtdlOptions(groups, true),
             applyProxyOptions(groups),
             applyImageDurationOptions(groups),
             applyStreamProxyOptions(groups),
@@ -710,16 +694,13 @@ export const useGeneralSettingsSection = (isWindowsPlatform: boolean) => {
 
     const resetGeneralSettings = () => {
         settingGroups.value = cloneSettingGroups();
-        void initializeStorageBackedOptions(settingGroups.value, true);
+        void initializeStorageBackedOptions(settingGroups.value);
         applyVisualSettings(settingGroups.value);
     };
 
     const loadGeneralSettings = async (storedGroups?: StoredSettingGroup[]) => {
         const groups = mergeSettingGroups(storedGroups);
-        const hasStoredYtdlPath = storedGroups?.some((group) =>
-            group.items.some((item) => item.label === YTDL_PATH_SETTING_LABEL),
-        ) ?? false;
-        await initializeStorageBackedOptions(groups, !hasStoredYtdlPath);
+        await initializeStorageBackedOptions(groups);
         settingGroups.value = groups;
         lastWallpaperModeValue = findWallpaperModeValue(groups);
         lastMpvConfigPathValue = groups

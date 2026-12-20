@@ -9,7 +9,7 @@ use std::error::Error;
 use std::ffi::c_void;
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::Manager;
@@ -429,65 +429,6 @@ mod tests {
         assert_eq!(parse_default_playback_speed(Some("0x".to_string())), 1.0);
         assert_eq!(parse_default_playback_speed(Some("NaNx".to_string())), 1.0);
     }
-}
-
-pub(crate) fn resolve_ytdl_path(app: &tauri::AppHandle) -> Option<String> {
-    if let Some(configured_path) = ui_state_store::load_ytdl_path(app).ok().flatten() {
-        if configured_path.is_empty() {
-            return None;
-        }
-        let resolved = normalize_existing_ytdl_path(configured_path);
-        if resolved.is_none() {
-            warn!("Configured yt-dlp path is unavailable; skipping ytdl startup options");
-        }
-        return resolved;
-    }
-
-    std::env::var("SOIA_YTDL_PATH")
-        .ok()
-        .and_then(normalize_existing_ytdl_path)
-        .or_else(platform_default_ytdl_path)
-}
-
-fn normalize_existing_ytdl_path(value: String) -> Option<String> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let path = PathBuf::from(trimmed);
-    is_usable_ytdl_file(&path).then(|| trimmed.to_string())
-}
-
-fn is_usable_ytdl_file(path: &Path) -> bool {
-    if !path.is_file() {
-        return false;
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-
-        let Ok(metadata) = fs::metadata(path) else {
-            return false;
-        };
-        return metadata.permissions().mode() & 0o111 != 0;
-    }
-
-    #[cfg(not(unix))]
-    {
-        true
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn platform_default_ytdl_path() -> Option<String> {
-    let candidate = PathBuf::from("/opt/homebrew/bin/yt-dlp");
-    is_usable_ytdl_file(&candidate).then(|| candidate.to_string_lossy().to_string())
-}
-
-#[cfg(not(target_os = "macos"))]
-fn platform_default_ytdl_path() -> Option<String> {
-    None
 }
 
 fn resolve_render_target(

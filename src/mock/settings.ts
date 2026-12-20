@@ -429,7 +429,7 @@ export const defaultSettingGroups: SettingGroup[] = [
                 displayLabel: "Video Download Tool (yt-dlp)",
                 value: "",
                 type: "path",
-                placeholder: "Select the yt-dlp executable...",
+                placeholder: "Leave blank to search PATH for yt-dlp",
                 browseTitle: "Select yt-dlp executable",
             },
             {

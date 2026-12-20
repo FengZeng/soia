@@ -53,7 +53,7 @@ export const messages: Record<string, string> = {
         "留空以使用 Soia 的共享 API 密钥",
     "Create a free key from your SubSource profile":
         "请从 SubSource 个人资料创建免费密钥",
-    "Select the yt-dlp executable...": "选择 yt-dlp 可执行文件...",
+    "Leave blank to search PATH for yt-dlp": "留空时自动在系统 PATH 中查找 yt-dlp",
     "Log path unavailable": "日志路径不可用",
     "Select yt-dlp executable": "选择 yt-dlp 可执行文件",
     "Open log file folder": "打开日志文件夹",

@@ -11,10 +11,11 @@ use url::Url;
 
 pub(crate) mod downloads;
 mod error;
+mod executable;
 mod settings;
 
 pub(crate) use error::format_failure_message;
-pub(crate) use settings::{store_runtime_settings, YtdlpFormatSettings, YtdlpSettings, YtdlpVideoCodec};
+pub(crate) use settings::{apply_runtime_settings, YtdlpFormatSettings, YtdlpSettings, YtdlpVideoCodec};
 
 const YTDLP_TIMEOUT: Duration = Duration::from_secs(60);
 const YTDLP_RESOLUTION_CACHE_TTL: Duration = Duration::from_secs(5 * 60);

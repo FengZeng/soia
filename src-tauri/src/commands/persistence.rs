@@ -98,44 +98,8 @@ pub(crate) fn save_ui_state(app: tauri::AppHandle, state: UiState) -> Result<(),
     crate::store::ui_state_store::save_ui_state(&app, state)
 }
 
-fn configured_ytdl_path(configured_path: Option<String>) -> Option<String> {
-    configured_path
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .filter(|value| is_existing_ytdl_path(value))
-}
-
-fn persisted_ytdl_path(app: &tauri::AppHandle) -> Option<String> {
-    crate::store::ui_state_store::load_ytdl_path(app)
-        .ok()
-        .flatten()
-}
-
 fn persisted_ytdl_cookies_from_browser(app: &tauri::AppHandle) -> Option<String> {
     crate::store::ui_state_store::load_ytdl_cookies_from_browser(app)
-}
-
-fn default_ytdl_path() -> Option<String> {
-    let candidate = PathBuf::from("/opt/homebrew/bin/yt-dlp");
-    is_usable_ytdl_file(&candidate).then(|| candidate.to_string_lossy().to_string())
-}
-
-fn resolve_current_ytdl_path(
-    app: &tauri::AppHandle,
-    configured_path: Option<String>,
-    discover_empty_path: bool,
-) -> Option<String> {
-    match configured_path {
-        Some(value) => configured_ytdl_path(Some(value)),
-        None => {
-            if let Some(value) = persisted_ytdl_path(app)
-                .filter(|value| !discover_empty_path || !value.is_empty())
-            {
-                return configured_ytdl_path(Some(value));
-            }
-            configured_ytdl_path(std::env::var("SOIA_YTDL_PATH").ok()).or_else(default_ytdl_path)
-        }
-    }
 }
 
 fn resolve_current_ytdl_cookies_from_browser(
@@ -157,7 +121,6 @@ fn resolve_current_ytdlp_settings(
     configured_cookies_from_browser: Option<String>,
     configured_max_height: Option<u32>,
     configured_video_codec: Option<String>,
-    discover_empty_path: bool,
 ) -> crate::ytdlp::YtdlpSettings {
     let max_height = configured_max_height.unwrap_or_else(|| {
         crate::store::ui_state_store::load_ytdl_max_height(app)
@@ -166,36 +129,11 @@ fn resolve_current_ytdlp_settings(
         .map(|value| crate::ytdlp::YtdlpVideoCodec::from_setting(&value))
         .unwrap_or_else(|| crate::store::ui_state_store::load_ytdl_video_codec(app));
     crate::ytdlp::YtdlpSettings::new(
-        resolve_current_ytdl_path(app, configured_path, discover_empty_path),
+        // An explicit empty value clears the previous path before the UI state is saved.
+        configured_path.or_else(|| crate::store::ui_state_store::load_ytdl_path(app).ok().flatten()),
         resolve_current_ytdl_cookies_from_browser(app, configured_cookies_from_browser),
         crate::ytdlp::YtdlpFormatSettings { max_height, video_codec },
     )
-}
-
-fn is_existing_ytdl_path(path: &str) -> bool {
-    let path = PathBuf::from(path);
-    is_usable_ytdl_file(&path)
-}
-
-fn is_usable_ytdl_file(path: &Path) -> bool {
-    if !path.is_file() {
-        return false;
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-
-        let Ok(metadata) = std::fs::metadata(path) else {
-            return false;
-        };
-        return metadata.permissions().mode() & 0o111 != 0;
-    }
-
-    #[cfg(not(unix))]
-    {
-        true
-    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -504,7 +442,6 @@ pub(crate) fn apply_ytdl_settings(
     ytdl_cookies_from_browser: Option<String>,
     ytdl_max_height: Option<u32>,
     ytdl_video_codec: Option<String>,
-    discover_ytdl_path: Option<bool>,
 ) -> Result<YtdlSettingsState, String> {
     let settings = resolve_current_ytdlp_settings(
         &app,
@@ -512,10 +449,9 @@ pub(crate) fn apply_ytdl_settings(
         ytdl_cookies_from_browser,
         ytdl_max_height,
         ytdl_video_codec,
-        discover_ytdl_path.unwrap_or(false),
     );
 
-    crate::ytdlp::store_runtime_settings(settings.clone());
+    let settings = crate::ytdlp::apply_runtime_settings(settings);
 
     Ok(YtdlSettingsState {
         ytdl_path: settings.binary.path,

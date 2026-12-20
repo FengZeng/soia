@@ -87,6 +87,11 @@ impl YtdlpSettings {
             format,
         }
     }
+
+    fn with_resolved_binary(mut self) -> Self {
+        self.binary.path = super::executable::resolve(self.binary.path.as_deref());
+        self
+    }
 }
 
 impl Default for YtdlpFormatSettings {
@@ -215,24 +220,26 @@ fn load_runtime_settings() -> Option<YtdlpSettings> {
         .and_then(|guard| guard.clone())
 }
 
-pub(crate) fn store_runtime_settings(settings: YtdlpSettings) {
+pub(crate) fn apply_runtime_settings(settings: YtdlpSettings) -> YtdlpSettings {
+    // Cache the user's choice, so auto mode can pick up a later install or PATH change.
     if let Ok(mut guard) = runtime_ytdlp_settings().lock() {
-        *guard = Some(settings);
+        *guard = Some(settings.clone());
     }
+    settings.with_resolved_binary()
 }
 
 pub(crate) fn resolve(app: &AppHandle) -> YtdlpSettings {
     load_runtime_settings().unwrap_or_else(|| {
         let max_height = crate::store::ui_state_store::load_ytdl_max_height(app);
         YtdlpSettings::new(
-            crate::app_bootstrap::resolve_ytdl_path(app),
+            crate::store::ui_state_store::load_ytdl_path(app).ok().flatten(),
             crate::store::ui_state_store::load_ytdl_cookies_from_browser(app),
             YtdlpFormatSettings {
                 max_height,
                 video_codec: crate::store::ui_state_store::load_ytdl_video_codec(app),
             },
         )
-    })
+    }).with_resolved_binary()
 }
 
 #[cfg(test)]

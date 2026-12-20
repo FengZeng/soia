@@ -457,8 +457,7 @@ pub fn load_setting_value(app: &tauri::AppHandle, label: &str) -> Result<Option<
 }
 
 pub(crate) fn load_ytdl_path(app: &tauri::AppHandle) -> Result<Option<String>, String> {
-    // An absent setting allows discovery; an explicitly empty path disables the tool.
-    load_stored_setting_value(app, "SOIA_YTDL_PATH")
+    load_setting_value(app, "SOIA_YTDL_PATH")
 }
 
 #[cfg(desktop)]
