@@ -135,7 +135,7 @@ impl<'a> CastAutoplay<'a> {
             navigation::is_auto_play_enabled(app)
         })?;
         if let Some(history) = history.filter(|_| snapshot.phase == CastPhaseDto::Stopped) {
-            log::info!("casting: DLNA {}", history.describe(
+            log::info!("DLNA {}", history.describe(
                 sample, sampled_at, delivery(), evidence, plan.advance_generation.is_some(),
             ));
         }

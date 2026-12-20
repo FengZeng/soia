@@ -284,7 +284,7 @@ impl CastingService {
         let replaced_session = self.begin_session(session_id.clone(), device.clone(), adapter.clone());
         if let Some(replaced_session) = replaced_session {
             if let Err(error) = Self::release_active_session(replaced_session, SessionCleanup::Disconnect).await {
-                log::debug!("casting: replaced session cleanup failed: {}", error.message);
+                log::debug!("Replaced session cleanup failed: {}", error.message);
             }
         }
 
@@ -436,7 +436,7 @@ impl CastingService {
         };
         if let Some(active) = active {
             if let Err(error) = Self::release_active_session(active, SessionCleanup::Disconnect).await {
-                log::debug!("casting: receiver cleanup after status failures failed: {}", error.message);
+                log::debug!("Receiver cleanup after status failures failed: {}", error.message);
             }
         }
         Some(self.current_snapshot())

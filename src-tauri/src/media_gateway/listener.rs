@@ -43,20 +43,20 @@ pub(crate) fn start_loopback_listener(app_handle: AppHandle) -> Result<(), Strin
             {
                 Ok(runtime) => runtime,
                 Err(error) => {
-                    warn!("media gateway: failed to create async runtime: {error}");
+                    warn!("failed to create async runtime: {error}");
                     return;
                 }
             };
             runtime.block_on(async move {
                 match TcpListener::from_std(listener) {
                     Ok(listener) => serve_loopback(listener, app_handle).await,
-                    Err(error) => warn!("media gateway: failed to adopt listener: {error}"),
+                    Err(error) => warn!("failed to adopt listener: {error}"),
                 }
             });
         })
         .map_err(|error| error.to_string())?;
 
-    info!("media gateway: loopback listener on http://{addr}");
+    info!("loopback listener on http://{addr}");
     Ok(())
 }
 
@@ -83,7 +83,7 @@ pub(super) fn start_lan_listener(app_handle: AppHandle) -> Result<u16, String> {
             {
                 Ok(runtime) => runtime,
                 Err(error) => {
-                    warn!("media gateway: failed to create LAN runtime: {error}");
+                    warn!("failed to create LAN runtime: {error}");
                     return;
                 }
             };
@@ -98,13 +98,13 @@ pub(super) fn start_lan_listener(app_handle: AppHandle) -> Result<u16, String> {
                         });
                         serve_lan(listener, app_handle).await;
                     }
-                    Err(error) => warn!("media gateway: failed to adopt LAN listener: {error}"),
+                    Err(error) => warn!("failed to adopt LAN listener: {error}"),
                 }
             });
         })
         .map_err(|error| error.to_string())?;
     let _ = LAN_MEDIA_PORT.set(port);
-    info!("media gateway: LAN listener bound on port {port}");
+    info!("LAN listener bound on port {port}");
     Ok(port)
 }
 
@@ -122,14 +122,14 @@ async fn serve_loopback(listener: TcpListener, app_handle: AppHandle) {
                 tokio::spawn(async move {
                     if let Err(error) = handle_connection(stream, &app_handle).await {
                         if is_client_disconnect_error(&error) {
-                            debug!("media gateway: client disconnected: {error}");
+                            debug!("client disconnected: {error}");
                         } else {
-                            warn!("media gateway: request failed: {error}");
+                            warn!("request failed: {error}");
                         }
                     }
                 });
             }
-            Err(error) => warn!("media gateway: accept failed: {error}"),
+            Err(error) => warn!("accept failed: {error}"),
         }
     }
 }
@@ -142,14 +142,14 @@ async fn serve_lan(listener: TcpListener, app_handle: AppHandle) {
                 tokio::spawn(async move {
                     if let Err(error) = handle_lan_connection(stream, peer_addr.ip(), &app_handle).await {
                         if is_client_disconnect_error(&error) {
-                            debug!("media gateway: LAN client disconnected: {error}");
+                            debug!("LAN client disconnected: {error}");
                         } else {
-                            warn!("media gateway: LAN request failed: {error}");
+                            warn!("LAN request failed: {error}");
                         }
                     }
                 });
             }
-            Err(error) => warn!("media gateway: LAN accept failed: {error}"),
+            Err(error) => warn!("LAN accept failed: {error}"),
         }
     }
 }

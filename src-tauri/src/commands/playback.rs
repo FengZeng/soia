@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{Emitter, Manager};
 
 use crate::core::playback_loading::DownloadedPlaybackFallback;
@@ -977,7 +977,7 @@ pub(crate) async fn load_source_for_generation(
     if matches!(output, PlaybackOutputTarget::Cast { .. }) {
         if let Err(error) = crate::commands::casting::disconnect_active_cast_locked(app, state).await {
             // The cast session has already been retired even if receiver or mirror cleanup fails.
-            log::warn!("casting: error while returning to local playback: {}", error.message);
+            log::warn!(target: "soia::cast", "Error returning to local playback: {}", error.message);
         }
     }
     commit_source_load_locked(app, state, prepared, None)
@@ -990,9 +990,17 @@ pub(crate) async fn prepare_source_load(
     generation: u64,
     publish_preparation: bool,
 ) -> Result<Option<PreparedSourceLoad>, String> {
-    state.playback_load_coordinator.run_until_current(generation,
+    let started = Instant::now();
+    let result = state.playback_load_coordinator.run_until_current(generation,
         prepare_source_load_inner(app, state, payload, generation, publish_preparation),
-    ).await.unwrap_or(Ok(None))
+    ).await.unwrap_or(Ok(None));
+    let elapsed_ms = started.elapsed().as_millis();
+    match &result {
+        Ok(Some(_)) => log::info!("Source prepared generation={generation} elapsed_ms={elapsed_ms}"),
+        Ok(None) => log::debug!("Source superseded generation={generation} elapsed_ms={elapsed_ms}"),
+        Err(_) => log::warn!("Source preparation failed generation={generation} elapsed_ms={elapsed_ms}"),
+    }
+    result
 }
 
 async fn prepare_source_load_inner(
@@ -1745,7 +1753,7 @@ fn parse_m3u_playlist(content: &str, base: &PlaylistBase<'_>) -> ParsedPlaylistF
         }
 
         let Some(path) = resolve_playlist_entry_path(base, trimmed) else {
-            log::debug!("playlist parse: line {} unresolved entry", index + 1);
+            log::debug!(target: "soia::playlist", "Unresolved entry on line {}", index + 1);
             continue;
         };
         let title = pending_title.take();
@@ -1768,7 +1776,7 @@ fn parse_playlist_source_inner(
     if let Ok(url) = url::Url::parse(trimmed) {
         if matches!(url.scheme(), "http" | "https") {
             let origin = url.origin().ascii_serialization();
-            log::info!("playlist parse: start origin={origin}");
+            log::debug!(target: "soia::playlist", "Parsing origin={origin}");
             let client = crate::network::proxy::configure_blocking_client_builder(
                 app,
                 reqwest::blocking::Client::builder().timeout(Duration::from_secs(20)),
@@ -1778,13 +1786,14 @@ fn parse_playlist_source_inner(
             let response = client.get(url.clone()).send().map_err(|e| e.to_string())?;
             let status = response.status();
             if !status.is_success() {
-                log::warn!("playlist parse: fetch failed origin={origin} status={status}");
+                log::warn!(target: "soia::playlist", "Fetch failed origin={origin} status={status}");
                 return Err(format!("Playlist request failed: {}", status));
             }
             let content = response.text().map_err(|e| e.to_string())?;
             let parsed = parse_m3u_playlist(&content, &PlaylistBase::Remote(url));
             log::info!(
-                "playlist parse: done origin={origin} bytes={} entries={} has_hls_tags={}",
+                target: "soia::playlist",
+        "Parsed origin={origin} bytes={} entries={} has_hls_tags={}",
                 content.len(),
                 parsed.entries.len(),
                 parsed.metadata.has_hls_tags
@@ -1794,16 +1803,17 @@ fn parse_playlist_source_inner(
     }
 
     let input_path = PathBuf::from(trimmed);
-    log::info!("playlist parse: start source=local");
+    log::debug!(target: "soia::playlist", "Parsing source=local");
     if !input_path.is_file() {
-        log::warn!("playlist parse: local file not found");
+        log::warn!(target: "soia::playlist", "Local file not found");
         return Err("Playlist file not found".to_string());
     }
     let content = std::fs::read_to_string(&input_path).map_err(|e| e.to_string())?;
     let base_dir = input_path.parent().unwrap_or_else(|| Path::new(""));
     let parsed = parse_m3u_playlist(&content, &PlaylistBase::Local(base_dir));
     log::info!(
-        "playlist parse: done source=local bytes={} entries={} has_hls_tags={}",
+        target: "soia::playlist",
+        "Parsed source=local bytes={} entries={} has_hls_tags={}",
         content.len(),
         parsed.entries.len(),
         parsed.metadata.has_hls_tags

@@ -142,7 +142,7 @@ async fn handle_websocket(
                 let message = match message {
                     Ok(message) => message,
                     Err(error) => {
-                        warn!("remote control: websocket receive failed: {error}");
+                        warn!("Websocket receive failed: {error}");
                         return;
                     }
                 };
@@ -371,7 +371,7 @@ async fn handle_websocket_text(
                 );
                 if is_seek {
                     if let Err(error) = state.app_handle.emit("remote-seek-started", ()) {
-                        warn!("remote control: failed to emit seek start: {error}");
+                        warn!("Failed to emit seek start: {error}");
                     }
                 }
                 match app_state.playback_service.execute(&state.app_handle, &app_state, envelope).await {
@@ -379,7 +379,7 @@ async fn handle_websocket_text(
                     Err(error) => {
                         if is_seek {
                             if let Err(emit_error) = state.app_handle.emit("remote-seek-failed", ()) {
-                                warn!("remote control: failed to emit seek failure: {emit_error}");
+                                warn!("Failed to emit seek failure: {emit_error}");
                             }
                         }
                         WebSocketServerMessage::Error { id, error }

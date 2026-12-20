@@ -1,6 +1,6 @@
 use super::ffi::{soia_utils_register_stream_protocol, SoiaStreamCbInfo, SoiaUtils};
 use crate::media_gateway::{send_blocking_http_request, HttpSourceOptions, HttpUpstream};
-use log::{info, warn};
+use log::{debug, info, warn};
 use reqwest::blocking::{Client, Response};
 use reqwest::header::{HeaderMap, CONTENT_LENGTH, CONTENT_RANGE};
 use reqwest::{Method, StatusCode};
@@ -132,7 +132,7 @@ fn register_protocol(
             "Failed to register {protocol} stream callback: {code}"
         )),
         Some(_) => {
-            info!("https stream: registered Rust mpv stream callback protocol={protocol}");
+            debug!("Registered HTTPS callback protocol={protocol}");
             Ok(())
         }
         None => {
@@ -184,7 +184,7 @@ impl HttpsStream {
     }
 
     fn open_with_client(client: Client, source: Arc<HttpsCallbackSource>) -> Self {
-        info!("https stream: Rust open callback origin={}", source.log_origin);
+        info!("Opening HTTPS stream origin={}", source.log_origin);
         let size = send_blocking_http_request(
             &client,
             Method::HEAD,
@@ -230,8 +230,8 @@ impl HttpsStream {
         let status = response.status();
         if status == StatusCode::PARTIAL_CONTENT {
             self.size = self.size.or_else(|| content_range_size(response.headers()));
-            info!(
-                "https stream: opened Rust response origin={} position={} status={} size={:?}",
+            debug!(
+                "Opened HTTPS response origin={} position={} status={} size={:?}",
                 self.source.log_origin, self.position, status, self.size
             );
             self.response = Some(response);
@@ -239,8 +239,8 @@ impl HttpsStream {
         }
         if status == StatusCode::OK && self.position == 0 {
             self.size = self.size.or_else(|| content_length(response.headers()));
-            info!(
-                "https stream: opened Rust response origin={} position={} status={} size={:?}",
+            debug!(
+                "Opened HTTPS response origin={} position={} status={} size={:?}",
                 self.source.log_origin, self.position, status, self.size
             );
             self.response = Some(response);
@@ -265,7 +265,7 @@ impl HttpsStream {
             return MPV_ERROR_GENERIC;
         }
         if let Err(error) = self.ensure_response() {
-            warn!("https stream: read setup failed for {}: {}", self.source.log_origin, error);
+            warn!("Read setup failed for {}: {}", self.source.log_origin, error);
             return MPV_ERROR_GENERIC;
         }
 
@@ -285,8 +285,8 @@ impl HttpsStream {
         match read_result {
             Ok(bytes_read) => {
                 if !self.logged_first_read {
-                    info!(
-                        "https stream: Rust read active origin={} bytes={} position={}",
+                    debug!(
+                        "Read origin={} bytes={} position={}",
                         self.source.log_origin, bytes_read, self.position
                     );
                     self.logged_first_read = true;
@@ -295,7 +295,7 @@ impl HttpsStream {
                 bytes_read as i64
             }
             Err(error) => {
-                warn!("https stream: read failed for {}: {:?}", self.source.log_origin, error.kind());
+                warn!("Read failed for {}: {:?}", self.source.log_origin, error.kind());
                 MPV_ERROR_GENERIC
             }
         }
@@ -308,7 +308,7 @@ impl HttpsStream {
         if self.canceled.load(Ordering::Acquire) {
             return MPV_ERROR_GENERIC;
         }
-        info!("https stream: Rust seek origin={} offset={}", self.source.log_origin, offset);
+        debug!("Seek origin={} offset={}", self.source.log_origin, offset);
         self.position = offset as u64;
         self.response = None;
         offset
@@ -331,7 +331,7 @@ unsafe extern "C" fn https_stream_open_ro(
     let stream = match HttpsStream::open(&registry.app_handle, source) {
         Ok(stream) => stream,
         Err(error) => {
-            warn!("https stream: open failed: {}", error);
+            warn!("Open failed: {}", error);
             return MPV_ERROR_LOADING_FAILED;
         }
     };

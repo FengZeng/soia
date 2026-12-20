@@ -4,6 +4,7 @@ use super::ffi::{
     mpv_node, mpv_observe_property, mpv_wait_event, MpvEventEndFile, MpvEventProperty, MpvEventStartFile,
 };
 use super::hdr_output::HdrOutputController;
+use super::logging::FileTiming;
 use super::series_match::SeriesMatcher;
 use crate::media_gateway::{PlaybackEntries, PlaybackEntryEnd};
 use crate::AppState;
@@ -31,27 +32,23 @@ use keepawake::{Builder, KeepAwake};
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 pub struct WakeLockManager {
     lock: Option<KeepAwake>,
-    is_active: bool,
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 impl WakeLockManager {
     pub fn new() -> Self {
-        Self {
-            lock: None,
-            is_active: false,
-        }
+        Self { lock: None }
     }
 
     pub fn update(&mut self, should_keep_awake: bool) {
-        if should_keep_awake && !self.is_active {
-            self.enable();
-        } else if !should_keep_awake && self.is_active {
-            self.disable();
+        if self.lock.is_some() == should_keep_awake {
+            return;
         }
-    }
-
-    fn enable(&mut self) {
+        if !should_keep_awake {
+            self.lock = None;
+            info!(target: "soia::power", "Wake lock disabled");
+            return;
+        }
         match Builder::default()
             .display(true)
             .idle(false)
@@ -59,31 +56,17 @@ impl WakeLockManager {
         {
             Ok(lock) => {
                 self.lock = Some(lock);
-                self.is_active = true;
-                #[cfg(debug_assertions)]
-                info!("[WakeLock] enabled");
+                info!(target: "soia::power", "Wake lock enabled");
             }
-            Err(e) => {
-                self.lock = None;
-                self.is_active = false;
-                warn!("MPV Event Loop: failed to acquire wakelock: {}", e);
-            }
+            Err(e) => warn!(target: "soia::power", "Failed to acquire wake lock: {e}"),
         }
-    }
-
-    fn disable(&mut self) {
-        self.lock.take(); // drop 自动释放
-        self.is_active = false;
-
-        #[cfg(debug_assertions)]
-        info!("[WakeLock] disabled");
     }
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 impl Drop for WakeLockManager {
     fn drop(&mut self) {
-        self.disable();
+        self.update(false);
     }
 }
 
@@ -213,7 +196,7 @@ fn is_hdr_transfer(transfer: &str) -> bool {
 
 fn emit_event<T: Serialize + Clone>(app_handle: &AppHandle, name: &str, payload: T) -> bool {
     if let Err(e) = app_handle.emit(name, payload) {
-        error!("MPV Event Loop: Failed to emit {}: {:?}", name, e);
+        error!("Failed to emit {name}: {e:?}");
         false
     } else {
         true
@@ -483,7 +466,7 @@ fn emit_end_file_and_progress(
     last_video_bitrate: &mut f64,
 ) {
     if let Err(error) = crate::flush_pending_play_history_entry(app_handle) {
-        warn!("MPV Event Loop: failed to flush pending play history on end-file: {error}");
+        warn!("Failed to save play history at file end: {error}");
     }
     let reason_label = end_file_reason_label(reason);
     let ended_time_pos = if reason == 0 {
@@ -496,11 +479,14 @@ fn emit_end_file_and_progress(
     } else {
         0.0
     };
-    #[cfg(debug_assertions)]
-    info!(
-        "MPV Event Loop: End of file reached. reason={} ({})",
-        reason, reason_label
-    );
+    match reason {
+        0 => info!("Playback finished"),
+        2 => info!("Playback stopped"),
+        3 => debug!("Player quit"),
+        4 => debug!("Playback ended with an error"),
+        5 => debug!("Playback redirected"),
+        _ => info!("Playback ended reason={reason}"),
+    }
     emit_event(
         app_handle,
         "mpv-end-file",
@@ -511,7 +497,7 @@ fn emit_end_file_and_progress(
     *last_time_pos = ended_time_pos;
     *last_buffered_pos = ended_time_pos;
     *last_video_bitrate = 0.0;
-    trace!("MPV time-pos updated: {}", ended_time_pos);
+    trace!("Playback position={ended_time_pos:.3}s");
     emit_progress(
         app_handle,
         ended_time_pos,
@@ -556,10 +542,7 @@ fn set_render_target_visible(app_handle: &AppHandle, visible: bool) {
     let app_state: tauri::State<'_, AppState> = app_handle.state::<AppState>();
     match app_state.mpv_player.lock() {
         Ok(mpv_guard) => mpv_guard.set_render_target_visible(visible),
-        Err(err) => warn!(
-            "MPV Event Loop: failed to lock MPV player for render target visibility: {}",
-            err
-        ),
+        Err(err) => warn!("Failed to lock player for render target visibility: {err}"),
     };
 }
 
@@ -592,7 +575,8 @@ fn observe_property(client: *mut c_void, id: u64, name: &str, format: mpv_format
     let c_name = CString::new(name).expect("Property name contains null byte");
     let result = unsafe { mpv_observe_property(client, id, c_name.as_ptr(), format) };
     if result < 0 {
-        warn!("MPV: observe_property {} failed with {}", name, result);
+        let target = if name.starts_with("audio-") || name == "current-ao" { "soia::audio" } else { module_path!() };
+        warn!(target: target, "Failed to observe {name} (mpv error {result})");
     }
 }
 
@@ -608,9 +592,13 @@ unsafe fn read_string_property(client: *mut c_void, name: &str) -> Option<String
 }
 
 unsafe fn read_eof_reached(client: *mut c_void) -> Option<bool> {
+    read_flag(client, c"eof-reached")
+}
+
+unsafe fn read_flag(client: *mut c_void, name: &CStr) -> Option<bool> {
     let mut flag: c_int = 0;
     let result = mpv_get_property(
-        client, c"eof-reached".as_ptr(), mpv_format::MPV_FORMAT_FLAG,
+        client, name.as_ptr(), mpv_format::MPV_FORMAT_FLAG,
         (&mut flag as *mut c_int).cast(),
     );
     (result >= 0).then_some(flag != 0)
@@ -659,8 +647,8 @@ unsafe fn apply_audio_route(
         let result = run_client_command(client, &args);
         if result < 0 {
             warn!(
-                "audio output: {context} command {:?} failed with mpv error {}",
-                args, result
+                target: "soia::audio",
+                "Failed to set {} during {context} (mpv error {result})", args[1]
             );
         }
     }
@@ -670,7 +658,7 @@ pub(super) unsafe fn set_track_id(client: *mut c_void, kind: crate::store::track
     let value = if id == 0 { "no".to_string() } else { id.to_string() };
     let result = run_client_command(client, &["set", kind.property(), &value]);
     if result < 0 {
-        warn!("failed to restore {}={value}: mpv error {result}", kind.property());
+        warn!("Failed to restore {}={value} (mpv error {result})", kind.property());
     }
     result >= 0
 }
@@ -708,11 +696,11 @@ pub(super) unsafe fn restore_track_preferences(app: &AppHandle, client: *mut c_v
 #[cfg(target_os = "linux")]
 fn sync_render_target_after_file_loaded(app_handle: &AppHandle) {
     let Some(window) = app_handle.get_webview_window("main") else {
-        warn!("MPV Event Loop: failed to resolve main window for render target sync");
+        warn!("Main window unavailable for render target sync");
         return;
     };
     if let Err(error) = crate::app_bootstrap::sync_mpv_render_target_to_window(&window) {
-        warn!("MPV Event Loop: failed to sync render target after file load: {error}");
+        warn!("Failed to sync render target after file load: {error}");
     }
 }
 
@@ -800,14 +788,14 @@ pub(super) fn mpv_event_loop(
         let mpv_player_guard = match app_state.mpv_player.lock() {
             Ok(guard) => guard,
             Err(err) => {
-                error!("Failed to lock MPV player mutex: {}", err);
+                error!("Failed to lock player: {err}");
                 return;
             }
         };
         event_client = match mpv_player_guard.create_client("event_loop_client") {
             Ok(ptr) => ptr,
             Err(e) => {
-                error!("Failed to create MPV event client: {}", e);
+                error!("Failed to create event client: {e}");
                 return;
             }
         };
@@ -852,6 +840,8 @@ pub(super) fn mpv_event_loop(
     let mut seek_speed_refresh_active = false;
     let mut next_seek_speed_refresh_at: Option<Instant> = None;
     let mut notify_start: bool = false;
+    let mut file_timing = FileTiming::Idle;
+    let mut monitor_log_file = true;
     let mut width: i64 = 0;
     let mut height: i64 = 0;
     let mut last_emit_width: i64 = 0;
@@ -1009,7 +999,7 @@ pub(super) fn mpv_event_loop(
             mpv_format::MPV_FORMAT_STRING,
         );
 
-        debug!("MPV Event Loop: Started observing properties.");
+        debug!("Observing player properties");
 
         loop {
             if stop_flag.load(Ordering::Relaxed) {
@@ -1017,7 +1007,11 @@ pub(super) fn mpv_event_loop(
             }
             external_tracks.pump(&app_handle, event_client, &loaded_playback);
             let event = mpv_wait_event(event_client, 0.1);
-            if pending_audio_reload_at.is_some_and(|deadline| Instant::now() >= deadline) {
+            let event_at = Instant::now();
+            if monitor_log_file {
+                monitor_log_file = crate::logging::check_file_writer(&app_handle);
+            }
+            if pending_audio_reload_at.is_some_and(|deadline| event_at >= deadline) {
                 pending_audio_reload_at = None;
                 if audio_output_unavailable(current_audio_ao.as_deref()) {
                     let settings = app_handle.state::<AppState>().audio_output.settings();
@@ -1030,12 +1024,9 @@ pub(super) fn mpv_event_loop(
                     apply_audio_route(event_client, &signature, "device recovery");
                     let result = run_client_command(event_client, &["ao-reload"]);
                     if result < 0 {
-                        warn!(
-                            "audio output: debounced ao-reload failed with mpv error {}",
-                            result
-                        );
+                        warn!(target: "soia::audio", "Failed to reload output (mpv error {result})");
                     } else {
-                        info!("audio output: retrying null output after device-list change");
+                        info!(target: "soia::audio", "Retrying output after device list change");
                     }
                 }
             }
@@ -1062,9 +1053,9 @@ pub(super) fn mpv_event_loop(
                     external_tracks.complete(&app_handle, event_client, (*event).reply_usrdata, (*event).error, &loaded_playback);
                 }
                 mpv_event_id::MPV_EVENT_START_FILE => {
+                    file_timing = FileTiming::Opening(event_at);
                     external_tracks.cancel_all(event_client);
-                    #[cfg(debug_assertions)]
-                    debug!("MPV Event Loop: MPV_EVENT_START_FILE received.");
+                    debug!("Opening file");
                     set_render_target_visible(&app_handle, true);
                     playback_entries.start((*event).data.cast::<MpvEventStartFile>().as_ref()
                         .map(|start| start.playlist_entry_id));
@@ -1123,11 +1114,16 @@ pub(super) fn mpv_event_loop(
                     }
                 }
                 mpv_event_id::MPV_EVENT_FILE_LOADED => {
+                    let elapsed = file_timing.loaded(event_at);
+                    let playback = starting_playback.as_ref().or(redirected_playback.as_ref());
+                    if let (Some(elapsed_ms), Some((generation, _))) = (elapsed, playback) {
+                        info!("File loaded generation={generation} elapsed_ms={elapsed_ms}");
+                    } else {
+                        info!("File loaded");
+                    }
                     is_rendering.store(true, Ordering::Relaxed);
                     #[cfg(target_os = "linux")]
                     sync_render_target_after_file_loaded(&app_handle);
-                    #[cfg(debug_assertions)]
-                    info!("MPV Event Loop: MPV_EVENT_FILE_LOADED received.");
                     notify_start = true;
                     width = 0;
                     height = 0;
@@ -1183,12 +1179,10 @@ pub(super) fn mpv_event_loop(
                     }
                 }
                 mpv_event_id::MPV_EVENT_PLAYBACK_RESTART => {
-                    #[cfg(debug_assertions)]
-                    debug!("MPV Event Loop: MPV_EVENT_PLAYBACK_RESTART received.");
-
+                    let ready_ms = file_timing.ready(event_at);
                     seek_speed_refresh_active = false;
                     next_seek_speed_refresh_at = None;
-                    if let Some(eof) = playback_entries.restart(Instant::now(), || read_eof_reached(event_client)) {
+                    if let Some(eof) = playback_entries.restart(event_at, || read_eof_reached(event_client)) {
                         eof_reached.store(eof, Ordering::SeqCst);
                         if !eof {
                             end_file_emitted_for_current_item = false;
@@ -1201,12 +1195,26 @@ pub(super) fn mpv_event_loop(
                     is_playing.store(file_is_playing, Ordering::Relaxed);
                     let notify_file_loaded = notify_start;
                     notify_start = false;
+                    let ready = ready_ms.map(|elapsed_ms| {
+                        let paused = read_flag(event_client, c"pause").unwrap_or(last_is_paused);
+                        (elapsed_ms, paused)
+                    });
                     let state: tauri::State<'_, AppState> = app_handle.state();
                     notify_current_playback(
                         &state.playback_load_coordinator,
                         loaded_playback.as_ref().or(redirected_playback.as_ref()),
                         |identity| {
                             if notify_file_loaded {
+                                if let Some((elapsed_ms, paused)) = ready {
+                                    if let Some(id) = identity.as_ref() {
+                                        info!(
+                                            "Playback ready generation={} elapsed_ms={elapsed_ms} paused={paused}",
+                                            id.generation
+                                        );
+                                    } else {
+                                        info!("Playback ready elapsed_ms={elapsed_ms} paused={paused}");
+                                    }
+                                }
                                 emit_event(&app_handle, "file_loaded", identity.clone());
                             }
                             emit_event(&app_handle, "mpv-playback-restart", identity);
@@ -1236,8 +1244,6 @@ pub(super) fn mpv_event_loop(
                 }
                 mpv_event_id::MPV_EVENT_SEEK => {
                     playback_entries.seek();
-                    #[cfg(debug_assertions)]
-                    debug!("MPV Event Loop: MPV_EVENT_SEEK received.");
                     last_download_speed_bps = 0.0;
                     seek_speed_refresh_active = true;
                     next_seek_speed_refresh_at =
@@ -1258,13 +1264,9 @@ pub(super) fn mpv_event_loop(
                 mpv_event_id::MPV_EVENT_SHUTDOWN => {
                     crate::media_gateway::stop_playback_sources();
                     if let Err(error) = crate::flush_pending_play_history_entry(&app_handle) {
-                        warn!(
-                            "MPV Event Loop: failed to flush pending play history on shutdown: {error}"
-                        );
+                        warn!("Failed to save play history on shutdown: {error}");
                     }
                     wake_lock_manager.update(false);
-                    #[cfg(debug_assertions)]
-                    debug!("MPV Event Loop: MPV_EVENT_SHUTDOWN received. Exiting.");
                     break;
                 }
                 mpv_event_id::MPV_EVENT_PROPERTY_CHANGE => {
@@ -1331,8 +1333,6 @@ pub(super) fn mpv_event_loop(
                                             last_demuxer_cache_time,
                                         );
                                     }
-                                    // #[cfg(debug_assertions)]
-                                    // trace!("MPV time-pos updated: {}", last_time_pos);
                                 }
                             }
                             DURATION_ID => {
@@ -1370,9 +1370,7 @@ pub(super) fn mpv_event_loop(
                                         if let Err(error) =
                                             crate::flush_pending_play_history_entry(&app_handle)
                                         {
-                                            warn!(
-                                                "MPV Event Loop: failed to flush pending play history on pause: {error}"
-                                            );
+                                            warn!("Failed to save play history on pause: {error}");
                                         }
                                     }
                                     wake_lock_manager.update(
@@ -1408,7 +1406,7 @@ pub(super) fn mpv_event_loop(
                                     );
                                     if title_ptr.is_null() {
                                         #[cfg(debug_assertions)]
-                                        debug!("mpv media title: <null>");
+                                        debug!("Media title unavailable");
                                     } else {
                                         let c_str = CStr::from_ptr(title_ptr);
                                         let title = c_str.to_string_lossy().into_owned();
@@ -1434,7 +1432,6 @@ pub(super) fn mpv_event_loop(
                                             );
                                             snapshot_title = Some(Some(title));
                                         }
-                                        // println!("mpv media title: {}", title);
                                         mpv_free(title_ptr as *mut c_void);
                                     }
                                 }
@@ -1452,7 +1449,7 @@ pub(super) fn mpv_event_loop(
                                     );
                                     if hwdec_ptr.is_null() {
                                         #[cfg(debug_assertions)]
-                                        debug!("mpv hwdec-current: <null>");
+                                        debug!("Hardware decoder unavailable");
                                     } else {
                                         let c_str = CStr::from_ptr(hwdec_ptr);
                                         let hwdec = c_str.to_string_lossy().trim().to_string();
@@ -1479,15 +1476,14 @@ pub(super) fn mpv_event_loop(
                                         );
                                     }
                                     if eof_reached_value {
+                                        file_timing = FileTiming::Idle;
                                         eof_reached.store(true, Ordering::SeqCst);
                                         is_playing.store(false, Ordering::Relaxed);
                                         last_is_buffering = false;
                                         last_download_speed_bps = 0.0;
                                         if !end_file_emitted_for_current_item {
                                             #[cfg(debug_assertions)]
-                                            debug!(
-                                                "MPV Event Loop: eof-reached=true received; synthesizing EOF event."
-                                            );
+                                            debug!("Synthesizing end event from eof-reached");
                                             emit_end_file_and_progress(
                                                 &app_handle,
                                                 0,
@@ -1762,23 +1758,6 @@ pub(super) fn mpv_event_loop(
                                 {
                                     let node = value_ptr as *mut mpv_node;
                                     let json_track_list = parse_node(node);
-                                    #[cfg(debug_assertions)]
-                                    {
-                                        if log::log_enabled!(log::Level::Trace) {
-                                            let pretty_track_list =
-                                                serde_json::to_string_pretty(&json_track_list)
-                                                    .unwrap_or_else(|err| {
-                                                        format!(
-                                                            "<failed to format TRACK_ID payload as pretty JSON: {}>",
-                                                            err
-                                                        )
-                                                    });
-                                            trace!(
-                                                "MPV Event Loop: TRACK_ID update payload:\n{}",
-                                                pretty_track_list
-                                            );
-                                        }
-                                    }
                                     let mut tracks = Vec::new();
                                     if let Some(list) = json_track_list.as_array() {
                                         for item in list {
@@ -1844,6 +1823,10 @@ pub(super) fn mpv_event_loop(
                                             .find(|t| t.track_type == "audio" && t.selected)
                                             .map(|t| t.id)
                                             .unwrap_or(0);
+                                        trace!(
+                                            "Tracks updated count={} aid={last_selected_aid} sid={last_selected_sid}",
+                                            tracks.len()
+                                        );
                                         let snapshot_tracks: Vec<_> = tracks
                                             .iter()
                                             .map(crate::protocol::MediaTrackDto::from)
@@ -1949,6 +1932,7 @@ pub(super) fn mpv_event_loop(
                     }
                 }
                 mpv_event_id::MPV_EVENT_END_FILE => {
+                    file_timing = FileTiming::Idle;
                     external_tracks.cancel_all(event_client);
                     is_current_file_loaded = false;
                     is_playing.store(false, Ordering::Relaxed);
@@ -1989,7 +1973,7 @@ pub(super) fn mpv_event_loop(
                         // Read before taking the coordinator's current-generation guard.
                         let resolution_error = state.playback_load_coordinator.resolution_error(*generation);
                         let _ = state.playback_load_coordinator.execute_if_current(*generation, || {
-                            warn!("MPV playback failed: generation={generation} error={playback_error}");
+                            warn!("Playback failed generation={generation} error={playback_error}");
                             crate::commands::playback::publish_source_load_state(
                                 &app_handle,
                                 &state,
@@ -2001,10 +1985,7 @@ pub(super) fn mpv_event_loop(
                     }
                     eof_reached.store(reason == 0, Ordering::SeqCst);
                     if reason == 0 && end_file_emitted_for_current_item {
-                        #[cfg(debug_assertions)]
-                        debug!(
-                            "MPV Event Loop: Skipping duplicate EOF end event from MPV_EVENT_END_FILE."
-                        );
+                        debug!("Skipped duplicate end event");
                     } else if !retrying_download {
                         emit_end_file_and_progress(
                             &app_handle,
@@ -2036,6 +2017,7 @@ pub(super) fn mpv_event_loop(
                     wake_lock_manager.update(false);
                 }
                 mpv_event_id::MPV_EVENT_IDLE => {
+                    file_timing = FileTiming::Idle;
                     playback_entries.idle();
                     external_tracks.cancel_all(event_client);
                     seek_speed_refresh_active = false;
@@ -2045,9 +2027,7 @@ pub(super) fn mpv_event_loop(
                     redirected_playback = None;
                     is_current_file_loaded = false;
                     if let Err(error) = crate::flush_pending_play_history_entry(&app_handle) {
-                        warn!(
-                            "MPV Event Loop: failed to flush pending play history on idle: {error}"
-                        );
+                        warn!("Failed to save play history on idle: {error}");
                     }
                     is_playing.store(false, Ordering::Relaxed);
                     is_rendering.store(false, Ordering::Relaxed);
@@ -2088,7 +2068,7 @@ pub(super) fn mpv_event_loop(
         mpv_destroy(event_client);
     }
     eof_reached.store(false, Ordering::SeqCst);
-    info!("MPV Event Loop: Thread exited cleanly.");
+    debug!("Event loop stopped");
 }
 
 #[cfg(test)]

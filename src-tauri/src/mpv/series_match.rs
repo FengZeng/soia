@@ -32,19 +32,11 @@ impl SeriesMatcher {
 
             if let Some(reference) = &self.reference_title {
                 if is_same_series(reference, new_title) {
-                    debug!(
-                        "track carry-over: series match ({:?} ~ {:?})",
-                        truncate_for_log(reference),
-                        truncate_for_log(new_title),
-                    );
+                    debug!("Track carry-over: series match");
                     self.reference_title = Some(new_title.to_string());
                     return true;
                 } else {
-                    debug!(
-                        "track carry-over: series mismatch ({:?} vs {:?})",
-                        truncate_for_log(reference),
-                        truncate_for_log(new_title),
-                    );
+                    debug!("Track carry-over: series mismatch");
                 }
             }
         }
@@ -55,13 +47,6 @@ impl SeriesMatcher {
 
         false
     }
-}
-
-fn truncate_for_log(s: &str) -> &str {
-    s.char_indices()
-        .nth(60)
-        .map(|(index, _)| &s[..index])
-        .unwrap_or(s)
 }
 
 // --- Series matching logic ---
@@ -276,11 +261,5 @@ mod tests {
     fn test_empty_titles() {
         assert!(!is_same_series("", "Something"));
         assert!(!is_same_series("Something", ""));
-    }
-
-    #[test]
-    fn test_truncate_for_log_preserves_utf8_boundaries() {
-        let title = format!("{}中文", "a".repeat(59));
-        assert_eq!(truncate_for_log(&title), format!("{}中", "a".repeat(59)));
     }
 }

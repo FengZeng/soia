@@ -1,6 +1,7 @@
 //! Async response streaming, ordered prefetch and recovery at the first unwritten byte.
 use super::request::send_http_request;
-use super::{content_type, redact_url, HttpUpstream};
+use super::{content_type, HttpUpstream};
+use crate::logging::safe_origin;
 use crate::media_gateway::metrics::DownloadSpeedRecorder;
 use crate::media_gateway::range::{
     is_identity_content_encoding, parallel_range_enabled, parallel_range_plan,
@@ -146,8 +147,8 @@ async fn stream_parallel_range_response(
     }
 
     info!(
-        "media gateway: prefetching parallel ranges url={} start={} end={} total={} chunk={} connections={}",
-        redact_url(upstream.url.as_str()),
+        "prefetching parallel ranges origin={} start={} end={} total={} chunk={} connections={}",
+        safe_origin(upstream.url.as_str()),
         start,
         plan.response_end,
         plan.total_size,
@@ -218,8 +219,8 @@ async fn recover_http_range(
     // Headers are already committed. Resume from the first unwritten byte using one request.
     // If the origin cannot serve that exact suffix, let the caller close the truncated response.
     debug!(
-        "media gateway: resuming response as a single range url={} offset={} error={range_error}",
-        redact_url(upstream.url.as_str()),
+        "resuming response as a single range origin={} offset={} error={range_error}",
+        safe_origin(upstream.url.as_str()),
         remaining.start,
     );
     let mut response = match original_response {

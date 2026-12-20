@@ -47,6 +47,7 @@ export type StoredSettingItem = {
 export type StoredSettingGroup = { title: string; items: StoredSettingItem[] };
 
 const DEV_ONLY_SETTING_LABELS = new Set<string>();
+let loggingSettingsApplyQueue: Promise<void> = Promise.resolve();
 let ytdlSettingsApplyQueue: Promise<void> = Promise.resolve();
 
 const normalizeLogLevel = (value: string): string | null => {
@@ -55,7 +56,7 @@ const normalizeLogLevel = (value: string): string | null => {
     const raw = trimmed.includes("=")
         ? trimmed.slice(trimmed.indexOf("=") + 1)
         : trimmed;
-    const normalized = raw.toLowerCase();
+    const normalized = raw.trim().toLowerCase();
     if (normalized === "error" || normalized === "err") return "Error";
     if (normalized === "warn" || normalized === "warning") return "Warn";
     if (normalized === "info" || normalized === "v" || normalized === "verbose") {
@@ -305,17 +306,15 @@ const applyVisualSettings = (groups: SettingGroup[]) => {
 
 export const useGeneralSettingsSection = (isWindowsPlatform: boolean) => {
     const settingGroups = ref<SettingGroup[]>(cloneSettingGroups());
-    const LOGGING_APPLY_DELAY_MS = 250;
     const YTDL_APPLY_DELAY_MS = 250;
     const PROXY_APPLY_DELAY_MS = 250;
     const IMAGE_DURATION_APPLY_DELAY_MS = 250;
     const STREAM_PROXY_APPLY_DELAY_MS = 250;
-    let loggingApplyTimer: number | null = null;
     let ytdlApplyTimer: number | null = null;
     let proxyApplyTimer: number | null = null;
     let imageDurationApplyTimer: number | null = null;
     let streamProxyApplyTimer: number | null = null;
-    let lastAppliedLoggingRequestKey: string | null = null;
+    let lastAppliedLogLevel: string | null = null;
     let lastAppliedYtdlRequestKey: string | null = null;
     let lastAppliedProxyRequestKey: string | null = null;
     let lastAppliedImageDurationRequestKey: string | null = null;
@@ -328,41 +327,26 @@ export const useGeneralSettingsSection = (isWindowsPlatform: boolean) => {
     const isFixedLogPathItem = (item: SettingItem): boolean =>
         item.type === "path" && item.label === LOG_PATH_SETTING_LABEL;
 
-    const buildLoggingRequestKey = (
-        logLevelItem: ReturnType<typeof findLogLevelItem>,
-    ): string =>
-        JSON.stringify({
-            logLevel: logLevelItem?.value.trim() ?? "",
-        });
-
-    const applyLoggingOptions = async (groups: SettingGroup[]) => {
+    const applyLoggingOptions = (groups: SettingGroup[], refreshPath = false) => {
         const logPathItem = findLogPathItem(groups);
         const logLevelItem = findLogLevelItem(groups);
-        const inputLogLevel = logLevelItem?.value.trim();
-        const requestedLogLevel = inputLogLevel ? inputLogLevel : undefined;
-        const requestKey = buildLoggingRequestKey(logLevelItem);
+        const requestedLevel = logLevelItem?.value.trim();
+        const applyRequest = async () => {
+            if (!refreshPath && requestedLevel === lastAppliedLogLevel) return;
+            const applied = await applyLoggingSettings(requestedLevel || undefined);
+            if (!applied) return;
+            lastAppliedLogLevel = applied.logLevel;
+            if (logLevelItem?.value.trim() !== requestedLevel) return;
 
-        if (requestKey === lastAppliedLoggingRequestKey) {
-            return;
-        }
+            if (logPathItem) logPathItem.value = applied.logPath ?? "";
+            if (logLevelItem?.options.includes(applied.logLevel)) {
+                logLevelItem.value = applied.logLevel;
+            }
+        };
 
-        const applied = await applyLoggingSettings(requestedLogLevel);
-        if (!applied) return;
-
-        const activeLogPath = applied.logPath ?? "";
-        if (logPathItem && logPathItem.value !== activeLogPath) {
-            logPathItem.value = activeLogPath;
-        }
-        if (
-            logLevelItem &&
-            applied.logLevel &&
-            logLevelItem.value !== applied.logLevel &&
-            logLevelItem.options.includes(applied.logLevel)
-        ) {
-            logLevelItem.value = applied.logLevel;
-        }
-
-        lastAppliedLoggingRequestKey = buildLoggingRequestKey(logLevelItem);
+        // A level selection must survive closing and reopening Settings immediately.
+        loggingSettingsApplyQueue = loggingSettingsApplyQueue.then(applyRequest, applyRequest);
+        return loggingSettingsApplyQueue;
     };
 
     const buildYtdlRequest = (groups: SettingGroup[]) => ({
@@ -427,16 +411,6 @@ export const useGeneralSettingsSection = (isWindowsPlatform: boolean) => {
         // Keep updates ordered even when the settings panel is closed and reopened.
         ytdlSettingsApplyQueue = ytdlSettingsApplyQueue.then(applyRequest, applyRequest);
         return ytdlSettingsApplyQueue;
-    };
-
-    const scheduleApplyLoggingOptions = () => {
-        if (loggingApplyTimer) {
-            window.clearTimeout(loggingApplyTimer);
-        }
-        loggingApplyTimer = window.setTimeout(() => {
-            void applyLoggingOptions(settingGroups.value);
-            loggingApplyTimer = null;
-        }, LOGGING_APPLY_DELAY_MS);
     };
 
     const scheduleApplyYtdlOptions = () => {
@@ -591,7 +565,7 @@ export const useGeneralSettingsSection = (isWindowsPlatform: boolean) => {
 
     const initializeStorageBackedOptions = async (groups: SettingGroup[], discoverYtdlPath = false) => {
         await Promise.all([
-            applyLoggingOptions(groups),
+            applyLoggingOptions(groups, true),
             applyYtdlOptions(groups, discoverYtdlPath),
             applyProxyOptions(groups),
             applyImageDurationOptions(groups),
@@ -725,7 +699,7 @@ export const useGeneralSettingsSection = (isWindowsPlatform: boolean) => {
 
     const applySectionSideEffects = () => {
         applyVisualSettings(settingGroups.value);
-        scheduleApplyLoggingOptions();
+        void applyLoggingOptions(settingGroups.value);
         scheduleApplyYtdlOptions();
         scheduleApplyProxyOptions();
         scheduleApplyImageDurationOptions();
@@ -756,10 +730,6 @@ export const useGeneralSettingsSection = (isWindowsPlatform: boolean) => {
     };
 
     const dispose = () => {
-        if (loggingApplyTimer) {
-            window.clearTimeout(loggingApplyTimer);
-            loggingApplyTimer = null;
-        }
         if (ytdlApplyTimer) {
             window.clearTimeout(ytdlApplyTimer);
             ytdlApplyTimer = null;

@@ -8,8 +8,7 @@ pub(super) struct LogFile {
     path: PathBuf,
     writer: Option<BufWriter<File>>,
     bytes: usize,
-    // Keep the lock across renames and until the writer has been dropped.
-    _lock: File,
+    lock: File,
 }
 
 impl LogFile {
@@ -22,13 +21,15 @@ impl LogFile {
             .open(path.with_file_name(format!(".{}.lock", name.to_string_lossy())))?;
         lock.try_lock()?;
 
-        rotate_nonempty(path)?;
-        Ok(Self {
+        let mut log = Self {
             path: path.to_owned(),
-            writer: Some(open_writer(path)?),
+            writer: None,
             bytes: 0,
-            _lock: lock,
-        })
+            lock,
+        };
+        rotate_nonempty(path)?;
+        log.writer = Some(open_writer(path)?);
+        Ok(log)
     }
 
     pub(super) fn write_line(&mut self, line: &str) -> io::Result<()> {
@@ -60,19 +61,37 @@ impl LogFile {
     }
 }
 
+impl Drop for LogFile {
+    fn drop(&mut self) {
+        // Flush and close the buffered file before another instance can rotate it.
+        // On Windows a lock released by closing the handle can linger briefly.
+        drop(self.writer.take());
+        let _ = self.lock.unlock();
+    }
+}
+
 fn file_options() -> OpenOptions {
     let mut options = OpenOptions::new();
     options.create(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
     options
 }
 
 fn open_writer(path: &Path) -> io::Result<BufWriter<File>> {
-    file_options().append(true).open(path).map(BufWriter::new)
+    let file = file_options().append(true).open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Creation mode doesn't affect an empty log left by an older version.
+        if file.metadata()?.permissions().mode() & 0o777 != 0o600 {
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    Ok(BufWriter::new(file))
 }
 
 fn log_size(path: &Path) -> io::Result<Option<u64>> {
@@ -154,6 +173,19 @@ mod tests {
         assert!(LogFile::open(&path).is_ok());
     }
 
+    #[test]
+    fn drop_flushes_and_unlocks_even_with_a_duplicate_handle() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("soia.log");
+        let mut first = LogFile::open(&path).unwrap();
+        let duplicate = first.lock.try_clone().unwrap();
+        first.write_line("last line").unwrap();
+        drop(first);
+        let _second = LogFile::open(&path).unwrap();
+        assert_eq!(fs::read_to_string(path.with_extension("prev.log")).unwrap(), "last line\n");
+        drop(duplicate);
+    }
+
     #[cfg(unix)]
     #[test]
     fn new_files_are_private() {
@@ -165,6 +197,19 @@ mod tests {
             let permissions = fs::metadata(temp.path().join(name)).unwrap().permissions();
             assert_eq!(permissions.mode() & 0o077, 0);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reused_empty_log_is_private_before_writing() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("soia.log");
+        fs::write(&path, "").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let _log = LogFile::open(&path).unwrap();
+        assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o600);
     }
 
     #[test]

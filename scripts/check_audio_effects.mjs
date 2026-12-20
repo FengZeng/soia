@@ -113,6 +113,29 @@ const fixture = ({ storage = { value: null }, deferLoad = false } = {}) => {
 };
 
 const checks = [
+  ["idle and Off never remove an absent filter, and active effects survive route rebuilds", async () => {
+    const f = fixture();
+    const operations = () => f.calls.filter(({ command }) => command === "mpv_run_command")
+      .map(({ payload }) => payload.args[1]);
+    await f.api.setSuspended(true);
+    await f.api.setSuspended(false);
+    f.api.bindAudioEffectsForMedia("/A.mp4");
+    await f.api.reapplyEffects();
+    assert.deepEqual(operations(), []);
+
+    await f.api.setPreset("music");
+    await f.advance(80);
+    await f.api.reapplyEffects();
+    assert.deepEqual(operations(), ["add", "add"]);
+    await f.api.setSuspended(true);
+    await f.api.reapplyEffects();
+    assert.deepEqual(operations(), ["add", "add", "remove"]);
+    await f.api.setSuspended(false);
+    f.api.bindAudioEffectsForMedia("/B.mp4");
+    await f.api.reapplyEffects();
+    assert.deepEqual(operations(), ["add", "add", "remove", "add", "remove"]);
+    assert.equal(f.filter(), null);
+  }],
   ["default and legacy state use Off consistently", async () => {
     const f = fixture();
     assert.ok(isRef(f.api.audioEffectsState));

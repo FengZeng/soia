@@ -119,7 +119,7 @@ where
             Some((local, result)) = scans.next() => match result {
                 Ok(()) => completed += 1,
                 Err(error) => {
-                    log::debug!("SMB NetBIOS interface scan failed on {local}: {error}");
+                    log::debug!("NetBIOS interface scan failed on {local}: {error}");
                     if first_error.is_none() {
                         first_error = Some(format!("NetBIOS on {local}: {error}"));
                     }
@@ -132,7 +132,7 @@ where
         publish(ip, name);
     }
     log::info!(
-        "SMB NetBIOS scan finished: interfaces={completed}/{interface_count}, discovered={}",
+        "NetBIOS scan finished: interfaces={completed}/{interface_count}, discovered={}",
         seen.len()
     );
     match first_error {
@@ -199,7 +199,7 @@ async fn discover_interface(
                 break;
             };
             if let Err(error) = sent {
-                log::debug!("SMB NetBIOS status query failed for {ip}: {error}");
+                log::debug!("NetBIOS status query failed for {ip}: {error}");
             }
         }
     }

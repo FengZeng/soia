@@ -1,10 +1,11 @@
 //! Keep loopback source lookup separate from receiver-bound cast routes.
 use super::backends::HttpMediaSourceBackend;
 use super::cast::{cast_media_leases, cleanup_expired_cast_media_leases};
-use super::http::{parse_http_url, redact_url};
+use super::http::parse_http_url;
 use super::registry::with_media_sources;
 use super::wire::{read_media_request, write_status};
 use super::{HttpSourceOptions, MediaSourceBackend};
+use crate::logging::safe_origin;
 use log::debug;
 use percent_encoding::percent_decode_str;
 use std::net::IpAddr;
@@ -122,9 +123,9 @@ pub(super) async fn handle_connection(mut stream: TcpStream, app_handle: &AppHan
     };
 
     debug!(
-        "media gateway: dispatch backend={} origin={}",
+        "dispatch backend={} origin={}",
         backend.label(),
-        redact_url(backend.origin())
+        safe_origin(backend.origin())
     );
     backend
         .handle(Some(app_handle), &mut stream, &method, range.as_deref())

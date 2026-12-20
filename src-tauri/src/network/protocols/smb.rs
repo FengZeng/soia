@@ -507,10 +507,10 @@ where
     }
 
     if let Err(error) = &mdns {
-        log::warn!("SMB mDNS discovery failed: {error}");
+        log::warn!("mDNS discovery failed: {error}");
     }
     if let Err(error) = &netbios {
-        log::warn!("SMB NetBIOS discovery failed: {error}");
+        log::warn!("NetBIOS discovery failed: {error}");
     }
     if let (Err(mdns), Err(netbios)) = (mdns, netbios) {
         if devices.is_empty() {
@@ -570,7 +570,7 @@ where
     F: FnMut(SmbDevice),
 {
     log::info!(
-        "SMB mDNS scan started: service={}, budget={}ms",
+        "mDNS scan started: service={}, budget={}ms",
         SMB_SERVICE_NAME,
         deadline.saturating_duration_since(Instant::now()).as_millis()
     );
@@ -596,8 +596,8 @@ where
         return Ok(Vec::new());
     };
     query?;
-    log::info!(
-        "SMB mDNS PTR query sent to {} (multicast_listener={})",
+    log::debug!(
+        "mDNS PTR query sent to {} (multicast_listener={})",
         MDNS_MULTICAST_ADDR,
         receives_multicast
     );
@@ -623,7 +623,7 @@ where
         let records = match parse_mdns_records(&buffer[..len]) {
             Ok(records) => records,
             Err(error) => {
-                log::debug!("Malformed SMB mDNS response ignored: {}", error);
+                log::debug!("Malformed mDNS response ignored: {}", error);
                 continue;
             }
         };
@@ -681,7 +681,7 @@ where
 
     let devices = finish_mdns_discovery(&cache, &emitted_instances, Instant::now(), on_device);
     log::info!(
-        "SMB mDNS scan finished: discovered={}, packets={}",
+        "mDNS scan finished: discovered={}, packets={}",
         devices.len(),
         packets
     );
@@ -689,7 +689,7 @@ where
         if devices.is_empty() {
             return Err(error);
         }
-        log::warn!("SMB mDNS discovery finished with partial results: {error}");
+        log::warn!("mDNS discovery finished with partial results: {error}");
     }
     Ok(devices)
 }
@@ -1340,7 +1340,7 @@ async fn create_mdns_socket() -> Result<(UdpSocket, bool), String> {
         Ok(socket) => return Ok((socket, true)),
         Err(error) => {
             log::debug!(
-                "Failed to bind SMB mDNS multicast listener, falling back to unicast replies: {}",
+                "Failed to bind mDNS multicast listener, falling back to unicast replies: {}",
                 error
             );
         }

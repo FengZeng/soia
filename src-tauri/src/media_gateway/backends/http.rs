@@ -2,11 +2,12 @@ mod hls;
 
 use self::hls::{playlist_base, rewrite_playlist_for_endpoint};
 use super::MediaSourceBackend;
+use crate::logging::safe_origin;
 use crate::media_gateway::cast::CastMediaEndpoint;
 use crate::media_gateway::http::client::build_client;
 use crate::media_gateway::http::request::{fetch_remote, wait_until_source_available};
 use crate::media_gateway::http::stream::{read_http_chunk, stream_response};
-use crate::media_gateway::http::{content_type, redact_url};
+use crate::media_gateway::http::content_type;
 use crate::media_gateway::metrics::DownloadSpeedRecorder;
 use crate::media_gateway::wire::{write_response, write_status};
 use crate::media_gateway::{new_download_speed_meter, DownloadSpeedMeterHandle, HttpSourceOptions, HttpUpstream};
@@ -93,7 +94,7 @@ async fn handle_http_stream_source(
     let upstream = &backend.upstream;
     let remote_url = upstream.url.as_str();
     let download_speed_recorder = DownloadSpeedRecorder::new(backend.download_speed_meter.clone());
-    debug!("media gateway: fetch {}", redact_url(remote_url));
+    debug!("fetch {}", safe_origin(remote_url));
 
     let fetched = async {
         wait_until_source_available(remote_url, backend.available_at).await;
@@ -105,8 +106,8 @@ async fn handle_http_stream_source(
         Ok(upstream) => upstream,
         Err(error) => {
             warn!(
-                "media gateway: upstream fetch failed url={} error={error}",
-                redact_url(remote_url)
+                "upstream fetch failed origin={} error={error}",
+                safe_origin(remote_url)
             );
             write_status(stream, method, 502, "Bad Gateway", b"upstream fetch failed").await?;
             return Ok(());
@@ -140,7 +141,7 @@ async fn handle_http_stream_source(
             (None, None)
         };
         warn!(
-            "media gateway: upstream rejected request host={} status={} reason={:?} proxy_configured={} range_requested={} request_headers={:?} response_content_type={:?} response_body_bytes={} response_body_summary={:?}",
+            "upstream rejected request host={} status={} reason={:?} proxy_configured={} range_requested={} request_headers={:?} response_content_type={:?} response_body_bytes={} response_body_summary={:?}",
             diagnostic_host(remote_url),
             code,
             reason,
@@ -184,7 +185,7 @@ async fn handle_http_stream_source(
         let playlist = match rewrite_playlist_for_endpoint(backend, &base, &text) {
             Ok(playlist) => playlist,
             Err(error) => {
-                warn!("media gateway: failed to register HLS child resource: {error}");
+                warn!("failed to register HLS child resource: {error}");
                 write_status(stream, method, 502, "Bad Gateway", b"HLS resource unavailable").await?;
                 return Ok(());
             }

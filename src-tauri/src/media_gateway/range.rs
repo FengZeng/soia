@@ -2,7 +2,7 @@
 use log::info;
 use reqwest::header::{HeaderMap, HeaderValue, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, ETAG};
 use reqwest::StatusCode;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use tauri::AppHandle;
 use url::Url;
 
@@ -11,7 +11,10 @@ pub(super) const PARALLEL_RANGE_CHUNK_BYTES: u64 = 2 * 1024 * 1024;
 pub(super) const PARALLEL_RANGE_CONNECTIONS: usize = 3;
 const PARALLEL_RANGE_SETTING_LABEL: &str = "NETWORK_PARALLEL_DOWNLOAD";
 
-static MEDIA_GATEWAY_PARALLEL_RANGE_ENABLED: AtomicBool = AtomicBool::new(false);
+// Before settings load, downloads stay sequential. Report the initial setting
+// once even when the loaded value is also disabled.
+const UNINITIALIZED: u8 = 2;
+static MEDIA_GATEWAY_PARALLEL_RANGE_ENABLED: AtomicU8 = AtomicU8::new(UNINITIALIZED);
 
 #[derive(Clone, Copy)]
 pub(super) struct ByteRange {
@@ -90,16 +93,19 @@ impl RangeVersion {
     }
 }
 
+fn update_parallel_range(state: &AtomicU8, enabled: bool) -> bool {
+    let value = u8::from(enabled);
+    state.swap(value, Ordering::AcqRel) != value
+}
+
 pub(crate) fn set_parallel_range_enabled(enabled: bool) {
-    MEDIA_GATEWAY_PARALLEL_RANGE_ENABLED.store(enabled, Ordering::Release);
-    info!(
-        "media gateway: parallel range download {}",
-        if enabled { "enabled" } else { "disabled" }
-    );
+    if update_parallel_range(&MEDIA_GATEWAY_PARALLEL_RANGE_ENABLED, enabled) {
+        info!("parallel range download {}", if enabled { "enabled" } else { "disabled" });
+    }
 }
 
 pub(super) fn parallel_range_enabled() -> bool {
-    MEDIA_GATEWAY_PARALLEL_RANGE_ENABLED.load(Ordering::Acquire)
+    MEDIA_GATEWAY_PARALLEL_RANGE_ENABLED.load(Ordering::Acquire) == 1
 }
 
 pub(super) fn initialize_parallel_range_setting(app_handle: &AppHandle) {
@@ -278,6 +284,17 @@ pub(super) fn is_identity_content_encoding(headers: &HeaderMap) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reports_only_initial_and_changed_parallel_range_settings() {
+        for enabled in [false, true] {
+            let state = AtomicU8::new(UNINITIALIZED);
+            assert!(update_parallel_range(&state, enabled));
+            assert!(!update_parallel_range(&state, enabled));
+            assert!(update_parallel_range(&state, !enabled));
+            assert!(!update_parallel_range(&state, !enabled));
+        }
+    }
 
     #[test]
     fn range_parser_characterizes_single_range_semantics() {

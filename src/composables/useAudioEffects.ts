@@ -167,6 +167,8 @@ let applyTimer: ReturnType<typeof setTimeout> | null = null;
 let persistTimer: ReturnType<typeof setTimeout> | null = null;
 let persistQueue = Promise.resolve();
 let applyQueue = Promise.resolve();
+// Only skip redundant removals. A rebuilt audio route still needs every reapply.
+let effectsFilterApplied = false;
 
 const buildPersistedState = () => ({
     audioEffects: {
@@ -199,12 +201,14 @@ const persistDebounced = () => {
 };
 
 const removeEffectsFilter = async () => {
+    if (!effectsFilterApplied) return;
     try {
         await invoke("mpv_run_command", {
             args: ["af", "remove", AUDIO_EFFECTS_FILTER_LABEL],
         });
+        effectsFilterApplied = false;
     } catch {
-        // The filter can be absent while idle or after an audio route rebuild.
+        // Keep retrying on the next apply if the route changed during removal.
     }
 };
 
@@ -226,6 +230,7 @@ const applyCurrentEffectsToMpv = async () => {
                 `${AUDIO_EFFECTS_FILTER_LABEL}:${filter}`,
             ],
         });
+        effectsFilterApplied = true;
     } catch {
         // Media may not be loaded yet, or the active audio route may be passthrough.
     }

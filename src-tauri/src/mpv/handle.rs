@@ -12,7 +12,7 @@ use super::ffi::{
 use super::logging::MpvLogReader;
 use super::stream_https::HttpsStreamRegistry;
 use crate::check_update::SoiaAuthToken;
-use log::{info, warn};
+use log::{debug, info, warn};
 use std::ffi::{c_void, CStr, CString};
 use std::os::raw::{c_char, c_int};
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
@@ -28,6 +28,9 @@ const WALLPAPER_MODE_SETTING_LABEL: &str = "WALLPAPER_MODE";
 const WALLPAPER_MODE_ENABLED_VALUE: &str = "Enable";
 
 const MPV_INITIAL_OPTIONS: &[(&str, &str)] = &[
+    // The selected file is already loaded. Its config=yes must not let
+    // mpv_initialize load a second mpv.conf and reopen our log with "wb".
+    ("config", "no"),
     ("log-file", ""),
     ("terminal", "no"),
     ("ytdl", "no"),
@@ -63,7 +66,7 @@ fn release_mpv_context(ctx: &AtomicPtr<c_void>, terminate: bool) {
     if ctx.is_null() {
         return;
     }
-    info!("Freeing MPV player handle...");
+    debug!("Releasing player");
     unsafe {
         if terminate {
             mpv_terminate_destroy(ctx);
@@ -79,7 +82,8 @@ fn set_initial_option(ctx: *mut c_void, name: &str, value: &str) {
     };
     let result = unsafe { mpv_set_option_string(ctx, c_name.as_ptr(), c_value.as_ptr()) };
     if result < 0 {
-        warn!("Failed to set initial mpv option {name}: {result}");
+        let target = if name.starts_with("audio-") { "soia::audio" } else { module_path!() };
+        warn!(target: target, "Failed to set {name} (mpv error {result})");
     }
 }
 
@@ -108,7 +112,6 @@ fn release_soia_utils(utils_ptr: *mut SoiaUtils) {
     if utils_ptr.is_null() {
         return;
     }
-    // println!("Freeing SoiaUtils instance...");
     unsafe {
         soia_utils_destroy(utils_ptr);
     }
@@ -133,12 +136,15 @@ fn shutdown_mpv_and_soia(ctx: &AtomicPtr<c_void>, utils: &AtomicPtr<SoiaUtils>, 
 }
 
 fn log_runtime_library_diagnostics() {
+    if !log::log_enabled!(log::Level::Debug) {
+        return;
+    }
     let mpv_path = resolve_linked_library_path(mpv_create as *const c_void)
         .unwrap_or_else(|| "<unresolved>".to_string());
     let soia_utils_path = resolve_linked_library_path(soia_utils_create as *const c_void)
         .unwrap_or_else(|| "<unresolved>".to_string());
-    info!("Runtime library path: libmpv => {}", mpv_path);
-    info!("Runtime library path: libsoia_utils => {}", soia_utils_path);
+    debug!("libmpv path={mpv_path}");
+    debug!("libsoia_utils path={soia_utils_path}");
 }
 
 #[cfg(target_os = "windows")]
@@ -200,9 +206,9 @@ impl MpvHandle {
                 Ok(path) => {
                     let result = unsafe { mpv_load_config_file(ctx, path.as_ptr()) };
                     if result < 0 {
-                        warn!("Failed to load mpv config file {}: {result}", config_path.display());
+                        warn!("Failed to load {} (mpv error {result})", config_path.display());
                     } else {
-                        info!("Loaded mpv config file: {}", config_path.display());
+                        info!("Loaded mpv config {}", config_path.display());
                     }
                 }
                 Err(_) => warn!("Ignoring mpv config path containing a null byte"),
@@ -299,11 +305,11 @@ impl MpvHandle {
         }
 
         if let Err(error) = crate::media_gateway::start_loopback_listener(app_handle.clone()) {
-            log::warn!("media gateway: failed to start loopback listener: {error}");
+            warn!("Failed to start media gateway listener: {error}");
         }
         let mut https_stream_registry = Box::new(HttpsStreamRegistry::new(app_handle.clone()));
         if let Err(error) = https_stream_registry.register(soia_utils) {
-            log::warn!("{error}");
+            warn!("{error}");
         }
 
         let handle = MpvHandle {
@@ -578,6 +584,42 @@ mod tests {
         fn drop(&mut self) {
             unsafe { mpv_terminate_destroy(self.0) }
         }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn explicit_config_cannot_reenable_automatic_mpv_conf_loading() {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        ensure_numeric_locale_for_mpv();
+        let temp = tempfile::tempdir().unwrap();
+        let log = temp.path().join("soia.log");
+        let selected = temp.path().join("selected.conf");
+        std::fs::write(&log, "existing log\n").unwrap();
+        std::fs::write(&selected, "config=yes\ntitle=selected\n").unwrap();
+        std::fs::write(
+            temp.path().join("mpv.conf"),
+            format!("title=automatic\nlog-file='{}'\n", log.display()),
+        ).unwrap();
+        let selected = CString::new(selected.to_string_lossy().as_bytes()).unwrap();
+        // Isolate mpv's automatic config search without changing MPV_HOME for other tests.
+        let dir = CString::new(temp.path().to_string_lossy().as_bytes()).unwrap();
+        unsafe {
+            let ctx = mpv_create();
+            assert!(!ctx.is_null());
+            let _player = HeadlessPlayer(ctx);
+            assert!(mpv_set_option_string(ctx, c"config-dir".as_ptr(), dir.as_ptr()) >= 0);
+            assert!(mpv_load_config_file(ctx, selected.as_ptr()) >= 0);
+            set_mpv_initial_options(ctx, &Default::default());
+            set_initial_option(ctx, "vo", "null");
+            set_initial_option(ctx, "ao", "null");
+            assert!(mpv_initialize(ctx) >= 0);
+            let title = mpv_get_property_string(ctx, c"options/title".as_ptr());
+            assert!(!title.is_null());
+            let title_value = CStr::from_ptr(title).to_owned();
+            mpv_free(title.cast());
+            assert_eq!(title_value.as_c_str(), c"selected");
+        }
+        assert_eq!(std::fs::read_to_string(log).unwrap(), "existing log\n");
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]

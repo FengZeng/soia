@@ -106,16 +106,6 @@ pub(super) fn is_https_url(raw: &str) -> bool {
     url.scheme() == "https"
 }
 
-pub(super) fn redact_url(raw: &str) -> String {
-    let Ok(mut url) = Url::parse(raw) else {
-        return raw.to_string();
-    };
-    clear_url_userinfo(&mut url);
-    url.set_query(None);
-    url.set_fragment(None);
-    url.to_string()
-}
-
 fn clear_url_userinfo(url: &mut Url) {
     let _ = url.set_username("");
     let _ = url.set_password(None);

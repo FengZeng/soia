@@ -6,7 +6,7 @@ import {
     createDebouncedUiStateSaver,
     clearOnlineSubtitleCache,
     factoryReset as invokeFactoryReset,
-    loadUiState,
+    loadSettingsState,
 } from "./useUiStateStore";
 import {
     useGeneralSettingsSection,
@@ -35,6 +35,7 @@ export const useSettingsPanel = () => {
     const isClearingOnlineSubtitleCache = ref(false);
     const onlineSubtitleCacheStatus = ref("");
     const uiStateSaver = createDebouncedUiStateSaver(300);
+    let disposed = false;
 
     const general = useGeneralSettingsSection(isWindowsPlatform);
     const rendering = useRenderingSettingsSection();
@@ -84,14 +85,17 @@ export const useSettingsPanel = () => {
     };
 
     const loadState = async () => {
-        const stored = await loadUiState<{
+        const stored = await loadSettingsState<{
             settings?: { groups?: StoredSettingGroup[] };
             rendering?: StoredRenderingState;
             audio?: AudioSettings;
         }>();
 
+        if (disposed) return;
         await general.loadGeneralSettings(stored?.settings?.groups);
+        if (disposed) return;
         await rendering.loadRenderingSettings(stored?.rendering);
+        if (disposed) return;
         await audio.loadAudioSettings(stored?.audio);
         isLoading.value = false;
     };
@@ -163,7 +167,8 @@ export const useSettingsPanel = () => {
     });
 
     onUnmounted(() => {
-        saveStateImmediately();
+        disposed = true;
+        if (!isLoading.value) saveStateImmediately();
         general.dispose();
         rendering.dispose();
         update.dispose();

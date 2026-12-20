@@ -1,6 +1,6 @@
 //! One lazy SMB file per reader. The owner chooses whether to share a reader.
 //! Reads use explicit offsets and do not depend on a listener or playback state.
-use super::http::redact_url;
+use crate::logging::safe_origin;
 use crate::network::protocols::smb::{open_playback_url, SmbPlaybackFile, SmbReadRangeResult};
 use log::{debug, warn};
 use std::sync::{Arc, Mutex};
@@ -81,7 +81,7 @@ impl SmbReader {
             .map(u64::from)
             .unwrap_or(SMB_STREAM_CHUNK_BYTES);
         let chunk_size = negotiated.min(SMB_STREAM_CHUNK_BYTES).max(64 * 1024);
-        debug!("media gateway: SMB chunk size negotiated={negotiated} effective={chunk_size}");
+        debug!("SMB chunk size negotiated={negotiated} effective={chunk_size}");
         chunk_size
     }
 
@@ -94,8 +94,8 @@ impl SmbReader {
             Ok(result) => Ok(result),
             Err(first_error) => {
                 warn!(
-                    "media gateway: SMB persistent read failed, reconnecting url={} offset={} length={} error={first_error}",
-                    redact_url(&self.origin),
+                    "SMB persistent read failed, reconnecting origin={} offset={} length={} error={first_error}",
+                    safe_origin(&self.origin),
                     offset,
                     length
                 );
@@ -131,8 +131,8 @@ impl SmbReader {
             Ok(result) => Ok(result),
             Err(first_error) => {
                 warn!(
-                    "media gateway: SMB pipeline read failed, reconnecting url={} error={first_error}",
-                    redact_url(&self.origin),
+                    "SMB pipeline read failed, reconnecting origin={} error={first_error}",
+                    safe_origin(&self.origin),
                 );
                 self.clear_playback_file();
                 self.read_pipeline_once(requests).await

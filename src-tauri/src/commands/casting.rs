@@ -124,7 +124,7 @@ pub(crate) async fn connect_cast_device(
             Ok(()) => Ok(snapshot),
             Err(error) => {
                 log::error!(
-                    "casting: receiver accepted media but local mpv could not be paused: {:?}",
+                    "Receiver accepted media but local mpv could not be paused: {:?}",
                     error
                 );
                 let _ = state.casting_service.command(CastProtocolCommand::Stop).await;
@@ -219,7 +219,7 @@ pub(crate) async fn disconnect_active_cast_locked(
         0.0
     };
     if let Err(error) = state.casting_service.command(CastProtocolCommand::Stop).await {
-        log::debug!("casting: remote stop before disconnect failed: {}", error.message);
+        log::debug!("Remote stop before disconnect failed: {}", error.message);
     }
     let result = state.casting_service.disconnect().await;
     let result = match result {
@@ -334,7 +334,7 @@ pub(crate) fn start_cast_status_poll(app: tauri::AppHandle, session_id: String, 
                             .min(CAST_STATUS_POLL_MAX_INTERVAL);
                         next_poll = Instant::now() + poll_delay;
                         log::debug!(
-                            "casting: status poll {}/{} failed for {}: {}",
+                            "Status poll {}/{} failed for {}: {}",
                             consecutive_failures,
                             MAX_CONSECUTIVE_CAST_STATUS_FAILURES,
                             session_id,
@@ -380,7 +380,7 @@ pub(crate) fn start_cast_status_poll(app: tauri::AppHandle, session_id: String, 
                     emit_cast_snapshot(&app, &disconnected);
                     if is_dlna {
                         log::info!(
-                            "casting: DLNA disconnected failures={consecutive_failures} position={last_confirmed_position}"
+                            "DLNA disconnected failures={consecutive_failures} position={last_confirmed_position}"
                         );
                     }
                     if let Err(error) = state
@@ -388,7 +388,7 @@ pub(crate) fn start_cast_status_poll(app: tauri::AppHandle, session_id: String, 
                         .restore_local_after_cast(last_confirmed_position)
                     {
                         log::warn!(
-                            "casting: could not restore local playback after receiver disconnect: {:?}",
+                            "Could not restore local playback after receiver disconnect: {:?}",
                             error
                         );
                     }
@@ -438,7 +438,7 @@ pub(crate) fn start_cast_status_poll(app: tauri::AppHandle, session_id: String, 
                 drop(playback_command_lock);
                 let outcome = crate::commands::navigation::advance_cast_after_eof(&app, &state, &plan.end, generation).await;
                 if is_dlna {
-                    log::info!("casting: DLNA autoplay evidence={:?} outcome={outcome:?}", plan.end.evidence);
+                    log::info!("DLNA autoplay evidence={:?} outcome={outcome:?}", plan.end.evidence);
                 }
                 autoplay.record_outcome(&outcome, Instant::now());
                 if matches!(&outcome, CastAdvanceOutcome::Advanced) {
@@ -459,13 +459,13 @@ pub(crate) fn start_cast_status_poll(app: tauri::AppHandle, session_id: String, 
             let Some(position) = plan.restore_position(position, &playback_snapshot) else { continue; };
             if let Err(error) = state.casting_service.disconnect().await {
                 log::debug!(
-                    "casting: teardown after receiver stopped failed: {}",
+                    "Teardown after receiver stopped failed: {}",
                     error.message
                 );
             }
             if let Err(error) = state.playback_service.restore_local_after_cast(position) {
                 log::warn!(
-                    "casting: could not restore local playback after receiver stopped: {:?}",
+                    "Could not restore local playback after receiver stopped: {:?}",
                     error
                 );
             }

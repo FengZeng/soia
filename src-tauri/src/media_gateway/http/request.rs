@@ -1,4 +1,5 @@
-use super::{clear_url_userinfo, redact_url, HttpUpstream};
+use super::{clear_url_userinfo, HttpUpstream};
+use crate::logging::safe_origin;
 use log::{debug, info};
 use reqwest::blocking::{Client as BlockingClient, Response as BlockingResponse};
 use reqwest::header::{HeaderMap, HeaderValue, IF_RANGE, LOCATION, RANGE};
@@ -170,10 +171,10 @@ pub(in crate::media_gateway) async fn fetch_remote(
     for attempt in 0..=FETCH_REMOTE_MAX_RETRIES {
         if attempt > 0 {
             debug!(
-                "media gateway: retrying fetch attempt={} delay_ms={} url={}",
+                "retrying fetch attempt={} delay_ms={} origin={}",
                 attempt,
                 retry_delay.as_millis(),
-                redact_url(upstream.url.as_str())
+                safe_origin(upstream.url.as_str())
             );
             tokio::time::sleep(retry_delay).await;
         }
@@ -187,10 +188,10 @@ pub(in crate::media_gateway) async fn fetch_remote(
                     let delay = retry_after.expect("checked above");
                     retry_delay = delay;
                     debug!(
-                        "media gateway: honoring upstream Retry-After status={} delay_ms={} url={}",
+                        "honoring upstream Retry-After status={} delay_ms={} origin={}",
                         status,
                         retry_delay.as_millis(),
-                        redact_url(upstream.url.as_str()),
+                        safe_origin(upstream.url.as_str()),
                     );
                     continue;
                 }
@@ -224,9 +225,9 @@ pub(in crate::media_gateway) async fn wait_until_source_available(remote_url: &s
     }
     let delay = Duration::from_secs(delay_seconds as u64).min(UPSTREAM_RETRY_AFTER_MAX_DELAY);
     info!(
-        "media gateway: delaying yt-dlp stream request until source availability delay_ms={} url={}",
+        "delaying yt-dlp stream request until source availability delay_ms={} origin={}",
         delay.as_millis(),
-        redact_url(remote_url),
+        safe_origin(remote_url),
     );
     tokio::time::sleep(delay).await;
 }
@@ -255,9 +256,9 @@ pub(in crate::media_gateway) fn wait_until_source_available_blocking(
         let delay = Duration::from_secs(delay_seconds as u64);
         if !logged {
             info!(
-                "media gateway: delaying FFmpeg AVIO request until source availability delay_ms={} url={}",
+                "delaying FFmpeg AVIO request until source availability delay_ms={} origin={}",
                 delay.as_millis(),
-                redact_url(remote_url),
+                safe_origin(remote_url),
             );
             logged = true;
         }

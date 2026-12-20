@@ -1,4 +1,5 @@
-use log::{info, warn};
+use crate::logging::safe_origin;
+use log::{debug, info, warn};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::io::Read;
@@ -116,15 +117,15 @@ where
         Ok(output) => return Ok(output),
         Err(error) => error,
     };
-    warn!("yt-dlp: extraction failed: {}", redact_error_for_log(&first_error));
+    warn!("extraction failed: {}", redact_error_for_log(&first_error));
     if browser.is_none() || !cookie_read_failed {
         return Err(first_error);
     }
-    warn!("yt-dlp: retrying without browser cookies");
+    warn!("retrying without browser cookies");
     match run(None).await.and_then(checked_output) {
         Ok(output) => Ok(output),
         Err(error) => {
-            warn!("yt-dlp: anonymous retry failed: {}", redact_error_for_log(&error));
+            warn!("anonymous retry failed: {}", redact_error_for_log(&error));
             Err(format!("{first_error}\n{error}"))
         }
     }
@@ -172,11 +173,7 @@ pub(crate) async fn resolve_playlist(
     }
 
     let title = extract_media_title(&value);
-    info!(
-        "yt-dlp: resolved {} playlist entries title={:?}",
-        entries.len(),
-        title
-    );
+    info!("resolved {} playlist entries", entries.len());
     Ok(ResolvedPlaylist { title, entries })
 }
 
@@ -189,18 +186,13 @@ fn run_ytdlp_playlist_command(
     let mut command = Command::new(ytdl_path);
     hide_windows_console(&mut command);
     let args = extraction_args(proxy_url, cookies_from_browser, None, raw_url);
-    let log_args: Vec<_> = args.iter().map(|arg| {
-        if arg.contains("://") { redact_url(arg) } else { arg.clone() }
-    }).collect();
     command.args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    info!(
-        "yt-dlp: run {}",
-        format_command_for_log(ytdl_path, &log_args)
-    );
+    info!("resolving playlist origin={}", safe_origin(raw_url));
+    debug!("run {}", format_command_for_log(ytdl_path, &args));
 
     let mut child = command
         .spawn()
@@ -229,7 +221,7 @@ fn run_ytdlp_playlist_command(
             .map_err(|error| format!("yt-dlp wait failed: {error}"))?
         {
             let elapsed = started_at.elapsed();
-            info!("yt-dlp: playlist finished in {:.3}s", elapsed.as_secs_f64());
+            info!("playlist finished in {:.3}s", elapsed.as_secs_f64());
             let stdout = stdout_reader
                 .join()
                 .map_err(|_| "yt-dlp stdout reader panicked".to_string())?
@@ -243,8 +235,8 @@ fn run_ytdlp_playlist_command(
                 stdout,
                 stderr,
             };
-            info!(
-                "yt-dlp: playlist exit status={} stdout={}B stderr={}B",
+            debug!(
+                "playlist exit status={} stdout={}B stderr={}B",
                 output.status,
                 output.stdout.len(),
                 output.stderr.len()
@@ -257,7 +249,7 @@ fn run_ytdlp_playlist_command(
             let _ = stdout_reader.join();
             let _ = stderr_reader.join();
             warn!(
-                "yt-dlp: playlist timed out after {:.3}s",
+                "playlist timed out after {:.3}s",
                 started_at.elapsed().as_secs_f64()
             );
             return Err(format!(
@@ -318,7 +310,7 @@ pub(crate) async fn resolve(app: &AppHandle, raw_url: &str) -> Result<Option<Res
     if let Some(streams) = cast_streams {
         cache_cast_resolution(raw_url, &context, streams);
     } else {
-        log::debug!("yt-dlp: no cast descriptor was produced during playback resolution");
+        log::debug!("no cast descriptor was produced during playback resolution");
     }
     let candidates = select_candidates(&value);
     if candidates.is_empty() {
@@ -330,7 +322,7 @@ pub(crate) async fn resolve(app: &AppHandle, raw_url: &str) -> Result<Option<Res
     let is_live_playback = is_live_media(&value);
     let title = extract_media_title(&value);
 
-    info!("yt-dlp: resolved {} playable stream(s)", candidates.len());
+    info!("resolved {} playable stream(s)", candidates.len());
     Ok(Some(ResolvedMedia {
         streams: candidates
             .into_iter()
@@ -408,7 +400,7 @@ pub(crate) async fn resolve_for_cast(
     let proxy_url = crate::network::proxy::current_proxy_key(app)?;
     let context = CastResolutionContext::new(&settings, proxy_url.clone());
     if let Some(streams) = cached_cast_resolution(raw_url, &context) {
-        info!("yt-dlp: reusing cast descriptor produced during playback resolution");
+        info!("reusing cast descriptor produced during playback resolution");
         log_cast_stream_selection(&streams);
         return Ok(Some(streams));
     }
@@ -430,10 +422,10 @@ pub(crate) async fn resolve_for_cast(
 fn log_cast_stream_selection(streams: &ResolvedCastStreams) {
     match streams {
         ResolvedCastStreams::Single { .. } => {
-            info!("yt-dlp: cast selected a combined stream");
+            info!("cast selected a combined stream");
         }
         ResolvedCastStreams::VideoAudio { .. } => {
-            info!("yt-dlp: cast selected separate video and audio streams for remuxing");
+            info!("cast selected separate video and audio streams for remuxing");
         }
     }
 }
@@ -464,7 +456,7 @@ fn select_cast_streams(value: &Value, format: &YtdlpFormatSettings) -> Option<Re
         requested_height,
         keep_preferred_codec,
     ) {
-        info!("yt-dlp: cast prefers a compatible combined stream over remuxing");
+        info!("cast prefers a compatible combined stream over remuxing");
         log_selected_candidate("cast combined stream", &candidate);
         return Some(ResolvedCastStreams::Single {
             url: candidate.url,
@@ -634,8 +626,8 @@ fn format_has_audio(format: &Value) -> bool {
 }
 
 fn log_selected_format(label: &str, format: &Value) {
-    info!(
-        "yt-dlp: {label} format_id={} protocol={} ext={} container={} resolution={} vcodec={} acodec={} tbr={} abr={} audio_channels={} asr={} language={}",
+    debug!(
+        "{label} format_id={} protocol={} ext={} container={} resolution={} vcodec={} acodec={} tbr={} abr={} audio_channels={} asr={} language={}",
         format
             .get("format_id")
             .and_then(Value::as_str)
@@ -690,7 +682,7 @@ pub(crate) async fn try_resolve(app: &AppHandle, raw_url: &str) -> Result<Option
     match resolve(app, raw_url).await {
         Ok(resolved) => Ok(resolved),
         Err(error) => {
-            warn!("yt-dlp: resolve failed for {}: {}", redact_url(raw_url), redact_error_for_log(&error));
+            warn!("resolve failed for {}: {}", safe_origin(raw_url), redact_error_for_log(&error));
             Err(format_failure_message(&error))
         }
     }
@@ -706,18 +698,13 @@ fn run_ytdlp_command(
     let mut command = Command::new(ytdl_path);
     hide_windows_console(&mut command);
     let args = extraction_args(proxy_url, cookies_from_browser, Some(format_selector), raw_url);
-    let log_args: Vec<_> = args.iter().map(|arg| {
-        if arg.contains("://") { redact_url(arg) } else { arg.clone() }
-    }).collect();
     command.args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    info!(
-        "yt-dlp: run {}",
-        format_command_for_log(ytdl_path, &log_args)
-    );
+    info!("resolving media origin={}", safe_origin(raw_url));
+    debug!("run {}", format_command_for_log(ytdl_path, &args));
 
     let mut child = command
         .spawn()
@@ -746,7 +733,7 @@ fn run_ytdlp_command(
             .map_err(|error| format!("yt-dlp wait failed: {error}"))?
         {
             let elapsed = started_at.elapsed();
-            info!("yt-dlp: finished in {:.3}s", elapsed.as_secs_f64());
+            info!("finished in {:.3}s", elapsed.as_secs_f64());
             let stdout = stdout_reader
                 .join()
                 .map_err(|_| "yt-dlp stdout reader panicked".to_string())?
@@ -760,8 +747,8 @@ fn run_ytdlp_command(
                 stdout,
                 stderr,
             };
-            info!(
-                "yt-dlp: exit status={} stdout={}B stderr={}B",
+            debug!(
+                "exit status={} stdout={}B stderr={}B",
                 output.status,
                 output.stdout.len(),
                 output.stderr.len()
@@ -774,7 +761,7 @@ fn run_ytdlp_command(
             let _ = stdout_reader.join();
             let _ = stderr_reader.join();
             warn!(
-                "yt-dlp: timed out after {:.3}s",
+                "timed out after {:.3}s",
                 started_at.elapsed().as_secs_f64()
             );
             return Err(format!("yt-dlp timed out after {}s", YTDLP_TIMEOUT.as_secs()));
@@ -794,9 +781,16 @@ fn hide_windows_console(command: &mut Command) {
 fn hide_windows_console(_: &mut Command) {}
 
 fn format_command_for_log(program: &str, args: &[String]) -> String {
-    std::iter::once(program)
-        .chain(args.iter().map(String::as_str))
-        .map(shell_quote)
+    std::iter::once(shell_quote(program))
+        .chain(args.iter().enumerate().map(|(index, arg)| {
+            if index > 0 && args[index - 1] == "--cookies-from-browser" {
+                "[redacted]".to_string()
+            } else if arg.contains("://") {
+                shell_quote(&safe_origin(arg))
+            } else {
+                shell_quote(arg)
+            }
+        }))
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -880,8 +874,8 @@ fn select_best_combined_candidate(value: &Value, top_headers: &[(String, String)
 }
 
 fn log_selected_candidate(label: &str, candidate: &Candidate) {
-    info!(
-        "yt-dlp: {label} format_id={} protocol={} resolution={} score={}",
+    debug!(
+        "{label} format_id={} protocol={} resolution={} score={}",
         candidate.format_id.as_deref().unwrap_or("<top-level>"),
         candidate.protocol.as_deref().unwrap_or("<unknown>"),
         candidate.resolution.as_deref().unwrap_or("<unknown>"),
@@ -1115,28 +1109,8 @@ fn is_cookie_permission_error(stderr: &[u8]) -> bool {
     error::is_cookie_read_error(&String::from_utf8_lossy(stderr))
 }
 
-pub(crate) fn redact_error_for_log(detail: &str) -> String {
-    detail.split_inclusive(char::is_whitespace).map(|word| {
-        let Some(separator) = word.find("://") else { return word.to_string() };
-        let start = word[..separator].char_indices().rev().find(|(_, value)| {
-            !value.is_ascii_alphanumeric() && !matches!(value, '+' | '-' | '.')
-        }).map_or(0, |(index, value)| index + value.len_utf8());
-        let value = word[start..].trim_end();
-        format!("{}{}{}", &word[..start], redact_url(value), &word[start + value.len()..])
-    }).collect()
-}
-
-fn redact_url(raw: &str) -> String {
-    let Ok(mut url) = Url::parse(raw) else {
-        return raw.to_string();
-    };
-    if !url.username().is_empty() || url.password().is_some() {
-        let _ = url.set_username("<user>");
-        let _ = url.set_password(Some("<redacted>"));
-    }
-    url.set_query(None);
-    url.set_fragment(None);
-    url.to_string()
+pub(crate) fn redact_error_for_log(detail: &str) -> std::borrow::Cow<'_, str> {
+    crate::logging::sanitize(detail)
 }
 
 #[cfg(test)]
@@ -1275,6 +1249,22 @@ mod tests {
     }
 
     #[test]
+    fn command_diagnostics_hide_proxy_credentials_profiles_and_media_paths() {
+        let args = extraction_args(
+            Some("http://user:private@proxy.test:8080"),
+            Some("firefox:private-profile"),
+            Some("best"),
+            "https://tv.example/live/user/private/42.ts?key=private",
+        );
+        let line = super::format_command_for_log("yt-dlp", &args);
+        assert!(line.contains("http://proxy.test:8080"));
+        assert!(line.contains("https://tv.example"));
+        assert!(!line.contains("private"));
+        assert!(!line.contains("/live/"));
+        assert!(args.last().unwrap().contains("/live/user/private/"));
+    }
+
+    #[test]
     fn detailed_error_logs_redact_embedded_urls() {
         let detail = "ERROR: cannot fetch https://user:password@example.invalid/watch?token=private#secret\nSee https://example.invalid/help?tracking=secret for details; 详情：https://example.invalid/help?token=private\nAlso https://:empty-user-password@example.invalid/watch?token=private";
         let redacted = redact_error_for_log(detail);
@@ -1282,7 +1272,8 @@ mod tests {
         assert!(!redacted.contains("token=private"));
         assert!(!redacted.contains("tracking=secret"));
         assert!(!redacted.contains("#secret"));
-        assert!(redacted.contains("example.invalid/watch"));
+        assert!(redacted.contains("https://example.invalid"));
+        assert!(!redacted.contains("/watch"));
         assert!(redacted.contains("\nSee "));
     }
 

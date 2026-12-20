@@ -177,7 +177,7 @@ pub(crate) async fn resolve(
 
 fn cast_resolution_error(error: &str) -> String {
     warn!(
-        "casting: yt-dlp source resolution failed: {}",
+        "yt-dlp source resolution failed: {}",
         crate::ytdlp::redact_error_for_log(error),
     );
     crate::ytdlp::format_failure_message(error)
@@ -203,7 +203,7 @@ fn needs_ytdlp_resolution(url: &str) -> bool {
 fn cast_source_from_streams(resolved: ResolvedCastStreams) -> CastMediaSource {
     match resolved {
         ResolvedCastStreams::Single { url, headers } => {
-            info!("casting: serving a single muxed yt-dlp stream");
+            info!("Serving a single muxed yt-dlp stream");
             CastMediaSource::Http {
                 url,
                 options: HttpSourceOptions { headers, ..HttpSourceOptions::default() },
@@ -219,7 +219,7 @@ fn cast_source_from_streams(resolved: ResolvedCastStreams) -> CastMediaSource {
         } => {
             let output_format = ProgressiveRemuxFormat::selected_for_cast();
             info!(
-                "casting: remuxing separate yt-dlp streams to progressive {}",
+                "Remuxing separate yt-dlp streams to progressive {}",
                 match output_format {
                     ProgressiveRemuxFormat::MpegTs => "MPEG-TS",
                     ProgressiveRemuxFormat::FragmentedMp4 => "fragmented MP4",

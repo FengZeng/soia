@@ -54,7 +54,7 @@ pub(crate) async fn capture_now_playing_artwork(
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
-        debug!("now_playing artwork capture skipped: another capture is in flight");
+        debug!("Artwork capture skipped: another capture is in flight");
         return Ok(None);
     }
 
@@ -70,7 +70,7 @@ pub(crate) async fn capture_now_playing_artwork(
     let file_path_for_task = file_path_str.clone();
     let capture_task = tauri::async_runtime::spawn_blocking(move || {
         let Ok(mpv_guard) = mpv_player.try_lock() else {
-            debug!("now_playing artwork capture skipped: mpv lock busy");
+            debug!("Artwork capture skipped: mpv lock busy");
             return false;
         };
         mpv_guard.command(&["screenshot-to-file", &file_path_for_task, "video"]) == 0
@@ -85,12 +85,12 @@ pub(crate) async fn capture_now_playing_artwork(
     let capture_ok = match capture_result {
         Ok(Ok(value)) => value,
         Ok(Err(err)) => {
-            debug!("now_playing artwork capture join error: {err}");
+            debug!("Artwork capture join error: {err}");
             false
         }
         Err(_) => {
             debug!(
-                "now_playing artwork capture timed out after {}ms",
+                "Artwork capture timed out after {}ms",
                 ARTWORK_CAPTURE_TIMEOUT_MS
             );
             false
@@ -98,10 +98,10 @@ pub(crate) async fn capture_now_playing_artwork(
     };
 
     if capture_ok {
-        debug!("now_playing artwork capture success: {}", file_path_str);
+        debug!("Artwork capture success: {}", file_path_str);
         Ok(Some(file_path_str))
     } else {
-        debug!("now_playing artwork capture failed or skipped");
+        debug!("Artwork capture failed or skipped");
         Ok(None)
     }
 }

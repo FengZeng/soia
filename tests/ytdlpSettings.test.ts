@@ -13,7 +13,9 @@ const pathLabel = "SOIA_YTDL_PATH";
 const cookiesLabel = "SOIA_YTDL_COOKIES_FROM_BROWSER";
 const folderLabel = "SOIA_YOUTUBE_DOWNLOAD_DIR";
 
-const fixture = async (hasStoredPath = true) => {
+type ApplyLoggingSettings = typeof import("../src/composables/useUiStateStore.ts").applyLoggingSettings;
+
+const fixture = async (hasStoredPath = true, applyLoggingSettings: ApplyLoggingSettings = async () => null) => {
   const requests: Array<{ path: string | undefined; cookies: string | undefined; discover: boolean | undefined }> = [];
   const persisted = { path: hasStoredPath ? previousPath : undefined, cookies: "chrome" };
   const picker = {
@@ -54,7 +56,7 @@ const fixture = async (hasStoredPath = true) => {
         ytdlVideoCodec: codec ?? "Auto",
       };
     },
-    applyLoggingSettings: async () => null,
+    applyLoggingSettings,
     applyProxySettings: async () => null,
     applyImageDisplayDuration: async () => null,
     applyStreamProxySettings: async () => null,
@@ -135,6 +137,53 @@ const fixture = async (hasStoredPath = true) => {
     },
   };
 };
+
+test("closing Settings immediately keeps the selected logging level", async () => {
+  const levels: string[] = [];
+  const f = await fixture(true, async (logLevel = "Info") => {
+    levels.push(logLevel);
+    return { logLevel, logPath: "/logs/soia.log" };
+  });
+  try {
+    f.setting("SOIA_LOG_LEVEL").value = "Trace";
+    f.section.applySectionSideEffects();
+  } finally { f.dispose(); }
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.deepEqual(levels, ["Info", "Trace"]);
+});
+
+test("reset refreshes the active log path even when the level is unchanged", async () => {
+  let logPath: string | null = "/logs/soia.2.log";
+  const f = await fixture(true, async (logLevel = "Info") => ({ logLevel, logPath }));
+  try {
+    await f.reset();
+    assert.equal(f.setting("SOIA_LOG_PATH").value, logPath);
+    logPath = null;
+    await f.reset();
+    assert.equal(f.setting("SOIA_LOG_PATH").value, "");
+  } finally { f.dispose(); }
+});
+
+test("a delayed logging response cannot replace a newer selection", async () => {
+  const levels: string[] = [];
+  const gate = Promise.withResolvers<void>();
+  const f = await fixture(true, async (logLevel = "Info") => {
+    levels.push(logLevel);
+    if (logLevel === "Trace") await gate.promise;
+    return { logLevel, logPath: "/logs/soia.log" };
+  });
+  try {
+    const level = f.setting("SOIA_LOG_LEVEL");
+    level.value = "Trace";
+    await f.apply();
+    level.value = "Info";
+    await f.apply();
+    gate.resolve();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(level.value, "Info");
+    assert.deepEqual(levels, ["Info", "Trace", "Info"]);
+  } finally { f.dispose(); }
+});
 
 test("playlist downloads default to system Downloads and save folder choices independently of yt-dlp", async () => {
   const f = await fixture();

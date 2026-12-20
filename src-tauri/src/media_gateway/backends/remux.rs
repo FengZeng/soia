@@ -113,7 +113,7 @@ impl ProgressiveRemuxBackend {
         info!(
             "casting: preparing {} remux via media gateway, map=0:v:0+1:a:0 origin={}",
             self.output_format.label(),
-            redact_stream_url(&self.origin),
+            crate::logging::safe_origin(&self.origin),
         );
         write_progressive_remux_headers(stream, self.output_format).await?;
         let (packets, mut receiver) = tokio::sync::mpsc::channel(8);
@@ -146,15 +146,6 @@ impl ProgressiveRemuxBackend {
         info!("casting: FFmpeg API {} stream finished", self.output_format.label());
         Ok(())
     }
-}
-
-fn redact_stream_url(raw: &str) -> String {
-    let Ok(mut url) = url::Url::parse(raw) else {
-        return "<invalid-url>".to_string();
-    };
-    url.set_query(None);
-    url.set_fragment(None);
-    url.to_string()
 }
 
 impl crate::media_gateway::MediaSourceBackend for ProgressiveRemuxBackend {

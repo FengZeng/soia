@@ -14,9 +14,9 @@ fn recognizes_settings_and_legacy_mpv_levels() {
 
 #[test]
 fn preserves_utf8_and_redacts_before_truncating() {
-    let text = format!("https://user:{}@example.org/{}", "secret".repeat(4000), "片".repeat(6000));
+    let text = format!("https://user:{}@example.org/path {}", "secret".repeat(4000), "片".repeat(6000));
     let line = format_line(Level::Info, "mpv::stream", &text);
-    assert!(line.contains("https://[redacted]@example.org/片"));
+    assert!(line.contains("https://example.org 片"));
     assert!(line.ends_with("… [truncated]"));
     assert!(!line.contains("secret"));
 }
@@ -60,6 +60,11 @@ fn routes_rust_and_mpv_and_flushes_on_panic() {
 
         log::debug!("file-only-debug");
         log::info!("shared-info");
+        log::info!(target: "soia_lib::mpv::event_loop", "ready");
+        log::info!(target: "soia_lib::mpv::handle", "config loaded");
+        log::info!(target: "soia::power", "wake lock");
+        log::info!(target: "soia::audio", "output ready");
+        log::debug!(target: "soia_lib::media_gateway::range", "gateway-debug");
         log::debug!(target: "reqwest", "dependency-debug");
         mpv_message("v", "demux", "verbose-file-only");
         mpv_message("info", "stream", "https://host/stream/private?key=private");
@@ -77,20 +82,64 @@ fn routes_rust_and_mpv_and_flushes_on_panic() {
     let output = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "logging::tests::routes_rust_and_mpv_and_flushes_on_panic", "--nocapture"])
         .env(CHILD_DIR, temp.path())
-        .env("RUST_LOG", "info")
+        .env("RUST_LOG", "info,soia::gateway=debug")
         .output().unwrap();
     let terminal = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{terminal}");
     let file = fs::read_to_string(temp.path().join("soia.log")).unwrap();
-    for line in ["shared-info", "[i] [mpv::stream] https://host/stream/[redacted]", "shared-error"] {
+    for line in [
+        "shared-info", "[i] [mpv::stream] https://host", "shared-error",
+        "[soia::player] ready", "[soia::player] config loaded",
+        "[soia::power] wake lock", "[soia::audio] output ready", "[soia::gateway] gateway-debug",
+    ] {
         assert!(file.contains(line) && terminal.contains(line), "missing {line}");
     }
-    assert!(file.contains("[d] [soia::logging::tests] file-only-debug"));
+    assert!(file.contains("[d] [soia] file-only-debug"));
     assert!(file.contains("[d] [mpv::demux] verbose-file-only"));
     assert!(!terminal.contains("file-only-debug") && !terminal.contains("verbose-file-only"));
     assert!(terminal.contains("terminal-only") && !file.contains("terminal-only"));
     assert!(!file.contains("dependency-debug") && !file.contains("private"));
     assert!(file.contains("before-panic") && file.contains("[e] [soia::panic]"));
     assert!(file.contains("test-panic token=[redacted]"));
+    assert!(terminal.contains("test-panic token=[redacted]") && !terminal.contains("private"));
     assert!(!temp.path().join("soia.prev.log").exists());
+}
+
+#[test]
+fn short_tags_group_related_modules_and_preserve_native_sources() {
+    for (target, expected) in [
+        ("soia_lib", "soia"),
+        ("soia_lib::mpv::event_loop", "soia::player"),
+        ("soia_lib::mpv::handle", "soia::player"),
+        ("soia::mpv::event_loop", "soia::player"),
+        ("soia::mpv::handle", "soia::player"),
+        ("soia_lib::mpv::stream_https", "soia::stream"),
+        ("soia_lib::commands::playback", "soia::player"),
+        ("soia_lib::media_gateway::http::stream", "soia::gateway"),
+        ("soia_lib::network::protocols::smb::netbios", "soia::smb"),
+        ("soia_lib::network::protocols::dlna", "soia::dlna"),
+        ("soia_lib::commands::audio", "soia::audio"),
+        ("soia::power", "soia::power"),
+        ("mpv::ffmpeg/video", "mpv::ffmpeg/video"),
+        ("reqwest::connect", "reqwest::connect"),
+    ] {
+        assert_eq!(source_tag(target), expected);
+    }
+}
+
+#[test]
+fn terminal_filters_use_display_tags_and_subscribe_to_native_overrides() {
+    let logger = Logger::new("warn,soia::player=debug,mpv::demux=trace,mpv::ffmpeg/video=info");
+    let enabled = |name, level| logger.enabled(&Metadata::builder().target(name).level(level).build());
+    assert!(enabled("soia_lib::mpv::event_loop", Level::Debug));
+    assert!(enabled("soia_lib::mpv::handle", Level::Debug));
+    assert!(!enabled("soia::power", Level::Info));
+    assert!(enabled("mpv::demux", Level::Trace));
+    assert!(enabled("mpv::ffmpeg/video", Level::Info));
+    assert!(!enabled("mpv::ffmpeg/audio", Level::Info));
+    assert_eq!(logger.mpv_filter(Level::Error as usize), "all=trace");
+
+    let logger = Logger::new("off,soia_lib::mpv=trace");
+    assert!(logger.enabled(&Metadata::builder().target("soia::player").level(Level::Trace).build()));
+    assert_eq!(logger.mpv_filter(Level::Trace as usize), "all=no");
 }

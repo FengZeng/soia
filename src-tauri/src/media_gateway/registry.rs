@@ -168,7 +168,7 @@ impl MediaSourceRegistry {
         self.evict(idle);
         self.last_cleanup = now;
         if removed > 0 {
-            debug!("media gateway: cleaned up {removed} idle backend token(s)");
+            debug!("cleaned up {removed} idle backend token(s)");
         }
     }
 
@@ -195,7 +195,7 @@ impl MediaSourceRegistry {
         oldest.sort_by_key(|(_, last_access)| *last_access);
         self.evict(oldest.into_iter().take(remove_count).map(|(token, _)| token));
         self.last_cleanup = now;
-        debug!("media gateway: evicted {remove_count} backend token(s) to enforce registry limit");
+        debug!("evicted {remove_count} backend token(s) to enforce registry limit");
         true
     }
 }

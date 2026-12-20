@@ -6,7 +6,7 @@ use super::http::request::{
     blocking_retry_after_delay, retryable_upstream_status, wait_until_source_available_blocking,
     FETCH_REMOTE_MAX_RETRIES, FETCH_REMOTE_RETRY_DELAY,
 };
-use super::http::{parse_http_url, redact_url};
+use super::http::parse_http_url;
 use super::metrics::DownloadSpeedRecorder;
 use super::range::{
     is_parallel_range_excluded_url, parallel_range_enabled, parse_content_range, validate_range_response,
@@ -17,6 +17,7 @@ use super::{
     send_blocking_http_request, DownloadSpeedMeterHandle, HttpRequestError, HttpSourceOptions,
     HttpUpstream, UPSTREAM_READ_TIMEOUT,
 };
+use crate::logging::safe_origin;
 use log::{debug, warn};
 use reqwest::blocking::{Client as BlockingClient, Response as BlockingResponse};
 use reqwest::header::{CONTENT_LENGTH, CONTENT_RANGE};
@@ -130,7 +131,7 @@ impl FfmpegByteStream {
                 }
                 Err(error) => {
                     warn!(
-                        "media gateway: disabling FFmpeg AVIO parallel range prefetch at offset={} error={error}",
+                        "disabling FFmpeg AVIO parallel range prefetch at offset={} error={error}",
                         self.position
                     );
                     self.parallel_reader = None;
@@ -160,7 +161,7 @@ impl FfmpegByteStream {
                 }
                 Err(error) if attempt < FETCH_REMOTE_MAX_RETRIES => {
                     debug!(
-                        "media gateway: restarting FFmpeg AVIO range read at offset={} after error={error}",
+                        "restarting FFmpeg AVIO range read at offset={} after error={error}",
                         self.position
                     );
                     self.response = None;
@@ -297,8 +298,8 @@ impl FfmpegByteStream {
             self.download_speed_recorder.clone(),
         ));
         debug!(
-            "media gateway: enabled FFmpeg AVIO parallel range prefetch url={} size={} chunk={} connections={}",
-            redact_url(self.upstream.url.as_str()),
+            "enabled FFmpeg AVIO parallel range prefetch origin={} size={} chunk={} connections={}",
+            safe_origin(self.upstream.url.as_str()),
             size,
             PARALLEL_RANGE_CHUNK_BYTES,
             PARALLEL_RANGE_CONNECTIONS,
@@ -361,10 +362,10 @@ impl FfmpegRangeRequest {
                     if attempt < FETCH_REMOTE_MAX_RETRIES && retry_after.is_some() {
                         retry_delay = retry_after.expect("checked above");
                         debug!(
-                            "media gateway: honoring upstream Retry-After for FFmpeg AVIO status={} delay_ms={} url={}",
+                            "honoring upstream Retry-After for FFmpeg AVIO status={} delay_ms={} origin={}",
                             status,
                             retry_delay.as_millis(),
-                            redact_url(self.upstream.url.as_str()),
+                            safe_origin(self.upstream.url.as_str()),
                         );
                         continue;
                     }

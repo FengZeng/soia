@@ -151,7 +151,7 @@ where
     let client = match http_client(app) {
         Ok((_, client)) => Some(client),
         Err(error) => {
-            log::debug!("DLNA discovery device details unavailable: {error}");
+            log::debug!("Discovery device details unavailable: {error}");
             None
         }
     };
@@ -221,7 +221,7 @@ where
         on_device(device.clone());
         found.push(device);
     }
-    log::info!("DLNA MediaServer discovery finished: discovered={}", found.len());
+    log::info!("MediaServer discovery finished: discovered={}", found.len());
     Ok(found)
 }
 

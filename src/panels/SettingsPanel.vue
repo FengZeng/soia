@@ -407,7 +407,7 @@ onBeforeUnmount(() => {
                         <span class="panel__loading-dot"></span>
                     </span>
                 </button>
-                <button class="panel__reset" type="button" @click="resetAllSettings">
+                <button class="panel__reset" type="button" :disabled="isLoading" @click="resetAllSettings">
                     {{ tr("Reset") }}
                 </button>
             </div>
@@ -486,7 +486,7 @@ onBeforeUnmount(() => {
             <div class="panel__skeleton-row"></div>
             <div class="panel__skeleton-row"></div>
         </div>
-        <div v-if="!settingGroups.length" class="panel__empty">
+        <div v-else-if="!settingGroups.length" class="panel__empty">
             <div class="panel__empty-title">{{ tr("No settings yet") }}</div>
             <div class="panel__empty-body">
                 {{ tr("Add configuration options to start customizing playback.") }}

@@ -5,7 +5,7 @@ use super::format_line;
 use log::Level;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::thread;
@@ -23,6 +23,7 @@ enum Message {
 pub(super) struct LogWriter {
     sender: SyncSender<Message>,
     dropped: Arc<AtomicUsize>,
+    failed: Arc<AtomicBool>,
     thread: thread::JoinHandle<()>,
 }
 
@@ -73,17 +74,21 @@ impl LogWriter {
         let (sender, receiver) = mpsc::sync_channel(QUEUE_SIZE);
         let dropped = Arc::new(AtomicUsize::new(0));
         let count = dropped.clone();
+        let failed = Arc::new(AtomicBool::new(false));
+        let stopped = failed.clone();
         let thread = thread::Builder::new().name(name.into()).spawn(move || {
             if let Err(error) = run(output, receiver, &count) {
+                // Publish failure even when the diagnostic itself blocks on stderr.
+                stopped.store(true, Ordering::Release);
                 // Logging through the facade here would enqueue to ourselves.
                 let _ = writeln!(io::stderr(), "{name} stopped: {error}");
             }
         })?;
-        Ok(Self { sender, dropped, thread })
+        Ok(Self { sender, dropped, failed, thread })
     }
 
     pub(super) fn active(&self) -> bool {
-        !self.thread.is_finished()
+        !self.failed.load(Ordering::Acquire) && !self.thread.is_finished()
     }
 
     pub(super) fn enqueue(&self, line: Arc<str>) {
@@ -140,7 +145,7 @@ fn run(mut output: Output, receiver: Receiver<Message>, dropped: &AtomicUsize) -
         let lost = dropped.swap(0, Ordering::Relaxed);
         if lost > 0 {
             output.write_line(&format_line(
-                Level::Warn, "soia::logging", &format!("Queue full, dropped {lost} log messages"),
+                Level::Warn, "soia", &format!("Queue full, dropped {lost} log messages"),
             ))?;
         }
         output.flush()?;
@@ -169,7 +174,7 @@ mod tests {
             gate.recv().unwrap();
             run(Output::File(file), receiver, &count).unwrap();
         });
-        let writer = LogWriter { sender, dropped, thread };
+        let writer = LogWriter { sender, dropped, failed: Arc::new(AtomicBool::new(false)), thread };
         writer.enqueue("first".into());
         writer.enqueue("second".into());
         assert_eq!(writer.dropped.load(Ordering::Relaxed), 1);
@@ -184,8 +189,14 @@ mod tests {
     #[test]
     fn rotation_failure_disables_the_writer_without_truncating() {
         let dir = tempfile::tempdir().unwrap();
-        let (path, writer) = LogWriter::file(dir.path()).unwrap();
+        let logger = crate::logging::Logger::new("warn,soia::player=debug");
+        assert!(logger.file.set(LogWriter::file(dir.path()).unwrap()).is_ok());
+        let (path, writer) = logger.active_file().unwrap();
+        assert_eq!(logger.mpv_filter(Level::Trace as usize), "all=trace");
         fs::create_dir(path.with_extension("prev.log")).unwrap();
+        // A blocked terminal must not keep a failed file writer or its
+        // verbose mpv subscription active.
+        let stderr = io::stderr().lock();
         writer.enqueue("x".repeat(10 * 1024 * 1024 - 1).into());
         writer.enqueue("rotate".into());
         writer.flush(None);
@@ -193,7 +204,11 @@ mod tests {
         while writer.active() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(1));
         }
-        assert!(!writer.active());
+        let stopped = !writer.active();
+        drop(stderr);
+        assert!(stopped);
+        assert!(logger.active_file().is_none());
+        assert_eq!(logger.mpv_filter(Level::Trace as usize), "all=warn");
         assert_eq!(fs::metadata(path).unwrap().len(), 10 * 1024 * 1024);
     }
 }

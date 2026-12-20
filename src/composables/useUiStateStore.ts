@@ -31,6 +31,7 @@ type OnlineSubtitleCacheClearResult = {
 let cachedUiState: UiStateObject | null = null;
 let hasCachedUiState = false;
 let pendingLoad: Promise<UiStateObject | null> | null = null;
+let settingsSaveQueue: Promise<void> = Promise.resolve();
 
 const cloneUiState = <T>(value: T): T => {
     if (value === null || value === undefined) return value;
@@ -65,15 +66,32 @@ export const loadUiState = async <T>(): Promise<T | null> => {
     return cloneUiState(state) as T | null;
 };
 
-export const saveUiState = async (state: UiStateObject): Promise<void> => {
-    const serializableState = cloneUiState(state);
-    await invoke("save_ui_state", { state: serializableState });
+export const loadSettingsState = async <T>(): Promise<T | null> => {
+    // The previous panel may still be flushing its final edits to the cache.
+    await settingsSaveQueue;
+    return loadUiState<T>();
+};
+
+const writeUiState = async (state: UiStateObject): Promise<void> => {
+    await invoke("save_ui_state", { state });
     if (hasCachedUiState) {
-        cachedUiState = mergeUiState(cachedUiState, serializableState);
+        cachedUiState = mergeUiState(cachedUiState, state);
     }
 };
 
+export const saveUiState = (state: UiStateObject): Promise<void> => {
+    const snapshot = cloneUiState(state);
+    if (!("settings" in snapshot)) return writeUiState(snapshot);
+
+    // Settings patches replace all groups. Preserve their order across mounts
+    // and let callers handle their own error without blocking subsequent saves.
+    const save = settingsSaveQueue.then(() => writeUiState(snapshot));
+    settingsSaveQueue = save.catch(() => undefined);
+    return save;
+};
+
 export const factoryReset = async (): Promise<void> => {
+    await settingsSaveQueue;
     await invoke("factory_reset");
     cachedUiState = null;
     hasCachedUiState = false;

@@ -58,7 +58,7 @@ pub(crate) fn start(app_handle: tauri::AppHandle) -> Result<(), String> {
             {
                 Ok(runtime) => runtime,
                 Err(error) => {
-                    warn!("remote control: failed to create async runtime: {error}");
+                    warn!("Failed to create async runtime: {error}");
                     return;
                 }
             };
@@ -71,10 +71,10 @@ pub(crate) fn start(app_handle: tauri::AppHandle) -> Result<(), String> {
                             control_runtime,
                         );
                         if let Err(error) = axum::serve(listener, router).await {
-                            warn!("remote control: server failed: {error}");
+                            warn!("Server failed: {error}");
                         }
                     }
-                    Err(error) => warn!("remote control: failed to adopt listener: {error}"),
+                    Err(error) => warn!("Failed to adopt listener: {error}"),
                 }
             });
         })
@@ -82,7 +82,7 @@ pub(crate) fn start(app_handle: tauri::AppHandle) -> Result<(), String> {
 
     let _ = REMOTE_CONTROL_ADDR.set(addr);
     let _ = REMOTE_CONTROL_TOKEN.set(token.unwrap_or_default());
-    info!("remote control: listening on http://{addr}");
+    info!("Listening on http://{addr}");
     Ok(())
 }
 

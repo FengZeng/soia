@@ -1,5 +1,5 @@
 use super::MediaSourceBackend;
-use crate::media_gateway::http::redact_url;
+use crate::logging::safe_origin;
 use crate::media_gateway::metrics::DownloadSpeedRecorder;
 use crate::media_gateway::range::{parse_open_ended_range, parse_single_byte_range};
 use crate::media_gateway::smb::SmbReader;
@@ -72,7 +72,7 @@ async fn handle_smb_stream_source(
     let remote_url = backend.origin();
     let download_speed_recorder =
         DownloadSpeedRecorder::new(backend.download_speed_meter.clone());
-    debug!("media gateway: fetch {}", redact_url(remote_url));
+    debug!("fetch {}", safe_origin(remote_url));
     let total_size = match backend.reader.file_size().await {
         Ok(Some(size)) => size,
         Ok(None) => {
@@ -81,8 +81,8 @@ async fn handle_smb_stream_source(
         }
         Err(error) => {
             warn!(
-                "media gateway: SMB metadata failed url={} error={error}",
-                redact_url(remote_url)
+                "SMB metadata failed origin={} error={error}",
+                safe_origin(remote_url)
             );
             return Err(error);
         }
@@ -169,8 +169,8 @@ async fn handle_smb_stream_source(
                 Ok(chunk) => chunk,
                 Err(error) => {
                     warn!(
-                        "media gateway: SMB read failed url={} offset={} length={} error={error}",
-                        redact_url(remote_url),
+                        "SMB read failed origin={} offset={} length={} error={error}",
+                        safe_origin(remote_url),
                         next,
                         length
                     );
@@ -197,8 +197,8 @@ async fn handle_smb_stream_source(
                 Ok(batch) => batch,
                 Err(error) => {
                     warn!(
-                        "media gateway: SMB pipeline read failed url={} offset={} count={} error={error}",
-                        redact_url(remote_url),
+                        "SMB pipeline read failed origin={} offset={} count={} error={error}",
+                        safe_origin(remote_url),
                         next,
                         requests.len()
                     );

@@ -1,11 +1,12 @@
 //! Local, opaque URLs for readers such as the player and the disc probe.
 //! Registering a source neither activates playback metrics nor grants LAN access.
 use super::backends::{HttpMediaSourceBackend, SmbMediaSourceBackend};
-use super::http::{is_https_url, parse_http_url, redact_url};
+use super::http::{is_https_url, parse_http_url};
 use super::listener::LOOPBACK_MEDIA_BASE_URL;
 use super::registry::{register_media_source, with_media_sources, MediaSourceRegistry};
 use super::smb::smb_media_origin;
 use super::{HttpSourceOptions, MediaSourceBackend};
+use crate::logging::safe_origin;
 use log::{debug, info};
 use std::sync::Arc;
 use url::Url;
@@ -19,7 +20,7 @@ pub(crate) fn create_loopback_media_url_with_headers(
     let mut backend = HttpMediaSourceBackend::new(parse_http_url(url)?, options);
     backend.available_at = available_at;
     let proxied = create_loopback_media_url_for_source(Arc::new(backend))?;
-    info!("media gateway: rewrote yt-dlp stream url={}", redact_url(url));
+    info!("rewrote yt-dlp stream origin={}", safe_origin(url));
     Some(proxied)
 }
 
@@ -40,7 +41,7 @@ pub(crate) fn create_loopback_http_media_url_with_options(
 ) -> Option<String> {
     let backend = HttpMediaSourceBackend::new(parse_http_url(url)?, options);
     let proxied = create_loopback_media_url_for_source(Arc::new(backend))?;
-    info!("media gateway: rewrote HTTP stream url={}", redact_url(url));
+    info!("rewrote HTTP stream origin={}", safe_origin(url));
     Some(proxied)
 }
 
@@ -62,10 +63,10 @@ fn register_loopback_smb_source(
         backend.matches_loopback_smb_source(&origin, open_url)
     });
     if let Some(token) = matching_token {
-        debug!("media gateway: reused SMB backend url={}", redact_url(&origin));
+        debug!("reused SMB backend origin={}", safe_origin(&origin));
         return Some(token);
     }
-    info!("media gateway: rewrote SMB stream url={}", redact_url(&origin));
+    info!("rewrote SMB stream origin={}", safe_origin(&origin));
     let token = uuid::Uuid::now_v7().to_string();
     registry.insert(
         token.clone(),

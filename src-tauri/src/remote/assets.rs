@@ -40,7 +40,7 @@ pub(super) fn remote_web_root(app_handle: &tauri::AppHandle) -> PathBuf {
 fn serve_remote_file(web_root: &std::path::Path, name: &str) -> Response {
     let path = web_root.join(name);
     let Ok(bytes) = std::fs::read(&path) else {
-        warn!("remote control: web asset unavailable: {}", path.display());
+        warn!("Web asset unavailable: {}", path.display());
         return (
             StatusCode::NOT_FOUND,
             "Remote web UI is not available in this build.",
