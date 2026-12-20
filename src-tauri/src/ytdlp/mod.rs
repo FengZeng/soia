@@ -148,7 +148,11 @@ fn extraction_args(
     if let Some(browser) = browser {
         args.extend(["--cookies-from-browser".to_string(), browser.to_string()]);
     }
-    args.extend(["--".to_string(), raw_url.to_string()]);
+    // Local and cast extraction must select the same part,
+    // even for an older playlist with mobile or tracking URLs.
+    let url = crate::playback_source::bilibili::video_key(raw_url)
+        .unwrap_or_else(|| raw_url.to_string());
+    args.extend(["--".to_string(), url]);
     args
 }
 

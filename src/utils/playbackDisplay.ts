@@ -1,3 +1,5 @@
+import { bilibiliPartKey } from "./bilibili";
+
 const SOIA_WEBDAV_KEY_PREFIX = "soia-webdav://";
 const SOIA_DLNA_KEY_PREFIX = "soia-dlna://";
 const SOIA_SMB_KEY_PREFIX = "soia-smb://";
@@ -133,7 +135,7 @@ const parsePlaybackDisplaySource = (key: string): PlaybackDisplaySource => {
     };
 };
 
-export const normalizePlaybackKey = (key: string): string => key;
+export const normalizePlaybackKey = (key: string): string => bilibiliPartKey(key) ?? key;
 
 const formatWebdavDisplayHost = (connectionId: string): string => {
     const trimmed = connectionId.trim();

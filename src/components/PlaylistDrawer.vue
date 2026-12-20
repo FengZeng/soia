@@ -9,6 +9,7 @@ import type {
 } from "../types/playlist";
 import { FAVORITES_PLAYLIST_ID } from "../types/playlist";
 import type { PlaylistDownloadMenu } from "../composables/usePlaylistDownloads";
+import { bilibiliPartKey } from "../utils/bilibili";
 import { getPathDisplayName } from "../utils/getPathDisplayName";
 import { getPlaybackDisplayPathWithHomePrefix } from "../utils/playbackDisplay";
 import { formatYoutubeDownloadProgress, type YoutubeDownloadProgress } from "../utils/youtubeDownloadProgress";
@@ -16,6 +17,7 @@ import PlaylistActionsMenu from "./PlaylistActionsMenu.vue";
 import PlaylistDownloadSettingsDialog from "./PlaylistDownloadSettingsDialog.vue";
 
 type PlaylistDrawerEntry = PlaylistEntry & {
+    normalizedPath: string;
     playedRatio?: number;
 };
 
@@ -105,6 +107,18 @@ const playlistItems = computed(() =>
         downloadAction: props.downloadActions?.get(entry.path),
     })),
 );
+const currentEntryPath = computed(() => {
+    const path = props.currentUrl;
+    const part = bilibiliPartKey(path);
+    if (!part) return path;
+    // A legacy playlist can contain both a bare video URL and its explicit P1.
+    let alias: string | undefined;
+    for (const entry of props.entries) {
+        if (entry.path === path) return path;
+        if (!alias && entry.normalizedPath === part) alias = entry.path;
+    }
+    return alias;
+});
 const favoritesPlaylist = computed(
     () =>
         props.playlists.find((item) => item.id === FAVORITES_PLAYLIST_ID) ?? null,
@@ -977,7 +991,7 @@ watch(
                             class="playlist-drawer__item"
                             :class="{
                                 'playlist-drawer__item--active':
-                                    entry.path === props.currentUrl,
+                                    entry.path === currentEntryPath,
                             }"
                             :style="getItemStyle(entry)"
                             role="button"

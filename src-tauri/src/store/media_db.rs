@@ -114,6 +114,7 @@ pub(crate) fn ensure_schema(conn: &mut Connection) -> Result<(), String> {
     ensure_local_device_record(&tx)?;
     ensure_sync_state_rows(&tx)?;
     ensure_playlist_state(&tx)?;
+    super::playback_store::normalize_bilibili_history(&tx)?;
     #[cfg(desktop)]
     super::youtube_downloads::ensure_index(&tx)?;
     if version != SCHEMA_VERSION {

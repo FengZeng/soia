@@ -120,7 +120,7 @@ fn refresh_pending_play_history_entry(
     current_playback_key: Option<&str>,
     snapshot: protocol::PlaybackSnapshotDto,
 ) {
-    if current_playback_key != Some(entry.path.as_str()) {
+    if current_playback_key.map(store::play_history::history_key).as_deref() != Some(entry.path.as_str()) {
         return;
     }
     if snapshot.position.is_finite() && snapshot.position > 0.0 {

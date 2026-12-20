@@ -5,6 +5,7 @@ use tauri::{Emitter, Manager};
 
 use crate::core::playback_loading::{DownloadedPlaybackFallback, PendingPlaybackLoad};
 use crate::core::playback_service::{PlaybackOutputTarget, PlaybackService};
+use crate::playback_source::bilibili;
 use crate::protocol::{
     CastSnapshotDto, ContinuePlaylistSourceOperationDto, PlaylistSourceClientActionDto,
     PlaylistSourceContinuationResultDto, PreparePlaylistSourceOperationDto,
@@ -304,7 +305,7 @@ fn source_load_error_or_superseded(
         .unwrap_or(Ok(None))
 }
 
-// A rejected YouTube page never reaches loadfile, so it cannot replace the
+// A rejected webpage never reaches loadfile, so it cannot replace the
 // previous local item. A public Stop would also cancel the *new* retry target.
 async fn fail_visible_preparation<T>(
     app: &tauri::AppHandle,
@@ -333,7 +334,7 @@ fn apply_preparation_failure(
     stop_local: impl FnOnce() -> Result<(), String>,
 ) -> crate::protocol::PlaybackSnapshotDto {
     let should_stop = output == PlaybackOutputTarget::LocalMpv
-        && YoutubePage::parse(key).is_some()
+        && crate::playback_source::requires_extraction(key)
         && playback.current().playback_key.is_some();
     let stopped = should_stop && stop_local().inspect_err(|reason| {
         log::warn!("Failed to stop previous local playback: {reason}");
@@ -678,6 +679,23 @@ async fn prepare_playlist_source_operation_data(
     if matches!(YoutubePage::parse(source), Some(YoutubePage::Playlist)) {
         let result = crate::ytdlp::resolve_playlist(app, source, Some(generation)).await;
         return youtube_playlist_operation(source, preferred_title, result);
+    }
+
+    if let Some(selection) = bilibili::resolve(app, source).await? {
+        return Ok(match selection {
+            bilibili::Selection::Video(key) => direct_playlist_source_playback(key, preferred_title, None, None),
+            bilibili::Selection::Playlist { playlist, current } => {
+                let entry = &playlist.entries[current];
+                PreparedPlaylistSourceOperation::ClientActionRequired {
+                    playback_key: entry.path.clone(),
+                    playback_title: entry.title.clone().or(preferred_title),
+                    source_label: source.split(['?', '#']).next().unwrap_or(source).to_string(),
+                    prepared_playlist: playlist,
+                    is_live_playback: Some(false),
+                    playlist_entry_count: None,
+                }
+            }
+        });
     }
 
     if !is_playlist_source(source) {

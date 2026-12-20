@@ -1,4 +1,5 @@
 use crate::store::media_db;
+use crate::playback_source::bilibili;
 use crate::protocol::{PlaylistLoopModeDto, PlaylistSnapshotDto, PlaylistSortModeDto, PlaylistSummaryDto};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use std::collections::HashSet;
@@ -655,9 +656,10 @@ fn resolve_navigation_from_connection(
     if current_path.is_empty() || (is_end_of_file && context.is_loop_one) {
         return Ok(None);
     }
-    let Some(playlist_id) = resolve_playlist_id_from_connection(conn, current_path, context)? else {
+    let Some((playlist_id, entry_path)) = resolve_playlist_entry_from_connection(conn, current_path, context)? else {
         return Ok(None);
     };
+    let current_path = entry_path.as_str();
     let entry = match (context.loop_mode, context.sort_mode) {
         (PlaylistLoopMode::Shuffle, _) => {
             random_entry_from_connection(conn, &playlist_id, current_path)?
@@ -835,7 +837,7 @@ fn title_for_path_from_connection(
     if path.is_empty() {
         return Ok(None);
     }
-    let Some(playlist_id) = resolve_playlist_id_from_connection(conn, path, context)? else {
+    let Some((playlist_id, path)) = resolve_playlist_entry_from_connection(conn, path, context)? else {
         return Ok(None);
     };
     conn.query_row(
@@ -848,11 +850,11 @@ fn title_for_path_from_connection(
     .map_err(|error| error.to_string())
 }
 
-fn resolve_playlist_id_from_connection(
+fn resolve_playlist_entry_from_connection(
     conn: &Connection,
     path: &str,
     context: &PlaylistNavigationContext,
-) -> Result<Option<String>, String> {
+) -> Result<Option<(String, String)>, String> {
     for playlist_id in [
         context.playback_playlist_id.as_deref(),
         context.active_playlist_id.as_deref(),
@@ -868,10 +870,15 @@ fn resolve_playlist_id_from_connection(
             )
             .map_err(|error| error.to_string())?;
         if exists {
-            return Ok(Some(playlist_id.to_string()));
+            return Ok(Some((playlist_id.to_string(), path.to_owned())));
+        }
+        // An alias in the playing playlist takes precedence over a matching
+        // URL in a different playlist, e.g. a copy saved in Favorites.
+        if let Some(video) = bilibili::video_identity(path) {
+            return resolve_bilibili_entry(conn, context, path, video);
         }
     }
-    conn.query_row(
+    let exact = conn.query_row(
         "SELECT p.id
          FROM playlists p
          JOIN playlist_entries e ON e.playlist_id = p.id
@@ -879,10 +886,44 @@ fn resolve_playlist_id_from_connection(
          ORDER BY p.order_index DESC, p.created_at DESC
          LIMIT 1",
         [path],
-        |row| row.get(0),
+        |row| row.get::<_, String>(0),
     )
     .optional()
-    .map_err(|error| error.to_string())
+    .map_err(|error| error.to_string())?;
+    if let Some(id) = exact {
+        return Ok(Some((id, path.to_owned())));
+    }
+    let Some(video) = bilibili::video_identity(path) else { return Ok(None); };
+    resolve_bilibili_entry(conn, context, path, video)
+}
+
+fn resolve_bilibili_entry(
+    conn: &Connection,
+    context: &PlaylistNavigationContext,
+    path: &str,
+    video: (String, u32),
+) -> Result<Option<(String, String)>, String> {
+    // History now uses a stable video URL. An older playlist may still hold
+    // the original AV/mobile/tracking link. Return its actual path so the
+    // adjacent-entry query navigates from that item, even for the first part.
+    let mut stmt = conn.prepare(
+        "SELECT e.playlist_id, e.path FROM playlist_entries e
+         JOIN playlists p ON e.playlist_id = p.id
+         WHERE e.path LIKE '%bilibili.com%/video/%'
+           AND (instr(e.path, ?1) > 0 OR e.path LIKE '%/video/av%')
+         ORDER BY e.playlist_id = ?2 DESC, e.playlist_id = ?3 DESC, e.path = ?4 DESC,
+                  p.order_index DESC, p.created_at DESC, e.order_index"
+    ).map_err(|e| e.to_string())?;
+    let rows = stmt.query_map(params![video.0, context.playback_playlist_id, context.active_playlist_id, path],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    ).map_err(|e| e.to_string())?;
+    for row in rows {
+        let (id, candidate) = row.map_err(|e| e.to_string())?;
+        if bilibili::video_identity(&candidate).as_ref() == Some(&video) {
+            return Ok(Some((id, candidate)));
+        }
+    }
+    Ok(None)
 }
 
 fn entries_for_navigation(conn: &Connection, playlist_id: &str) -> Result<Vec<PlaylistEntry>, String> {

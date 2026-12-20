@@ -1,5 +1,6 @@
 use crate::protocol::PlaybackSnapshotDto;
 use crate::store::media_db;
+use crate::store::play_history::history_key;
 use rusqlite::{params, Connection, OptionalExtension};
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -48,7 +49,7 @@ fn load_from_connection(conn: &Connection, path: &str) -> Result<TrackPreference
         "SELECT selected_audio_track_id, selected_subtitle_track_id,
                 selected_audio_track_path, selected_subtitle_track_path
          FROM play_history WHERE path = ?1",
-        [path],
+        [history_key(path)],
         |row| Ok(TrackPreferences {
             selected_audio_track_id: row.get(0)?,
             selected_subtitle_track_id: row.get(1)?,
@@ -100,7 +101,7 @@ pub(super) fn save_to_connection(
              {id_column} = excluded.{id_column}, {path_column} = excluded.{path_column},
              updated_at = excluded.updated_at, record_version = play_history.record_version + 1,
              last_modified_by_device_id = excluded.last_modified_by_device_id, sync_status = 1"),
-        params![media_db::new_uuid(), path, snapshot.title.as_deref().unwrap_or(""),
+        params![media_db::new_uuid(), history_key(path), snapshot.title.as_deref().unwrap_or(""),
             snapshot.position.max(0.0), snapshot.duration.max(0.0), now, device_id, track_id,
             external_path.filter(|value| !value.is_empty())],
     ).map_err(|e| e.to_string())?;

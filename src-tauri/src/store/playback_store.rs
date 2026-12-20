@@ -1,5 +1,5 @@
 use crate::store::media_db;
-use crate::store::play_history::PlayHistoryEntry;
+use crate::store::play_history::{history_key, PlayHistoryEntry};
 use rusqlite::{params, params_from_iter, OptionalExtension, Transaction};
 
 const RESUME_FROM_START_THRESHOLD: f64 = 0.99;
@@ -135,6 +135,108 @@ fn collect_rows<T>(rows: impl Iterator<Item = rusqlite::Result<T>>) -> Result<Ve
     rows.map(|row| row.map_err(|e| e.to_string())).collect()
 }
 
+// Older versions stored the pasted URL, including mobile hosts and tracking
+// parameters. Reconcile those rows in the startup transaction before any
+// resume or track lookup. A second startup with canonical paths writes nothing.
+pub(super) fn normalize_bilibili_history(tx: &Transaction<'_>) -> Result<(), String> {
+    struct Alias {
+        id: String,
+        path: String,
+        version: i64,
+        audio: String,
+        subs: String,
+    }
+    fn merge_tracks<'a>(values: impl Iterator<Item = &'a str>) -> Option<String> {
+        let mut tracks = Vec::new();
+        for value in values {
+            for path in serde_json::from_str::<Vec<String>>(value).ok()? {
+                if !tracks.contains(&path) { tracks.push(path); }
+            }
+        }
+        Some(serialize_external_tracks(&tracks))
+    }
+    let mut groups = std::collections::HashMap::<String, Vec<Alias>>::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT id, path, record_version, external_audio, external_sub
+             FROM play_history WHERE path LIKE '%bilibili.com%'
+             ORDER BY last_played_at DESC, updated_at DESC, id"
+        ).map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([], |row| Ok(Alias {
+            id: row.get(0)?, path: row.get(1)?, version: row.get(2)?,
+            audio: row.get(3)?, subs: row.get(4)?,
+        })).map_err(|e| e.to_string())?;
+        for row in rows {
+            let row = row.map_err(|e| e.to_string())?;
+            if let Some(key) = crate::playback_source::bilibili::video_key(&row.path) {
+                groups.entry(key).or_default().push(row);
+            }
+        }
+    }
+    groups.retain(|key, rows| rows.len() > 1 || rows[0].path != *key);
+    if groups.is_empty() {
+        return Ok(());
+    }
+    let now = media_db::now_millis();
+    let device = media_db::local_device_id(tx)?;
+    for (key, rows) in groups {
+        // The latest playback wins, even after a rewind. Preserve pins, track
+        // choices and attached files from earlier visits to the same part.
+        let latest = &rows[0];
+        let (audio, subs) = if rows.len() == 1 {
+            (None, None)
+        } else {
+            let audio = merge_tracks(rows.iter().map(|row| row.audio.as_str()));
+            let subs = merge_tracks(rows.iter().map(|row| row.subs.as_str()));
+            if audio.is_none() || subs.is_none() {
+                log::warn!("Skipped merging Bilibili history with unreadable external tracks");
+                continue;
+            }
+            (audio, subs)
+        };
+        let mut duplicates = Vec::new();
+        for prior in &rows[1..] {
+            // A track selection may have inserted a placeholder without a
+            // playback clock. A real rewind to zero has a known duration.
+            tx.execute(
+                "UPDATE play_history AS current SET
+                   is_pinned = MAX(current.is_pinned, old.is_pinned),
+                   title = COALESCE(NULLIF(current.title, ''), old.title),
+                   last_position = CASE WHEN current.last_position = 0 AND current.duration = 0
+                       THEN old.last_position ELSE current.last_position END,
+                   duration = CASE WHEN current.last_position = 0 AND current.duration = 0
+                       THEN old.duration ELSE current.duration END,
+                   selected_audio_track_path = CASE WHEN current.selected_audio_track_id IS NULL
+                       THEN old.selected_audio_track_path ELSE current.selected_audio_track_path END,
+                   selected_subtitle_track_path = CASE WHEN current.selected_subtitle_track_id IS NULL
+                       THEN old.selected_subtitle_track_path ELSE current.selected_subtitle_track_path END,
+                   selected_audio_track_id = COALESCE(current.selected_audio_track_id, old.selected_audio_track_id),
+                   selected_subtitle_track_id = COALESCE(current.selected_subtitle_track_id, old.selected_subtitle_track_id)
+                 FROM play_history AS old WHERE current.id = ?1 AND old.id = ?2",
+                params![latest.id, prior.id],
+            ).map_err(|e| e.to_string())?;
+            duplicates.push(DeleteCandidate {
+                id: prior.id.clone(), record_version: prior.version,
+                payload: serde_json::json!({ "path": prior.path }).to_string(),
+            });
+        }
+        if !duplicates.is_empty() {
+            write_tombstones(tx, "play_history", &duplicates, &device, now)?;
+            let ids = duplicates.into_iter().map(|row| row.id).collect::<Vec<_>>();
+            delete_rows_by_ids(tx, "play_history", &ids)?;
+            touch_sync_state(tx, "tombstones", now)?;
+        }
+        tx.execute(
+            "UPDATE play_history SET path = ?1, external_audio = COALESCE(?2, external_audio),
+               external_sub = COALESCE(?3, external_sub),
+               updated_at = ?4, last_modified_by_device_id = ?5, sync_status = 1,
+               record_version = record_version + 1 WHERE id = ?6",
+            params![key, audio, subs, now, device, latest.id],
+        ).map_err(|e| e.to_string())?;
+    }
+    touch_sync_state(tx, "play_history", now)
+}
+
 fn touch_sync_state(tx: &Transaction<'_>, scope: &str, now: i64) -> Result<(), String> {
     tx.execute(
         "UPDATE sync_state
@@ -226,7 +328,7 @@ fn select_play_history_delete_candidates(
     let mut stmt = tx.prepare(&sql).map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map(
-            params_from_iter(entries.iter().map(|entry| &entry.path)),
+            params_from_iter(entries.iter().map(|entry| history_key(&entry.path))),
             |row| {
                 let path: String = row.get(1)?;
                 let payload = serde_json::json!({ "path": path }).to_string();
@@ -288,7 +390,7 @@ fn upsert_play_history_entries(
     for entry in entries {
         stmt.execute(params![
             media_db::normalize_uuid_or_new(&entry.id),
-            entry.path,
+            history_key(&entry.path),
             entry.title,
             entry.last_position,
             entry.duration,
@@ -316,7 +418,7 @@ fn upsert_play_history_progress_entry(
         PLAY_HISTORY_PROGRESS_UPSERT_SQL,
         params![
             media_db::normalize_uuid_or_new(&entry.id),
-            entry.path,
+            history_key(&entry.path),
             entry.title,
             entry.last_position,
             entry.duration,
@@ -392,7 +494,7 @@ pub(crate) fn resolve_resume_position(
     let history = conn
         .query_row(
             "SELECT last_position, duration, is_live_playback FROM play_history WHERE path = ?1",
-            [path],
+            [history_key(path)],
             |row| Ok(((row.get(0)?, row.get(1)?), row.get::<_, bool>(2)?)),
         )
         .optional()

@@ -1,5 +1,12 @@
 use crate::store::playback_store;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
+
+/// History and track choices share one row per part. Playlist navigation
+/// still uses the original entry path, including an explicit first page.
+pub(crate) fn history_key(path: &str) -> Cow<'_, str> {
+    crate::playback_source::bilibili::video_key(path).map_or(Cow::Borrowed(path), Cow::Owned)
+}
 
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]

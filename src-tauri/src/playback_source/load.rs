@@ -189,8 +189,7 @@ fn prepare_direct_source_result(
 ) -> Result<PreparedPlaybackSource, String> {
     let (resolved_media, resolution_error) = match resolution {
         Ok(media) => (media, None),
-        // mpv's built-in extractor is disabled. A YouTube page cannot play as a native stream.
-        Err(error) if crate::ytdlp::YoutubePage::parse(&url).is_some() => return Err(error),
+        Err(error) if super::requires_extraction(&url) => return Err(error),
         // Other URLs may still point to native media, including extensionless streams.
         Err(error) => (None, Some(error)),
     };

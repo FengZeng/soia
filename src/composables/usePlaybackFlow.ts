@@ -10,6 +10,7 @@ import {
     type SourceLoadState,
 } from "./usePlaybackLoadingState";
 import { loadUiState } from "./useUiStateStore";
+import { bilibiliPartKey } from "../utils/bilibili";
 import { isLikelyLivePlaybackSource } from "../utils/livePlayback";
 import {
     ALLOW_URL_INPUT_DURING_PLAYBACK_SETTING_LABEL,
@@ -47,6 +48,7 @@ type PendingPlaybackRequest = {
     sourceKeys: Set<string>;
     hasStartedLoad: boolean;
     hasPreparedLoad: boolean;
+    continuingPlaylist?: boolean;
     retry: () => Promise<unknown>;
 };
 
@@ -292,6 +294,11 @@ export const usePlaybackFlow = ({
     const rememberPreferredTitle = (url: string, preferredTitle?: string) => {
         const normalizedPreferredTitle = preferredTitle?.trim() || "";
         if (!normalizedPreferredTitle) return "";
+        const part = bilibiliPartKey(url);
+        if (part) {
+            preferredTitleByUrl.set(part, normalizedPreferredTitle);
+            return normalizedPreferredTitle;
+        }
         const fileNameFromUrl = (() => {
             try {
                 const parsed = new URL(url);
@@ -314,10 +321,21 @@ export const usePlaybackFlow = ({
         return normalizedWithExtension;
     };
 
-    const applyResolvedMediaTitle = (url: string, title?: string | null) => {
+    const applyResolvedMediaTitle = (
+        url: string,
+        title: string | null | undefined,
+        requestedKey: string,
+        preferredTitle?: string,
+    ) => {
+        if (!url || player.state.media.url !== url) return;
         const normalizedTitle = title?.trim() || "";
-        if (!normalizedTitle) return;
-        if (player.state.media.url !== url) return;
+        if (!normalizedTitle) {
+            const part = bilibiliPartKey(url);
+            if (preferredTitle?.trim() && (!part || part === bilibiliPartKey(requestedKey))) {
+                player.state.media.title = rememberPreferredTitle(url, preferredTitle);
+            }
+            return;
+        }
         player.state.media.title = rememberPreferredTitle(url, normalizedTitle);
         history.updateTitle(url, player.state.media.title);
     };
@@ -452,6 +470,15 @@ export const usePlaybackFlow = ({
     const isUnrelatedContinuation = (generation: number, continuationOf?: number) =>
         continuationOf !== undefined && currentLoadGeneration !== continuationOf && currentLoadGeneration !== generation;
 
+    const setEventSource = (playbackKey: string, isLocalRequest: boolean) => {
+        // Core-driven navigation can reach file_loaded before mpv reports the new title.
+        // A local Bilibili import can also resolve a collection link to a different video.
+        if (player.state.media.url !== playbackKey && (!isLocalRequest || bilibiliPartKey(playbackKey))) {
+            player.state.media.title = resolveMediaTitle("", playbackKey);
+        }
+        player.state.media.url = playbackKey;
+    };
+
     const onPlaybackLoadStarted = ({ generation, playbackKey, requestId, revision, continuationOf }: PlaybackLoadStartedPayload) => {
         if (isRetiredLoadGeneration(generation) || isUnrelatedContinuation(generation, continuationOf)) return;
         const isLocalRequest = requestId?.startsWith(`${playlistSourceClientId}-`);
@@ -481,9 +508,15 @@ export const usePlaybackFlow = ({
             pendingLoadRequest.hasStartedLoad = true;
             pendingLoadRequest.sourceKeys.add(playbackKey);
             if (!pendingLoadRequest.hasPreparedLoad) pendingLoadRequest.key = playbackKey;
+            // Core starts the selected part only after the import commits.
+            // Retrying a failed extraction must not create another playlist.
+            if (pendingLoadRequest.continuingPlaylist) {
+                const part = bilibiliPartKey(playbackKey);
+                if (part) pendingLoadRequest.retry = () => playSource(playbackKey, preferredTitleByUrl.get(part));
+            }
         }
         if (currentPreparedGeneration !== generation) {
-            player.state.media.url = playbackKey;
+            setEventSource(playbackKey, !!isLocalRequest);
             if (isLoading.value) loadingUrl.value = playbackKey;
         }
         if (latestSourceLoadState && completedLoadGeneration !== generation) {
@@ -523,7 +556,7 @@ export const usePlaybackFlow = ({
         currentLoadKey = playbackKey;
         currentPreparedGeneration = generation;
         currentPreparedKey = playbackKey;
-        player.state.media.url = playbackKey;
+        setEventSource(playbackKey, !!isLocalRequest);
         loadingUrl.value = playbackKey;
         pendingResume.value = { url: playbackKey, position: resumePosition };
     };
@@ -579,20 +612,14 @@ export const usePlaybackFlow = ({
         }
         pendingLoadRequest = null;
         const playbackKey = result.playbackKey?.trim() || requestedKey;
-        player.state.media.url = playbackKey;
+        setEventSource(playbackKey, true);
         if (isLoading.value) {
             loadingUrl.value = playbackKey;
-        }
-        if (preferredTitle?.trim()) {
-            player.state.media.title = rememberPreferredTitle(
-                playbackKey,
-                preferredTitle,
-            );
         }
         if (result.isLivePlayback) {
             player.state.media.isLivePlayback = true;
         }
-        applyResolvedMediaTitle(playbackKey, result.title);
+        applyResolvedMediaTitle(playbackKey, result.title, requestedKey, preferredTitle);
     };
 
     const playPath = async (
@@ -625,6 +652,7 @@ export const usePlaybackFlow = ({
             action.sourceLabel ?? undefined,
         );
         if (request.id !== loadRequestId) return;
+        request.continuingPlaylist = true;
         const result = await playlistSourceClient.continue({
             clientId: request.contextId,
             operationId: action.operationId,
@@ -689,7 +717,7 @@ export const usePlaybackFlow = ({
             ? prepared.playlistEntryCount
             : prepared.playlistEntryCount;
         if (playbackKey) {
-            player.state.media.url = playbackKey;
+            setEventSource(playbackKey, true);
             if (isLivePlayback) {
                 livePlaybackKeys.add(playbackKey);
                 nonLivePlaybackKeys.delete(playbackKey);
@@ -706,13 +734,7 @@ export const usePlaybackFlow = ({
             }
         }
         player.state.media.isLivePlayback = isLivePlayback;
-        if (preferredTitle?.trim() && playbackKey) {
-            player.state.media.title = rememberPreferredTitle(
-                playbackKey,
-                preferredTitle,
-            );
-        }
-        if (playbackKey) applyResolvedMediaTitle(playbackKey, result.title);
+        applyResolvedMediaTitle(playbackKey, result.title, requestedKey, preferredTitle);
         return result;
     };
 
@@ -766,6 +788,10 @@ export const usePlaybackFlow = ({
 
     const onPlayHistory = async (entry: HistoryEntry) => {
         const preferredTitle = entry.title?.trim() || "";
+        if (bilibiliPartKey(entry.path)) {
+            await playPath(entry.path, preferredTitle);
+            return;
+        }
         await preparePlaylistSourceOperation([entry.path], preferredTitle);
     };
 
@@ -797,6 +823,8 @@ export const usePlaybackFlow = ({
     };
 
     const resolveMediaTitle = (incomingTitle: string, currentUrl: string) => {
+        const part = bilibiliPartKey(currentUrl);
+        if (part) return preferredTitleByUrl.get(part) ?? incomingTitle.trim();
         const preferred = preferredTitleByUrl.get(currentUrl)?.trim() || "";
         if (preferred) return preferred;
         const preferredByKey =
@@ -864,7 +892,7 @@ export const usePlaybackFlow = ({
         if (failedLoadRetry) {
             await failedLoadRetry();
         } else {
-            await playSource(url, preferredTitleByUrl.get(url));
+            await playSource(url, preferredTitleByUrl.get(bilibiliPartKey(url) ?? url));
         }
     };
 
