@@ -75,14 +75,44 @@ impl ProgressiveRemuxFormat {
     }
 }
 
+enum RemuxOutcome {
+    Tail(i64),
+    ProducerFailed,
+}
+
+/// Only the newest GET may publish its outcome, and no GET may still be writing.
+#[derive(Default)]
+struct RemuxDelivery {
+    latest_get: u64,
+    active_gets: usize,
+    outcome: Option<RemuxOutcome>,
+}
+
+impl RemuxDelivery {
+    fn completed_tail(&self) -> Option<(u64, i64)> {
+        match self.outcome {
+            Some(RemuxOutcome::Tail(us)) if self.active_gets == 0 => Some((self.latest_get, us)),
+            _ => None,
+        }
+    }
+
+    fn failed_get(&self) -> Option<u64> {
+        (self.active_gets == 0 && matches!(self.outcome, Some(RemuxOutcome::ProducerFailed)))
+            .then_some(self.latest_get)
+    }
+}
+
 /// Each GET owns a separate worker. The router may drop its future on lease
 /// revocation, and another GET for the same URL must not inherit its cancellation.
-struct ProgressiveTransfer {
+struct ProgressiveTransfer<'a> {
     id: u64,
+    delivery: &'a Mutex<RemuxDelivery>,
+    whole_request: bool,
     started: Instant,
     cancelled: Arc<AtomicBool>,
     bytes_written: u64,
     end: TransferEnd,
+    tail_us: Option<i64>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -95,26 +125,61 @@ enum TransferEnd {
     Eof,
 }
 
-impl ProgressiveTransfer {
-    fn new(id: u64) -> Self {
+impl<'a> ProgressiveTransfer<'a> {
+    fn new(delivery: &'a Mutex<RemuxDelivery>, range: Option<&str>) -> Self {
+        let mut state = delivery.lock().unwrap_or_else(|error| error.into_inner());
+        let id = NEXT_REMUX_ID.fetch_add(1, Ordering::Relaxed);
+        state.latest_get = id;
+        state.active_gets += 1;
+        state.outcome = None;
         Self {
             id,
+            delivery,
+            // Even a ranged probe currently receives a 200 from this backend.
+            // Only an explicit request from the beginning can establish delivery.
+            whole_request: range.is_none_or(|value| value.trim().eq_ignore_ascii_case("bytes=0-")),
             started: Instant::now(),
             cancelled: Arc::new(AtomicBool::new(false)),
             bytes_written: 0,
             end: TransferEnd::Dropped,
+            tail_us: None,
         }
+    }
+
+    /// Called only after every output packet has been written to the socket.
+    fn finish(mut self, result: Result<RemuxEnd, String>) -> Result<(), String> {
+        self.end = match &result {
+            Ok(RemuxEnd::Eof { tail_us }) => {
+                self.tail_us = *tail_us;
+                TransferEnd::Eof
+            }
+            Ok(RemuxEnd::Cancelled) => TransferEnd::Cancelled,
+            Err(_) => TransferEnd::ProducerFailed,
+        };
+        result.map(|_| ())
     }
 }
 
-impl Drop for ProgressiveTransfer {
+impl Drop for ProgressiveTransfer<'_> {
     fn drop(&mut self) {
         if matches!(self.end, TransferEnd::Dropped | TransferEnd::Cancelled | TransferEnd::WriteFailed) {
             self.cancelled.store(true, Ordering::Release);
         }
+        {
+            let mut state = self.delivery.lock().unwrap_or_else(|error| error.into_inner());
+            state.active_gets -= 1;
+            if state.latest_get == self.id && self.whole_request {
+                state.outcome = match self.end {
+                    TransferEnd::Eof if self.bytes_written > 0 => self.tail_us.map(RemuxOutcome::Tail),
+                    // Opening either input can fail before the first packet.
+                    TransferEnd::ProducerFailed => Some(RemuxOutcome::ProducerFailed),
+                    _ => None,
+                };
+            }
+        }
         info!(
-            "casting: remux_id={} transfer={:?} bytes_written={} elapsed_ms={}",
-            self.id, self.end, self.bytes_written, self.started.elapsed().as_millis(),
+            "casting: remux_id={} transfer={:?} bytes_written={} elapsed_ms={} tail_us={:?}",
+            self.id, self.end, self.bytes_written, self.started.elapsed().as_millis(), self.tail_us,
         );
     }
 }
@@ -126,6 +191,7 @@ pub(crate) struct ProgressiveRemuxBackend {
     origin: String,
     input: CmafInput,
     output_format: ProgressiveRemuxFormat,
+    delivery: Mutex<RemuxDelivery>,
     cancelled: Arc<AtomicBool>,
     cancel_notify: Arc<Notify>,
     download_speed_meter: crate::media_gateway::DownloadSpeedMeterHandle,
@@ -147,6 +213,7 @@ impl ProgressiveRemuxBackend {
                 audio: audio_input,
             },
             output_format,
+            delivery: Mutex::default(),
             cancelled: Arc::new(AtomicBool::new(false)),
             cancel_notify: Arc::new(Notify::new()),
             download_speed_meter,
@@ -162,14 +229,23 @@ impl ProgressiveRemuxBackend {
         self.cancel_notify.notify_waiters();
     }
 
-    async fn stream(&self, stream: &mut tokio::net::TcpStream, range: Option<&str>) -> Result<(), String> {
+    fn active_delivery(&self) -> Option<std::sync::MutexGuard<'_, RemuxDelivery>> {
+        let delivery = self.delivery.lock().unwrap_or_else(|error| error.into_inner());
+        (!self.cancelled.load(Ordering::Acquire)).then_some(delivery)
+    }
+
+    async fn stream(
+        &self,
+        stream: &mut tokio::net::TcpStream,
+        range: Option<&str>,
+        mut transfer: ProgressiveTransfer<'_>,
+    ) -> Result<(), String> {
         let shutdown = self.cancel_notify.notified();
         if self.cancelled.load(Ordering::Acquire) {
             return Ok(());
         }
         let (packets, mut receiver) = tokio::sync::mpsc::channel(8);
-        let input = ffmpeg_remux_input(&self.input);
-        let mut transfer = ProgressiveTransfer::new(input.id);
+        let input = ffmpeg_remux_input(&self.input, transfer.id);
         info!(
             "casting: remux_source={} remux_id={} {} GET started range_requested={} open_range_start={:?}",
             self.source_number, input.id, self.output_format.label(), range.is_some(),
@@ -203,15 +279,12 @@ impl ProgressiveRemuxBackend {
                 return Err(error.to_string());
             }
         }
-        let result = producer.await
-            .map_err(|_| "FFmpeg remux worker failed".to_string())
-            .and_then(|result| result);
-        transfer.end = match &result {
-            Ok(RemuxEnd::Eof) => TransferEnd::Eof,
-            Ok(RemuxEnd::Cancelled) => TransferEnd::Cancelled,
-            Err(_) => TransferEnd::ProducerFailed,
+        let result = match producer.await {
+            Ok(result) => result,
+            Err(error) if error.is_cancelled() => Ok(RemuxEnd::Cancelled),
+            Err(_) => Err("FFmpeg remux worker failed".to_string()),
         };
-        result.map(|_| ())
+        transfer.finish(result)
     }
 }
 
@@ -228,6 +301,14 @@ impl crate::media_gateway::MediaSourceBackend for ProgressiveRemuxBackend {
         &self.download_speed_meter
     }
 
+    fn remux_tail_delivery(&self) -> Option<(u64, i64)> {
+        self.active_delivery()?.completed_tail()
+    }
+
+    fn remux_failure(&self) -> Option<u64> {
+        self.active_delivery()?.failed_get()
+    }
+
     fn shutdown(&self) {
         self.cancel();
     }
@@ -239,13 +320,13 @@ impl crate::media_gateway::MediaSourceBackend for ProgressiveRemuxBackend {
         method: &'a str,
         range: Option<&'a str>,
     ) -> futures_util::future::BoxFuture<'a, Result<(), String>> {
-        Box::pin(async move {
-            if method == "HEAD" {
-                write_progressive_remux_headers(stream, self.output_format).await
-            } else {
-                self.stream(stream, range).await
-            }
-        })
+        if method == "GET" {
+            // Invalidate previous evidence before the router can drop an unpolled GET.
+            let transfer = ProgressiveTransfer::new(&self.delivery, range);
+            Box::pin(self.stream(stream, range, transfer))
+        } else {
+            Box::pin(write_progressive_remux_headers(stream, self.output_format))
+        }
     }
 }
 
@@ -269,9 +350,9 @@ struct CmafInput {
     audio: crate::media_gateway::FfmpegAvioInput,
 }
 
-fn ffmpeg_remux_input(input: &CmafInput) -> crate::ffmpeg::remux::RemuxInput {
+fn ffmpeg_remux_input(input: &CmafInput, id: u64) -> crate::ffmpeg::remux::RemuxInput {
     crate::ffmpeg::remux::RemuxInput {
-        id: NEXT_REMUX_ID.fetch_add(1, Ordering::Relaxed),
+        id,
         video: crate::ffmpeg::remux::StreamInput {
             source: input.video.clone(),
         },
@@ -293,7 +374,7 @@ enum CmafProducerState {
 impl From<Result<RemuxEnd, String>> for CmafProducerState {
     fn from(result: Result<RemuxEnd, String>) -> Self {
         match result {
-            Ok(RemuxEnd::Eof) => Self::Finished,
+            Ok(RemuxEnd::Eof { .. }) => Self::Finished,
             Ok(RemuxEnd::Cancelled) => Self::Cancelled,
             Err(error) => Self::Failed(error),
         }
@@ -441,10 +522,10 @@ async fn run_cmaf_producer(session: Arc<HlsCmafSession>) -> Result<RemuxEnd, Str
     if session.cancelled.load(Ordering::Acquire) {
         return Ok(RemuxEnd::Cancelled);
     }
-    let input = ffmpeg_remux_input(&session.input);
+    let id = NEXT_REMUX_ID.fetch_add(1, Ordering::Relaxed);
+    let input = ffmpeg_remux_input(&session.input, id);
     let output_dir = session.output_dir.clone();
     let cancelled = session.cancelled.clone();
-    let id = input.id;
     info!("casting: remux_id={id} FFmpeg API CMAF producer started");
     let producer = tokio::task::spawn_blocking(move || {
         crate::ffmpeg::remux::remux_hls(
@@ -501,32 +582,157 @@ fn remove_stale_cmaf_directories() {
 #[cfg(test)]
 mod tests {
     use super::{
-        CmafProducerState, Ordering, ProgressiveRemuxFormat, ProgressiveTransfer, RemuxEnd, TransferEnd, FMP4_MIME_TYPE,
-        MPEGTS_MIME_TYPE,
+        CmafProducerState, Mutex, Ordering, ProgressiveRemuxFormat, ProgressiveTransfer, RemuxDelivery,
+        RemuxEnd, TransferEnd, FMP4_MIME_TYPE, MPEGTS_MIME_TYPE,
     };
+
+    const EOF: RemuxEnd = RemuxEnd::Eof { tail_us: Some(550_000_000) };
+
+    fn written_get<'a>(delivery: &'a Mutex<RemuxDelivery>, range: Option<&str>) -> ProgressiveTransfer<'a> {
+        let mut transfer = ProgressiveTransfer::new(delivery, range);
+        transfer.bytes_written = 188;
+        transfer
+    }
+
+    #[test]
+    fn only_a_whole_remux_response_with_a_known_tail_is_evidence() {
+        let delivery = Mutex::<RemuxDelivery>::default();
+        let tail = || delivery.lock().unwrap().completed_tail();
+        for range in [None, Some("bytes=0-")] {
+            let transfer = written_get(&delivery, range);
+            let id = transfer.id;
+            assert_eq!(tail(), None);
+            transfer.finish(Ok(EOF)).unwrap();
+            assert_eq!(tail(), Some((id, 550_000_000)));
+        }
+        for range in ["bytes=1-", "bytes=0-187", "bytes=-188", "bytes=0-,2-", "invalid"] {
+            written_get(&delivery, Some(range)).finish(Ok(EOF)).unwrap();
+            assert_eq!(tail(), None, "{range}");
+        }
+        ProgressiveTransfer::new(&delivery, None).finish(Ok(EOF)).unwrap();
+        assert_eq!(tail(), None);
+        written_get(&delivery, None).finish(Ok(RemuxEnd::Eof { tail_us: None })).unwrap();
+        assert_eq!(tail(), None);
+    }
+
+    #[test]
+    fn only_a_whole_get_can_report_a_producer_failure_even_before_the_first_packet() {
+        let delivery = Mutex::<RemuxDelivery>::default();
+        let failure = || delivery.lock().unwrap().failed_get();
+        for range in [None, Some("bytes=0-")] {
+            let transfer = ProgressiveTransfer::new(&delivery, range);
+            let id = transfer.id;
+            assert_eq!(failure(), None);
+            transfer.finish(Err("open audio".into())).unwrap_err();
+            assert_eq!(failure(), Some(id));
+            assert_eq!(delivery.lock().unwrap().completed_tail(), None);
+        }
+        for range in ["bytes=1-", "bytes=0-187", "bytes=-188", "bytes=0-,2-", "invalid"] {
+            written_get(&delivery, Some(range)).finish(Err("read audio".into())).unwrap_err();
+            assert_eq!(failure(), None, "{range}");
+        }
+    }
+
+    #[test]
+    fn a_new_get_clears_failure_and_client_or_lease_cancellation_cannot_restore_it() {
+        let delivery = Mutex::<RemuxDelivery>::default();
+        let failure = || delivery.lock().unwrap().failed_get();
+        for end in [TransferEnd::Dropped, TransferEnd::HeadersFailed, TransferEnd::WriteFailed] {
+            written_get(&delivery, None).finish(Err("read audio".into())).unwrap_err();
+            assert!(failure().is_some());
+            let mut next = ProgressiveTransfer::new(&delivery, None);
+            assert_eq!(failure(), None);
+            next.end = end;
+            drop(next);
+            assert_eq!(failure(), None);
+        }
+        for end in [RemuxEnd::Cancelled, EOF, RemuxEnd::Eof { tail_us: None }] {
+            written_get(&delivery, None).finish(Ok(end)).unwrap();
+            assert_eq!(failure(), None);
+        }
+    }
+
+    #[test]
+    fn failed_remux_get_must_be_the_newest_and_all_writers_must_finish() {
+        let delivery = Mutex::<RemuxDelivery>::default();
+        let failure = || delivery.lock().unwrap().failed_get();
+        let older = written_get(&delivery, None);
+        let newest = written_get(&delivery, Some("bytes=0-"));
+        let id = newest.id;
+        newest.finish(Err("read audio".into())).unwrap_err();
+        assert_eq!(failure(), None);
+        older.finish(Ok(EOF)).unwrap();
+        assert_eq!(failure(), Some(id));
+        assert_eq!(delivery.lock().unwrap().completed_tail(), None);
+
+        let older = written_get(&delivery, None);
+        let newest = written_get(&delivery, None);
+        let id = newest.id;
+        newest.finish(Ok(EOF)).unwrap();
+        older.finish(Err("stale failure".into())).unwrap_err();
+        assert_eq!(failure(), None);
+        assert_eq!(delivery.lock().unwrap().completed_tail(), Some((id, 550_000_000)));
+    }
+
+    #[test]
+    fn subsequent_failed_or_abandoned_gets_clear_remux_delivery() {
+        let delivery = Mutex::default();
+        for end in [TransferEnd::Dropped, TransferEnd::HeadersFailed, TransferEnd::WriteFailed] {
+            written_get(&delivery, None).finish(Ok(EOF)).unwrap();
+            assert!(delivery.lock().unwrap().completed_tail().is_some());
+            let mut next = written_get(&delivery, None);
+            assert_eq!(delivery.lock().unwrap().completed_tail(), None);
+            next.end = end;
+            drop(next);
+            assert_eq!(delivery.lock().unwrap().completed_tail(), None);
+        }
+        for result in [Ok(RemuxEnd::Cancelled), Err("upstream read failed".to_owned())] {
+            written_get(&delivery, None).finish(Ok(EOF)).unwrap();
+            let _ = written_get(&delivery, None).finish(result);
+            assert_eq!(delivery.lock().unwrap().completed_tail(), None);
+        }
+    }
+
+    #[test]
+    fn only_the_newest_remux_get_counts_after_all_writers_finish() {
+        let delivery = Mutex::default();
+        let first = written_get(&delivery, None);
+        let newest = written_get(&delivery, Some("bytes=0-"));
+        let id = newest.id;
+        newest.finish(Ok(EOF)).unwrap();
+        assert_eq!(delivery.lock().unwrap().completed_tail(), None);
+        first.finish(Ok(RemuxEnd::Eof { tail_us: Some(25_000_000) })).unwrap();
+        assert_eq!(delivery.lock().unwrap().completed_tail(), Some((id, 550_000_000)));
+
+        let older = written_get(&delivery, None);
+        drop(ProgressiveTransfer::new(&delivery, None));
+        older.finish(Ok(EOF)).unwrap();
+        assert_eq!(delivery.lock().unwrap().completed_tail(), None);
+    }
 
     #[test]
     fn dropping_a_transfer_cancels_only_its_own_worker() {
-        let dropped = ProgressiveTransfer::new(1);
-        let mut completed = ProgressiveTransfer::new(2);
+        let delivery = Mutex::default();
+        let dropped = ProgressiveTransfer::new(&delivery, None);
+        let completed = written_get(&delivery, None);
         let dropped_worker = dropped.cancelled.clone();
         let completed_worker = completed.cancelled.clone();
         drop(dropped);
         assert!(dropped_worker.load(Ordering::Acquire));
         assert!(!completed_worker.load(Ordering::Acquire));
-        completed.end = TransferEnd::Eof;
-        drop(completed);
+        completed.finish(Ok(EOF)).unwrap();
         assert!(!completed_worker.load(Ordering::Acquire));
     }
 
     #[test]
     fn transfer_cleanup_does_not_cancel_a_failed_producer() {
+        let delivery = Mutex::default();
         for (end, expected) in [
             (TransferEnd::ProducerFailed, false),
             (TransferEnd::WriteFailed, true),
             (TransferEnd::Cancelled, true),
         ] {
-            let mut transfer = ProgressiveTransfer::new(1);
+            let mut transfer = ProgressiveTransfer::new(&delivery, None);
             let cancelled = transfer.cancelled.clone();
             transfer.end = end;
             drop(transfer);
@@ -539,7 +745,9 @@ mod tests {
         let error = "AVIO read failed".to_string();
         assert_eq!(CmafProducerState::from(Err(error.clone())), CmafProducerState::Failed(error));
         assert_eq!(CmafProducerState::from(Ok(RemuxEnd::Cancelled)), CmafProducerState::Cancelled);
-        assert_eq!(CmafProducerState::from(Ok(RemuxEnd::Eof)), CmafProducerState::Finished);
+        for tail_us in [None, Some(550_000_000)] {
+            assert_eq!(CmafProducerState::from(Ok(RemuxEnd::Eof { tail_us })), CmafProducerState::Finished);
+        }
     }
 
     #[test]

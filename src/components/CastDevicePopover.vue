@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { useCasting } from "../composables/useCasting";
 import { tauriCastingClient } from "../core-client/tauriCastingClient";
 import type { CastDeviceDto } from "../core-client/generated/CastDeviceDto";
+import { settingsLocale, translateSettingsText } from "../i18n";
 
 const props = defineProps<{
     isFileLoaded: boolean;
@@ -13,10 +14,28 @@ const emit = defineEmits<{
 
 const isOpen = ref(false);
 const casting = useCasting(tauriCastingClient);
-const hasError = computed(() => Boolean(casting.error.value || casting.snapshot.value.lastError));
-const errorMessage = computed(
-    () => casting.error.value || casting.snapshot.value.lastError?.message || "",
+const streamInterrupted = computed(() =>
+    casting.snapshot.value.phase === "disconnected" &&
+    casting.snapshot.value.lastError?.code === "mediaUnavailable",
 );
+const hasError = computed(() => Boolean(casting.error.value || casting.snapshot.value.lastError));
+const interruptionMessage = computed(() => translateSettingsText(
+    settingsLocale.value,
+    "Casting stopped because the media stream was interrupted. Select the device to cast again.",
+));
+// A new connection can fail before Core replaces the previous session snapshot.
+const errorMessage = computed(() => casting.error.value || (
+    streamInterrupted.value ? interruptionMessage.value : casting.snapshot.value.lastError?.message
+));
+const showInterruption = ref(false);
+// Repeated snapshots during discovery must not restart the notice.
+watch(streamInterrupted, (interrupted, _, onCleanup) => {
+    showInterruption.value = interrupted && !isOpen.value;
+    if (!showInterruption.value) return;
+    const timer = window.setTimeout(() => { showInterruption.value = false; }, 6000);
+    onCleanup(() => window.clearTimeout(timer));
+});
+
 const activeCapabilityHint = computed(() => {
     const capabilities = casting.snapshot.value.device?.capabilities;
     if (!capabilities) return "";
@@ -47,6 +66,7 @@ const openAndDiscover = () => {
     isOpen.value = !isOpen.value;
     emit("update:open", isOpen.value);
     if (isOpen.value) {
+        showInterruption.value = false;
         void casting.discover(false);
     }
 };
@@ -123,9 +143,9 @@ onUnmounted(() => {
                 </button>
             </header>
 
-            <div v-if="hasError" class="cast-popover__error">
+            <div v-if="hasError" class="cast-popover__error" :role="streamInterrupted ? 'status' : undefined">
                 {{ errorMessage }}
-                <button type="button" @click="casting.discover()">Retry</button>
+                <button v-if="!streamInterrupted" type="button" @click="casting.discover()">Retry</button>
             </div>
 
             <div v-if="casting.isActive.value" class="cast-popover__active">
@@ -175,10 +195,39 @@ onUnmounted(() => {
             <p v-if="!props.isFileLoaded" class="cast-popover__hint">Open media before connecting.</p>
             </section>
         </transition>
+
+        <!-- The player header can be hidden while a receiver is playing. -->
+        <Teleport to="body">
+            <transition name="fade-up">
+                <div v-if="showInterruption" class="cast-stream-notice" role="status">
+                    {{ interruptionMessage }}
+                </div>
+            </transition>
+        </Teleport>
     </div>
 </template>
 
 <style scoped>
+.cast-stream-notice {
+    position: fixed;
+    inset: calc(var(--top-bar-height) + 12px) 0 auto;
+    z-index: 132;
+    box-sizing: border-box;
+    width: fit-content;
+    max-width: min(380px, calc(100vw - 24px));
+    margin: 0 auto;
+    border: 1px solid var(--glass-border);
+    border-radius: 12px;
+    padding: 10px 16px;
+    color: var(--text-color);
+    background: var(--ui-bg);
+    box-shadow: var(--glass-shadow);
+    backdrop-filter: blur(12px);
+    font-size: 13px;
+    line-height: 1.45;
+    text-align: center;
+    pointer-events: none;
+}
 .cast-popover { position: relative; z-index: 120; flex: none; }
 .cast-popover__trigger { display: grid; width: var(--top-bar-action-size, 30px); height: var(--top-bar-action-size, 30px); place-items: center; border-radius: 8px; padding: var(--top-bar-action-padding, 4px); margin-top: var(--top-bar-action-margin-top, 0px); color: white; position: relative; transition: color .2s, transform .1s; }
 .cast-popover__trigger:hover { color: #ccc; transform: scale(1.1); }

@@ -379,6 +379,29 @@ async fn extract_media(app: &AppHandle, raw_url: &str) -> Result<ResolvedMedia, 
     })
 }
 
+/// A live window must not be advertised as the duration of a recording, even
+/// when the local player reports a positive length for the buffered window.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum CastDuration {
+    Live,
+    Vod(f64),
+    Unknown,
+}
+
+fn cast_duration(value: &Value) -> CastDuration {
+    if value.get("is_live").and_then(Value::as_bool) == Some(true)
+        || matches!(value.get("live_status").and_then(Value::as_str), Some("is_live" | "is_upcoming" | "post_live"))
+    {
+        return CastDuration::Live;
+    }
+    // Use the selected item's duration in seconds. Individual tracks and
+    // fragments can describe a different interval or just part of the media.
+    match value.get("duration").and_then(Value::as_f64) {
+        Some(seconds) if seconds.is_finite() && seconds > 0.0 => CastDuration::Vod(seconds),
+        _ => CastDuration::Unknown,
+    }
+}
+
 /// Streams selected for a cast session. Receivers cannot mux DASH video and audio themselves, so
 /// separate streams are reported as such and remuxed by the media gateway before they leave the app.
 #[derive(Clone)]
@@ -388,6 +411,7 @@ pub(crate) enum ResolvedCastStreams {
         headers: Vec<(String, String)>,
     },
     VideoAudio {
+        duration: CastDuration,
         video_url: String,
         audio_url: String,
         video_headers: Vec<(String, String)>,
@@ -522,6 +546,7 @@ fn select_cast_streams(value: &Value, format: &YtdlpFormatSettings) -> Option<Re
             log_selected_format("cast video stream", video);
             log_selected_format("cast audio stream", audio);
             return Some(ResolvedCastStreams::VideoAudio {
+                duration: cast_duration(value),
                 video_url: video_url.to_string(),
                 audio_url: audio_url.to_string(),
                 video_headers: merge_headers(
@@ -1146,9 +1171,9 @@ pub(crate) fn redact_error_for_log(detail: &str) -> std::borrow::Cow<'_, str> {
 #[cfg(test)]
 mod tests {
     use super::{
-        cache_cast_resolution, cached_cast_resolution, format_candidate, select_candidates,
+        cache_cast_resolution, cached_cast_resolution, cast_duration, format_candidate, select_candidates,
         select_cast_streams, redact_error_for_log, configured_binary, extraction_args, is_live_media,
-        run_with_cookie_retry, CastResolutionContext, ResolvedCastStreams, YtdlpFormatSettings,
+        run_with_cookie_retry, CastDuration, CastResolutionContext, ResolvedCastStreams, YtdlpFormatSettings,
         YtdlpSettings, YtdlpVideoCodec,
     };
     use futures_util::FutureExt;
@@ -1312,6 +1337,45 @@ mod tests {
         assert!(is_live_media(&json!({ "is_live": true, "protocol": "https" })));
         assert!(is_live_media(&json!({ "live_status": "is_live", "protocol": "https" })));
         assert!(!is_live_media(&json!({ "is_live": false, "live_status": "is_live" })));
+    }
+
+    #[test]
+    fn cast_duration_uses_only_positive_item_seconds_and_excludes_live_windows() {
+        for status in ["is_live", "is_upcoming", "post_live"] {
+            assert_eq!(cast_duration(&json!({ "live_status": status, "duration": 300 })), CastDuration::Live);
+        }
+        assert_eq!(cast_duration(&json!({ "is_live": true, "duration": 300 })), CastDuration::Live);
+        assert_eq!(cast_duration(&json!({ "live_status": "was_live", "duration": 99.875 })), CastDuration::Vod(99.875));
+        for duration in [json!(0), json!(-1), json!(null), json!("123.4")] {
+            assert_eq!(cast_duration(&json!({ "duration": duration })), CastDuration::Unknown);
+        }
+        assert_eq!(cast_duration(&json!({ "duration_string": "11:12" })), CastDuration::Unknown);
+    }
+
+    #[test]
+    fn cached_remux_streams_keep_each_parts_own_duration() {
+        let settings = YtdlpFormatSettings::default();
+        let context = cache_context(settings.clone());
+        let parts = [
+            ("https://example.invalid/watch/duration?p=1", Some(686.0)),
+            ("https://example.invalid/watch/duration?p=2", Some(43.125)),
+            ("https://example.invalid/watch/duration?p=3", None),
+        ];
+        for (url, seconds) in parts {
+            let value = json!({
+                "duration": seconds,
+                "requested_formats": [
+                    { "url": "https://example.invalid/video", "vcodec": "avc1", "acodec": "none", "duration": 500 },
+                    { "url": "https://example.invalid/audio", "vcodec": "none", "acodec": "mp4a.40.2" }
+                ]
+            });
+            cache_cast_resolution(url, &context, select_cast_streams(&value, &settings).unwrap());
+        }
+        for (url, seconds) in parts {
+            let Some(ResolvedCastStreams::VideoAudio { duration, .. }) = cached_cast_resolution(url, &context)
+                else { panic!("expected cached remux streams"); };
+            assert_eq!(duration, seconds.map(CastDuration::Vod).unwrap_or(CastDuration::Unknown));
+        }
     }
 
     #[test]

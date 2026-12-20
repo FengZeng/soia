@@ -33,6 +33,10 @@ pub(crate) trait MediaSourceBackend: Send + Sync {
 
     fn local_file_tail_delivery(&self) -> Option<u64> { None }
 
+    fn remux_tail_delivery(&self) -> Option<(u64, i64)> { None }
+
+    fn remux_failure(&self) -> Option<u64> { None }
+
     fn shutdown(&self) {}
 
     fn handle<'a>(

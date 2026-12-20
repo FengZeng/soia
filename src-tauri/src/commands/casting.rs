@@ -1,11 +1,14 @@
 mod autoplay;
 mod dlna_end;
+mod dlna_remux;
 mod dlna_tail;
 mod evidence;
+mod remux_failure;
 #[cfg(test)]
 mod tests;
 
 use self::autoplay::CastAutoplay;
+use self::remux_failure::{RemuxFailureWatch, RemuxStatus};
 pub(crate) use self::evidence::CastEndOfFile;
 use crate::casting::{CastLoadError, CastLoadGuard, CastMediaSource, CastProtocolCommand};
 use crate::commands::navigation::CastAdvanceOutcome;
@@ -202,6 +205,8 @@ pub(crate) async fn reload_active_cast_source_prepared(
                 session_id,
                 receiver_ip,
                 title,
+                // mpv still describes the previous item. Only the new source
+                // can supply a duration before the receiver accepts this LOAD.
                 None,
                 0.0,
             )
@@ -296,6 +301,15 @@ fn emit_devices(app: &tauri::AppHandle, devices: &[CastDeviceDto]) {
     }
 }
 
+fn restore_after_poll(app: &tauri::AppHandle, state: &AppState, position: f64, cast: &CastSnapshotDto) {
+    if let Err(error) = state.playback_service.restore_local_after_cast(position) {
+        log::warn!("Could not restore local playback after casting: {error:?}");
+    }
+    let playback = state.playback_service.finish_cast_output(app, state, position);
+    crate::commands::playback::emit_playback_snapshot(app, &playback);
+    emit_cast_snapshot(app, cast);
+}
+
 pub(crate) fn start_cast_status_poll(app: tauri::AppHandle, session_id: String, cancellation_revision: u64) {
     let playback_session_id = app.state::<AppState>().playback_state.current().playback_session_id;
     tauri::async_runtime::spawn(async move {
@@ -307,6 +321,7 @@ pub(crate) fn start_cast_status_poll(app: tauri::AppHandle, session_id: String, 
             &session_id, playback_session_id.as_deref(), cancellation_revision, is_dlna,
         );
         let mut last_control_revision = None;
+        let mut remux_failure = RemuxFailureWatch::default();
         let mut consecutive_failures = 0;
         let mut next_poll = Instant::now() + CAST_STATUS_POLL_INTERVAL;
         loop {
@@ -390,30 +405,21 @@ pub(crate) fn start_cast_status_poll(app: tauri::AppHandle, session_id: String, 
                     };
                     let Some(disconnected) = state
                         .casting_service
-                        .disconnect_after_status_failures(&session_id, failure)
+                        .disconnect_after_failure(&session_id, failure, || {
+                            state.casting_service.playback_control_revision(&session_id) == before_poll_control
+                                && !state.casting_service.disconnect_pending()
+                                && !state.casting_service.playback_control_pending()
+                        })
                         .await
                     else {
                         break;
                     };
-                    emit_cast_snapshot(&app, &disconnected);
                     if is_dlna {
                         log::info!(
                             "DLNA disconnected failures={consecutive_failures} position={last_confirmed_position}"
                         );
                     }
-                    if let Err(error) = state
-                        .playback_service
-                        .restore_local_after_cast(last_confirmed_position)
-                    {
-                        log::warn!(
-                            "Could not restore local playback after receiver disconnect: {:?}",
-                            error
-                        );
-                    }
-                    let playback_snapshot = state
-                        .playback_service
-                        .finish_cast_output(&app, &state, last_confirmed_position);
-                    crate::commands::playback::emit_playback_snapshot(&app, &playback_snapshot);
+                    restore_after_poll(&app, &state, last_confirmed_position, &disconnected);
                     break;
                 }
             };
@@ -437,6 +443,7 @@ pub(crate) fn start_cast_status_poll(app: tauri::AppHandle, session_id: String, 
             let sampled_at = sample.observed_at.map(Instant::from_std).unwrap_or(poll_started);
             if last_control_revision != Some(control_revision) {
                 autoplay.reset();
+                remux_failure = RemuxFailureWatch::default();
                 last_control_revision = Some(control_revision);
             }
             emit_cast_snapshot(&app, &snapshot);
@@ -445,6 +452,37 @@ pub(crate) fn start_cast_status_poll(app: tauri::AppHandle, session_id: String, 
             let Some(playback_snapshot) = state.playback_service.sync_cast_output(&state) else { break; };
             crate::commands::playback::emit_playback_snapshot(&app, &playback_snapshot);
             state.playback_service.poll_cast_progress(&app, &state, &playback_snapshot);
+            // Use the accepted resume clock here. A receiver may report zero or
+            // STOPPED when a truncated response runs out of buffered packets.
+            let failed = if sample.media_replaced { None } else {
+                crate::media_gateway::cast_remux_failure(&session_id)
+            };
+            let resume = playback_snapshot.position.max(0.0);
+            match remux_failure.observe(failed, resume, sampled_at) {
+                RemuxStatus::Normal => {}
+                RemuxStatus::Draining => {
+                    autoplay.reset();
+                    continue;
+                }
+                RemuxStatus::Interrupted(id) => {
+                    let mut failure = media_error(
+                        "Casting stopped because the media stream was interrupted. Select the device to cast again.",
+                    );
+                    failure.device_id = snapshot.device.as_ref().map(|device| device.id.clone());
+                    let disconnected = state.casting_service.disconnect_after_failure(&session_id, failure, || {
+                        !state.playback_state.current().source_loading
+                            && state.playback_load_coordinator.cancellation_revision() == cancellation_revision
+                            && state.casting_service.playback_control_revision(&session_id) == Some(control_revision)
+                            && !state.casting_service.disconnect_pending()
+                            && !state.casting_service.playback_control_pending()
+                            && crate::media_gateway::cast_remux_failure(&session_id) == Some(id)
+                    }).await;
+                    let Some(disconnected) = disconnected else { continue; };
+                    log::warn!("Casting interrupted remux_id={id} position={resume}");
+                    restore_after_poll(&app, &state, resume, &disconnected);
+                    break;
+                }
+            }
             // End detection must use the actual sample, never the held resume clock.
             snapshot.position = sample.position.unwrap_or_default();
             snapshot.duration = sample.duration.unwrap_or_default();
@@ -485,15 +523,7 @@ pub(crate) fn start_cast_status_poll(app: tauri::AppHandle, session_id: String, 
                     error.message
                 );
             }
-            if let Err(error) = state.playback_service.restore_local_after_cast(position) {
-                log::warn!(
-                    "Could not restore local playback after receiver stopped: {:?}",
-                    error
-                );
-            }
-            let playback_snapshot = state.playback_service.finish_cast_output(&app, &state, position);
-            crate::commands::playback::emit_playback_snapshot(&app, &playback_snapshot);
-            emit_cast_snapshot(&app, &state.casting_service.current_snapshot());
+            restore_after_poll(&app, &state, position, &state.casting_service.current_snapshot());
             drop(playback_command_lock);
             break;
         }

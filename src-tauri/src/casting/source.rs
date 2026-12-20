@@ -1,7 +1,7 @@
 use log::{info, warn};
 
 use crate::media_gateway::{HttpSourceOptions, ProgressiveRemuxFormat};
-use crate::ytdlp::ResolvedCastStreams;
+use crate::ytdlp::{CastDuration, ResolvedCastStreams};
 use crate::playback_source::resolve::ResolvedPlaybackSourceResult;
 use super::CastMediaDescriptor;
 use std::net::Ipv4Addr;
@@ -33,6 +33,7 @@ pub(crate) enum CastMediaSource {
     },
     /// A direct, single-URL remux transport for DASH video/audio streams.
     ProgressiveRemuxStream {
+        duration: CastDuration,
         output_format: ProgressiveRemuxFormat,
         video_url: String,
         audio_url: String,
@@ -44,6 +45,17 @@ pub(crate) enum CastMediaSource {
 }
 
 impl CastMediaSource {
+    fn descriptor_duration(&self, playback_duration: Option<f64>) -> Option<f64> {
+        let Self::ProgressiveRemuxStream { duration, .. } = self else { return playback_duration; };
+        let current = playback_duration.filter(|seconds| seconds.is_finite() && *seconds > 0.0);
+        match duration {
+            CastDuration::Live => None,
+            // mpv can measure fractional seconds even when yt-dlp rounds to whole seconds.
+            CastDuration::Vod(seconds) => current.or(Some(*seconds)),
+            CastDuration::Unknown => current,
+        }
+    }
+
     /// Allocates the session-scoped gateway URL only after the source has been fully resolved by
     /// Core. Neither the lease URL nor its credentials are exposed through frontend DTOs.
     pub(crate) fn create_descriptor(
@@ -52,9 +64,10 @@ impl CastMediaSource {
         cast_session_id: &str,
         receiver_ip: Ipv4Addr,
         title: Option<String>,
-        duration: Option<f64>,
+        playback_duration: Option<f64>,
         position: f64,
     ) -> Result<CastMediaDescriptor, String> {
+        let duration = self.descriptor_duration(playback_duration);
         let (url, mime_type) = match self {
             Self::LocalFile { path, download_stamp } => {
                 if is_local_hls_path(&path) {
@@ -119,6 +132,7 @@ impl CastMediaSource {
                 audio_headers,
                 video_available_at,
                 audio_available_at,
+                ..
             } => {
                 let url = crate::media_gateway::create_cast_progressive_remux_media_url(
                     app,
@@ -238,6 +252,7 @@ fn cast_source_from_streams(resolved: ResolvedCastStreams) -> CastMediaSource {
             }
         }
         ResolvedCastStreams::VideoAudio {
+            duration,
             video_url,
             audio_url,
             video_headers,
@@ -254,6 +269,7 @@ fn cast_source_from_streams(resolved: ResolvedCastStreams) -> CastMediaSource {
                 }
             );
             CastMediaSource::ProgressiveRemuxStream {
+                duration,
                 output_format,
                 video_url,
                 audio_url,
@@ -386,6 +402,40 @@ fn infer_http_mime(url: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{cast_resolution_error, classify_direct_source, infer_http_mime, needs_ytdlp_resolution, CastMediaSource};
+    use super::{cast_source_from_streams, CastDuration, ResolvedCastStreams};
+
+    fn remux_source(duration: CastDuration) -> CastMediaSource {
+        cast_source_from_streams(ResolvedCastStreams::VideoAudio {
+            duration,
+            video_url: "https://example.invalid/video".into(),
+            audio_url: "https://example.invalid/audio".into(),
+            video_headers: Vec::new(),
+            audio_headers: Vec::new(),
+            video_available_at: None,
+            audio_available_at: None,
+        })
+    }
+
+    #[test]
+    fn remux_uses_measured_duration_on_connect_and_the_new_item_duration_on_reload() {
+        let first = remux_source(CastDuration::Vod(686.0));
+        assert_eq!(first.descriptor_duration(Some(686.004)), Some(686.004));
+        for invalid in [0.0, -1.0, f64::INFINITY, f64::NAN] {
+            assert_eq!(first.descriptor_duration(Some(invalid)), Some(686.0));
+        }
+        let next = remux_source(CastDuration::Vod(132.5));
+        assert_eq!(next.descriptor_duration(None), Some(132.5));
+        let unknown = remux_source(CastDuration::Unknown);
+        assert_eq!(unknown.descriptor_duration(None), None);
+        assert_eq!(unknown.descriptor_duration(Some(20.75)), Some(20.75));
+    }
+
+    #[test]
+    fn live_remux_never_advertises_a_sliding_playback_window_as_duration() {
+        let source = remux_source(CastDuration::Live);
+        assert_eq!(source.descriptor_duration(Some(600.0)), None);
+        assert_eq!(source.descriptor_duration(None), None);
+    }
 
     #[test]
     fn cast_extraction_failures_use_settings_guidance_without_raw_details() {

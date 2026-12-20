@@ -1201,6 +1201,7 @@ fn parse_get_protocol_info_response(xml: &str) -> Result<Option<SinkProtocolInfo
 
 struct DlnaTransportInfo {
     phase: CastPhaseDto,
+    paused_recording: bool,
     stopped: bool,
     error: bool,
 }
@@ -1210,9 +1211,10 @@ fn parse_get_transport_info_response(xml: &str) -> Result<DlnaTransportInfo, Str
     let state = soap_response_value(&document, "CurrentTransportState")
         .ok_or_else(|| "DLNA SOAP response has no CurrentTransportState".to_string())?;
     let stopped = state.eq_ignore_ascii_case("STOPPED");
+    let paused_recording = state.eq_ignore_ascii_case("PAUSED_RECORDING");
     let phase = if state.eq_ignore_ascii_case("PLAYING") {
         CastPhaseDto::Playing
-    } else if state.eq_ignore_ascii_case("PAUSED_PLAYBACK") || state.eq_ignore_ascii_case("PAUSED_RECORDING") {
+    } else if state.eq_ignore_ascii_case("PAUSED_PLAYBACK") || paused_recording {
         CastPhaseDto::Paused
     } else if state.eq_ignore_ascii_case("TRANSITIONING") {
         CastPhaseDto::Buffering
@@ -1223,7 +1225,7 @@ fn parse_get_transport_info_response(xml: &str) -> Result<DlnaTransportInfo, Str
     };
     let error = soap_response_value(&document, "CurrentTransportStatus")
         .is_some_and(|value| value.eq_ignore_ascii_case("ERROR_OCCURRED"));
-    Ok(DlnaTransportInfo { phase, stopped, error })
+    Ok(DlnaTransportInfo { phase, paused_recording, stopped, error })
 }
 
 #[derive(Default)]
@@ -1301,7 +1303,7 @@ impl DlnaPositionInfo {
             } else {
                 DlnaMediaStatus::UnconfirmedEndOfMedia
             }
-        } else if current_media {
+        } else if current_media && !transport.paused_recording {
             DlnaMediaStatus::CurrentMedia
         } else {
             DlnaMediaStatus::Unconfirmed
@@ -2154,6 +2156,7 @@ mod tests {
         for (state, reported_uri, corroborated, expected_url, expected_status) in [
             ("PLAYING", current_uri, None, Some(&active_url), DlnaMediaStatus::EndOfMedia),
             ("PAUSED_PLAYBACK", current_uri, None, Some(&active_url), DlnaMediaStatus::CurrentMedia),
+            ("PAUSED_RECORDING", current_uri, None, Some(&active_url), DlnaMediaStatus::Unconfirmed),
             ("PLAYING", foreign_uri, None, Some(&active_url), DlnaMediaStatus::UnconfirmedEndOfMedia),
             ("PLAYING", "", None, Some(&active_url), DlnaMediaStatus::UnconfirmedEndOfMedia),
             ("STOPPED", "", None, Some(&active_url), DlnaMediaStatus::UnconfirmedEndOfMedia),

@@ -72,6 +72,17 @@ impl CastingService {
         (state.snapshot(), state.active.as_ref().map(|active| active.status.clone()))
     }
 
+    // An explicit pause survives polls, volume changes and seeking while paused.
+    // Only this LOAD's duration can corroborate a missing receiver duration.
+    pub(crate) fn remux_autoplay_duration(&self, session_id: &str) -> Option<f64> {
+        let state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let active = state.active.as_ref()?;
+        if active.session_id != session_id || active.pause_requested {
+            return None;
+        }
+        active.source_duration.filter(|duration| duration.is_finite() && *duration > 0.0)
+    }
+
     pub(crate) fn subscribe(&self) -> watch::Receiver<CastSnapshotDto> {
         self.snapshot_sender.subscribe()
     }
@@ -282,6 +293,8 @@ impl CastingService {
             active.progress.observe(&status, None);
             active.status = status;
             active.media_title = media.title.clone();
+            active.source_duration = media.duration;
+            active.pause_requested = false;
         }) {
             crate::media_gateway::revoke_cast_media_session(&new_session_id);
             return Err(CastLoadError::ReceiverMayHaveChanged(stale_session_error(&device.id)));
@@ -328,6 +341,7 @@ impl CastingService {
             state.phase = CastPhaseDto::Loading;
             active.status = empty_status(CastPhaseDto::Loading);
             active.media_title = media.title.clone();
+            active.source_duration = media.duration;
         });
 
         let status = match adapter.load(&adapter_session, &media, CastLoadGuard::UNGUARDED).await {
@@ -436,12 +450,23 @@ impl CastingService {
         Ok(Some((self.current_snapshot(), playback_revision)))
     }
 
-    pub(crate) async fn disconnect_after_status_failures(
+    pub(crate) async fn disconnect_after_failure(
         &self,
         session_id: &str,
         failure: CastErrorDto,
+        still_failed: impl FnOnce() -> bool,
     ) -> Option<CastSnapshotDto> {
         let _control = self.begin_receiver_control().await;
+        // A new GET or user command can supersede a failure while we wait.
+        if !still_failed() {
+            return None;
+        }
+        let cleanup = if failure.code == CastErrorCodeDto::MediaUnavailable {
+            // Verify receiver ownership before stopping a broken stream.
+            SessionCleanup::RollbackLoad
+        } else {
+            SessionCleanup::Disconnect
+        };
         let active = {
             let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             if state.active.as_ref().map(|active| active.session_id.as_str()) != Some(session_id) {
@@ -455,8 +480,8 @@ impl CastingService {
             active
         };
         if let Some(active) = active {
-            if let Err(error) = Self::release_active_session(active, SessionCleanup::Disconnect).await {
-                log::debug!("Receiver cleanup after status failures failed: {}", error.message);
+            if let Err(error) = Self::release_active_session(active, cleanup).await {
+                log::debug!("Receiver cleanup after cast failure failed: {}", error.message);
             }
         }
         Some(self.current_snapshot())
@@ -551,6 +576,8 @@ impl CastingService {
             adapter,
             adapter_session: None,
             media_title: None,
+            source_duration: None,
+            pause_requested: false,
             progress: Default::default(),
             status: empty_status(CastPhaseDto::Connecting),
         });
@@ -584,6 +611,11 @@ impl CastingService {
     ) -> bool {
         self.publish_if_current(session_id, |state, active| {
             state.phase = status.phase.clone();
+            match &command {
+                Some(CastProtocolCommand::Pause | CastProtocolCommand::Stop) => active.pause_requested = true,
+                Some(CastProtocolCommand::Play) => active.pause_requested = false,
+                _ => {}
+            }
             active.progress.observe(&status, command);
             active.status = status;
         })
@@ -889,6 +921,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn remux_autoplay_uses_the_current_source_and_respects_explicit_pause() {
+        let service = CastingService::new(vec![Arc::new(FakeAdapter::default())]);
+        service.discover().await.unwrap();
+        let episode = CastMediaDescriptor { duration: Some(686.004), ..media() };
+        let id = service.connect_and_load("device-a", episode).await.unwrap().session_id.unwrap();
+        service.apply_status(&id, CastReceiverStatus {
+            duration: Some(0.0), ..receiver_status(CastPhaseDto::Paused, 685.0)
+        });
+        assert_eq!(service.remux_autoplay_duration(&id), Some(686.004));
+        service.command(CastProtocolCommand::Pause).await.unwrap();
+        service.command(CastProtocolCommand::SetVolume { volume: 40.0 }).await.unwrap();
+        service.command(CastProtocolCommand::SeekAbsolute { position: 685.0 }).await.unwrap();
+        service.apply_status(&id, receiver_status(CastPhaseDto::Playing, 685.0));
+        assert_eq!(service.remux_autoplay_duration(&id), None);
+        service.command(CastProtocolCommand::Play).await.unwrap();
+        assert_eq!(service.remux_autoplay_duration(&id), Some(686.004));
+        service.command(CastProtocolCommand::Pause).await.unwrap();
+        let next = service.reload_active_with(CastLoadGuard::UNGUARDED, |_, _| Ok(media())).await.unwrap().unwrap();
+        assert_eq!(service.remux_autoplay_duration(&next.session_id.unwrap()), Some(60.0));
+        assert_eq!(service.remux_autoplay_duration(&id), None);
+        let unknown = service.reload_active_with(CastLoadGuard::UNGUARDED, |_, _| {
+            Ok(CastMediaDescriptor { duration: None, ..media() })
+        }).await.unwrap().unwrap();
+        assert_eq!(service.remux_autoplay_duration(&unknown.session_id.unwrap()), None);
+    }
+
+    #[tokio::test]
     async fn fake_adapter_drives_discovery_session_and_controls() {
         let service = CastingService::new(vec![Arc::new(FakeAdapter::default())]);
         assert_eq!(service.discover().await.unwrap().len(), 2);
@@ -1116,13 +1175,14 @@ mod tests {
         assert_eq!(current.phase, CastPhaseDto::Playing);
         assert_eq!(adapter.disconnects.load(Ordering::Relaxed), 1);
         assert!(service
-            .disconnect_after_status_failures(
+            .disconnect_after_failure(
                 &first_session_id,
                 error(
                     CastErrorCodeDto::DeviceDisconnected,
                     "old receiver stopped responding",
                     Some("device-a"),
                 ),
+                || true,
             )
             .await
             .is_none());
@@ -1205,6 +1265,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn interrupted_stream_rechecks_the_current_get_and_preserves_a_safe_error() {
+        let adapter = Arc::new(FakeAdapter::default());
+        let service = CastingService::new(vec![adapter.clone()]);
+        service.discover().await.unwrap();
+        let id = service.connect_and_load("device-a", media()).await.unwrap().session_id.unwrap();
+        let failure = error(CastErrorCodeDto::MediaUnavailable, "Media stream interrupted", Some("device-a"));
+        crate::media_gateway::register_failed_remux_for_test(&id, 8);
+        let current = |get| crate::media_gateway::cast_remux_failure(&id) == Some(get);
+        assert!(service.disconnect_after_failure(&id, failure.clone(), || current(7)).await.is_none());
+        assert_eq!(service.current_snapshot().session_id.as_deref(), Some(id.as_str()));
+        assert_eq!(adapter.rollbacks.load(Ordering::Relaxed), 0);
+
+        let disconnected = service.disconnect_after_failure(&id, failure, || current(8)).await.unwrap();
+        assert_eq!(disconnected.phase, CastPhaseDto::Disconnected);
+        assert!(disconnected.session_id.is_none());
+        assert_eq!(disconnected.last_error.unwrap().code, CastErrorCodeDto::MediaUnavailable);
+        assert_eq!(adapter.rollbacks.load(Ordering::Relaxed), 1);
+        assert!(!current(8));
+        service.discover_devices(true).await.unwrap();
+        assert_eq!(service.current_snapshot().last_error.unwrap().code, CastErrorCodeDto::MediaUnavailable);
+        let next = service.connect_and_load("device-a", media()).await.unwrap();
+        assert!(next.last_error.is_none());
+    }
+
+    #[tokio::test]
     async fn status_failure_is_retriable_until_the_poll_owner_disconnects_the_session() {
         let adapter = Arc::new(FakeAdapter {
             fail_status: true,
@@ -1220,13 +1305,14 @@ mod tests {
         assert_eq!(adapter.disconnects.load(Ordering::Relaxed), 0);
 
         let disconnected = service
-            .disconnect_after_status_failures(
+            .disconnect_after_failure(
                 &session_id,
                 error(
                     CastErrorCodeDto::DeviceDisconnected,
                     "Receiver device-a stopped responding after 3 status checks",
                     Some("device-a"),
                 ),
+                || true,
             )
             .await
             .unwrap();

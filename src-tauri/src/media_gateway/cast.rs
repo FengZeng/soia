@@ -222,9 +222,25 @@ pub(crate) fn revoke_cast_media_session(session_id: &str) {
 /// Observes completed byte delivery for the active lease's primary local MP4 source.
 /// The token changes when a new GET begins and can be checked against later observations.
 pub(crate) fn cast_local_file_tail_delivery(session_id: &str) -> Option<u64> {
+    primary_delivery(session_id, |backend| backend.local_file_tail_delivery())
+}
+
+/// The most recent complete progressive GET and its common audio/video tail in microseconds.
+/// Socket delivery alone does not mean the receiver has played that far.
+pub(crate) fn cast_remux_tail_delivery(session_id: &str) -> Option<(u64, i64)> {
+    primary_delivery(session_id, |backend| backend.remux_tail_delivery())
+}
+
+/// The latest whole-stream GET whose producer failed, while its lease is still active.
+/// A new GET invalidates this ID even if it never writes a packet.
+pub(crate) fn cast_remux_failure(session_id: &str) -> Option<u64> {
+    primary_delivery(session_id, |backend| backend.remux_failure())
+}
+
+fn primary_delivery<T>(session_id: &str, read: impl FnOnce(&dyn MediaSourceBackend) -> Option<T>) -> Option<T> {
     let source_id = cast_media_leases().lock().ok()?.active_primary_source(session_id)?.to_owned();
     let backend = with_media_sources(|sources| sources.get(&source_id))?;
-    let delivery = backend.local_file_tail_delivery()?;
+    let delivery = read(backend.as_ref())?;
     let leases = cast_media_leases().lock().ok()?;
     (leases.active_primary_source(session_id)? == source_id).then_some(delivery)
 }

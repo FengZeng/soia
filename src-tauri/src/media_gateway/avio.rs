@@ -1,4 +1,7 @@
+mod audio;
 mod parallel;
+
+pub(crate) use audio::RemuxReader;
 
 use self::parallel::ParallelRangeReader;
 use super::http::client::build_blocking_client;
@@ -10,7 +13,7 @@ use super::http::parse_http_url;
 use super::metrics::DownloadSpeedRecorder;
 use super::range::{
     is_parallel_range_excluded_url, parallel_range_enabled, parse_content_range, validate_range_response,
-    ByteRange, RangeVersion, PARALLEL_RANGE_CHUNK_BYTES, PARALLEL_RANGE_CONNECTIONS,
+    ByteRange, RangeVersion, RangeVersionMismatch, PARALLEL_RANGE_CHUNK_BYTES, PARALLEL_RANGE_CONNECTIONS,
     PARALLEL_RANGE_MIN_BYTES,
 };
 use super::{
@@ -70,7 +73,7 @@ impl SequentialResponse {
             if cancelled.load(Ordering::Acquire) {
                 return Err(AvioFailure::Cancelled);
             }
-            result.map_err(|error| AvioFailure::Body(error.kind()))
+            result.map_err(|error| AvioFailure::Body(BodyFailure::from_io(&error)))
         };
         let Some(remaining) = &mut self.remaining else {
             return read(buffer);
@@ -84,6 +87,55 @@ impl SequentialResponse {
             return Err(AvioFailure::InvalidRange);
         }
         Ok(count)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BodyFailure {
+    Io(ErrorKind),
+    Decode,
+    Response,
+    Request,
+}
+
+impl BodyFailure {
+    fn from_io(error: &std::io::Error) -> Self {
+        // Blocking reqwest wraps timeouts and response failures in io::ErrorKind::Other.
+        // Inspect the source chain without formatting any error (it can contain the URL).
+        let mut cause: &(dyn std::error::Error + 'static) = error;
+        let mut fallback = Self::Io(error.kind());
+        loop {
+            if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+                if io.kind() != ErrorKind::Other {
+                    return Self::Io(io.kind());
+                }
+                if let Some(inner) = io.get_ref() {
+                    cause = inner;
+                    continue;
+                }
+            }
+            if let Some(request) = cause.downcast_ref::<reqwest::Error>() {
+                if request.is_timeout() {
+                    return Self::Io(ErrorKind::TimedOut);
+                }
+                fallback = if request.is_body() {
+                    Self::Response
+                } else if request.is_decode() {
+                    Self::Decode
+                } else {
+                    Self::Request
+                };
+            }
+            let Some(inner) = cause.source() else { return fallback };
+            cause = inner;
+        }
+    }
+
+    fn kind(self) -> ErrorKind {
+        match self {
+            Self::Io(kind) => kind,
+            _ => ErrorKind::Other,
+        }
     }
 }
 
@@ -106,10 +158,21 @@ enum AvioFailure {
     Connect,
     Transport,
     Policy,
-    VersionChanged,
+    VersionChanged(RangeVersionMismatch),
+    SizeChanged,
     InvalidRange,
     UnsupportedRange,
-    Body(ErrorKind),
+    Body(BodyFailure),
+}
+
+impl std::fmt::Display for AvioFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::VersionChanged(reason) => write!(f, "VersionChanged reason={reason:?}"),
+            Self::Body(cause) => write!(f, "Body reason={cause:?}"),
+            _ => write!(f, "{self:?}"),
+        }
+    }
 }
 
 impl AvioFailure {
@@ -119,9 +182,9 @@ impl AvioFailure {
             Self::Timeout => ErrorKind::TimedOut,
             Self::Http(401 | 403) => ErrorKind::PermissionDenied,
             Self::Http(404) => ErrorKind::NotFound,
-            Self::VersionChanged | Self::InvalidRange => ErrorKind::InvalidData,
+            Self::VersionChanged(_) | Self::SizeChanged | Self::InvalidRange => ErrorKind::InvalidData,
             Self::UnsupportedRange => ErrorKind::Unsupported,
-            Self::Body(kind) => kind,
+            Self::Body(cause) => cause.kind(),
             _ => ErrorKind::Other,
         }
     }
@@ -174,7 +237,30 @@ impl FfmpegAvioInput {
     }
 }
 
+const AVSEEK_SIZE: i32 = 0x10000;
+
+fn seek_position(
+    offset: i64,
+    whence: i32,
+    current: u64,
+    size: impl FnOnce() -> Result<u64, String>,
+) -> Result<u64, String> {
+    let base = match whence & 0xffff {
+        0 => 0,       // SEEK_SET
+        1 => current, // SEEK_CUR
+        2 => size()?, // SEEK_END
+        _ => return Err("FFmpeg requested an unsupported seek mode".into()),
+    };
+    base.checked_add_signed(offset)
+        .ok_or_else(|| "FFmpeg requested an invalid input seek position".to_string())
+}
+
 impl FfmpegByteStream {
+    /// Return the length learned from previous responses without probing the origin.
+    pub(crate) fn known_size(&self) -> Option<u64> {
+        self.size
+    }
+
     /// A demuxer can turn a failed AVIO read into an EOF or even a partial packet.
     /// Remember terminal errors only, after retry and parallel fallback have run.
     pub(crate) fn read_failure(&self) -> Option<&str> {
@@ -199,7 +285,7 @@ impl FfmpegByteStream {
             Err(AvioFailure::Cancelled) => Err(ErrorKind::Interrupted),
             Err(error) => {
                 let failure = format!(
-                    "AVIO {} read failed kind={error:?} offset={} size={:?}",
+                    "AVIO {} read failed kind={error} offset={} size={:?}",
                     self.trace, self.position, self.size,
                 );
                 // Log at the failure site even if the gateway drops the worker result later.
@@ -246,26 +332,26 @@ impl FfmpegByteStream {
             }
             let started_at = Instant::now();
             let response = self.response.as_mut().expect("response was opened above");
-            let kind = match response.read(buffer, &self.cancelled) {
-                Ok(0) if self.size.is_some_and(|size| self.position < size) => ErrorKind::UnexpectedEof,
+            let cause = match response.read(buffer, &self.cancelled) {
+                Ok(0) if self.size.is_some_and(|size| self.position < size) => BodyFailure::Io(ErrorKind::UnexpectedEof),
                 Ok(read) => {
                     self.download_speed_recorder
                         .record_transfer(read, started_at, Instant::now());
                     self.position = self.position.saturating_add(read as u64);
                     return Ok(read);
                 }
-                Err(AvioFailure::Body(kind)) => kind,
+                Err(AvioFailure::Body(cause)) => cause,
                 Err(error) => return Err(error),
             };
             if attempt == FETCH_REMOTE_MAX_RETRIES {
-                return Err(AvioFailure::Body(kind));
+                return Err(AvioFailure::Body(cause));
             }
             debug!(
-                "restarting FFmpeg AVIO range read {} offset={} kind={kind:?} retry={}",
+                "restarting FFmpeg AVIO range read {} offset={} kind={cause:?} retry={}",
                 self.trace, self.position, attempt + 1
             );
             self.response = None;
-            if kind != ErrorKind::UnexpectedEof || attempt > 0 {
+            if cause.kind() != ErrorKind::UnexpectedEof || attempt > 0 {
                 std::thread::sleep(FETCH_REMOTE_RETRY_DELAY);
             }
         }
@@ -273,11 +359,6 @@ impl FfmpegByteStream {
     }
 
     pub(crate) fn seek(&mut self, offset: i64, whence: i32) -> Result<i64, String> {
-        const SEEK_SET: i32 = 0;
-        const SEEK_CUR: i32 = 1;
-        const SEEK_END: i32 = 2;
-        const AVSEEK_SIZE: i32 = 0x10000;
-
         if whence == AVSEEK_SIZE {
             return self
                 .size()
@@ -286,18 +367,7 @@ impl FfmpegByteStream {
         if self.cancelled.load(Ordering::Acquire) {
             return Err("FFmpeg input was cancelled".to_string());
         }
-        let base = match whence & 0xffff {
-            SEEK_SET => 0,
-            SEEK_CUR => self.position,
-            SEEK_END => self.size()?,
-            _ => return Err("FFmpeg requested an unsupported seek mode".to_string()),
-        };
-        let position = if offset >= 0 {
-            base.checked_add(offset as u64)
-        } else {
-            base.checked_sub(offset.unsigned_abs())
-        }
-        .ok_or_else(|| "FFmpeg requested an invalid input seek position".to_string())?;
+        let position = seek_position(offset, whence, self.position, || self.size())?;
         self.position = position;
         self.response = None;
         self.parallel_reader = None;
@@ -308,7 +378,7 @@ impl FfmpegByteStream {
         if let Some(size) = self.size {
             return Ok(size);
         }
-        let response = self.request_at(0, Some(0)).map_err(|error| format!("{error:?}"))?;
+        let response = self.request_at(0, Some(0)).map_err(|error| error.to_string())?;
         let (size, _) = response_bounds(&response, 0)?;
         let size = size
             .ok_or_else(|| "media gateway source did not report a content length".to_string())?;
@@ -326,10 +396,15 @@ impl FfmpegByteStream {
         if position > 0 && response.status() != StatusCode::PARTIAL_CONTENT {
             return Err(AvioFailure::UnsupportedRange);
         }
-        let (size, range) = response_bounds(&response, position).map_err(|_| AvioFailure::InvalidRange)?;
+        let (size, range) = response_bounds(&response, position).map_err(|reason| {
+            // response_bounds reports only fixed messages and parsed numeric bounds.
+            warn!("FFmpeg AVIO {} invalid range offset={position} reason={reason}", self.trace);
+            AvioFailure::InvalidRange
+        })?;
         if let Some(size) = size {
-            if self.size.is_some_and(|known| size != known) {
-                return Err(AvioFailure::VersionChanged);
+            if let Some(known) = self.size.filter(|known| size != *known) {
+                warn!("FFmpeg AVIO {} size changed offset={position} expected={known} received={size}", self.trace);
+                return Err(AvioFailure::SizeChanged);
             }
             self.size = Some(size);
         }
@@ -424,6 +499,7 @@ impl FfmpegRangeRequest {
         );
         let mut last_error = AvioFailure::Transport;
         let mut retry_delay = FETCH_REMOTE_RETRY_DELAY;
+        let mut if_range = self.version.as_ref().map(|version| &version.etag);
         let cancelled = || {
             self.cancelled.load(Ordering::Acquire)
                 || reader_cancelled.is_some_and(|state| state.load(Ordering::Acquire))
@@ -443,15 +519,31 @@ impl FfmpegRangeRequest {
                 Method::GET,
                 &self.upstream,
                 Some(&range),
-                self.version.as_ref().map(|version| &version.etag),
+                if_range,
                 UPSTREAM_READ_TIMEOUT,
                 cancelled,
             ) {
                 _ if cancelled() => return Err(AvioFailure::Cancelled),
                 Ok(response) if response.status().is_success() => {
                     if let Some(version) = &self.version {
-                        version.validate(response.status(), response.url(), response.headers())
-                            .map_err(|_| AvioFailure::VersionChanged)?;
+                        if let Err(reason) = version.check(response.status(), response.url(), response.headers()) {
+                            // Some origins ignore conditional Range or omit its ETag. Discard
+                            // that response and try one plain Range within the same budget.
+                            // The pinned version and open_at's byte/size checks still apply.
+                            let retry = end.is_none() && if_range.is_some()
+                                && attempt < FETCH_REMOTE_MAX_RETRIES
+                                && matches!(reason, RangeVersionMismatch::UnexpectedStatus(_) | RangeVersionMismatch::MissingEtag);
+                            warn!(
+                                "FFmpeg AVIO {} rejected range offset={position} status={} if_range={} reason={reason:?} retry_without_if_range={retry}",
+                                self.trace, response.status().as_u16(), if_range.is_some(),
+                            );
+                            if retry {
+                                if_range = None;
+                                retry_delay = FETCH_REMOTE_RETRY_DELAY;
+                                continue;
+                            }
+                            return Err(AvioFailure::VersionChanged(reason));
+                        }
                     }
                     return Ok(response);
                 }
@@ -531,7 +623,7 @@ mod tests {
     use tokio::net::TcpListener;
     use url::Url;
 
-    fn test_stream(url: Url) -> FfmpegByteStream {
+    pub(super) fn test_stream(url: Url) -> FfmpegByteStream {
         FfmpegByteStream {
             trace: "remux_id=7 track=audio".into(),
             upstream: Arc::new(HttpUpstream::new(url, HttpSourceOptions::default())),
@@ -608,10 +700,104 @@ mod tests {
                 assert_eq!(byte[0], *expected);
             }
             assert_eq!(avio.read(&mut byte), Err(ErrorKind::InvalidData));
-            assert!(avio.read_failure().unwrap().contains("VersionChanged"));
+            assert!(avio.read_failure().unwrap().contains("VersionChanged reason=ChangedEtag"));
             assert_eq!(avio.position, 6);
         }).await.unwrap();
         origin_task.await.unwrap();
+    }
+
+    async fn resume_after_short_body(conditional: &'static str, plain: &'static str, failure: Option<&'static str>) {
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}/audio?token=private", origin.local_addr().unwrap())).unwrap();
+        let origin_task = tokio::spawn(async move {
+            // HTTP framing is complete, but three of the six promised bytes are missing.
+            let initial = "206 Partial Content\r\nContent-Range: bytes 0-5/6\r\nETag: \"v1\"\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n";
+            for (start, expected_if_range, response) in [(0, false, initial), (3, true, conditional), (3, false, plain)] {
+                let (mut stream, _) = origin.accept().await.unwrap();
+                let request = read_origin_request(&mut stream).await;
+                assert!(request.contains(&format!("\r\nrange: bytes={start}-\r\n")));
+                assert_eq!(request.contains("\r\nif-range:"), expected_if_range);
+                if expected_if_range {
+                    assert!(request.contains("\r\nif-range: \"v1\"\r\n"));
+                }
+                let (status, fields) = response.split_once("\r\n").unwrap();
+                stream.write_all(format!("HTTP/1.1 {status}\r\nConnection: close\r\n{fields}").as_bytes()).await.unwrap();
+            }
+        });
+        tokio::task::spawn_blocking(move || {
+            let mut avio = test_stream(url);
+            assert_eq!(avio.known_size(), None);
+            let mut byte = [0];
+            for expected in b"abc" {
+                assert_eq!(avio.read(&mut byte), Ok(1));
+                assert_eq!(byte[0], *expected);
+            }
+            assert_eq!(avio.known_size(), Some(6));
+            if let Some(reason) = failure {
+                assert_eq!(avio.read(&mut byte), Err(ErrorKind::InvalidData));
+                assert_eq!(avio.position, 3);
+                assert_eq!(avio.known_size(), Some(6));
+                let error = avio.read_failure().unwrap();
+                assert!(error.contains(reason), "{error}");
+                assert!(!error.contains("private"));
+                assert!(!error.contains("http://"));
+            } else {
+                for expected in b"def" {
+                    assert_eq!(avio.read(&mut byte), Ok(1));
+                    assert_eq!(byte[0], *expected);
+                }
+                assert_eq!(avio.read(&mut byte), Ok(0));
+                assert!(avio.read_failure().is_none());
+            }
+        }).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), origin_task).await.unwrap().unwrap();
+    }
+
+    const IGNORED_RANGE: &str = "200 OK\r\nETag: \"v1\"\r\nContent-Length: 6\r\n\r\nXXXXXX";
+    const MISSING_ETAG: &str = "206 Partial Content\r\nContent-Range: bytes 3-5/6\r\nContent-Length: 3\r\n\r\nXXX";
+
+    #[tokio::test]
+    async fn ffmpeg_revalidates_plain_range_after_ignored_if_range_or_missing_etag() {
+        let valid = "206 Partial Content\r\nContent-Range: bytes 3-5/6\r\nETag: \"v1\"\r\nContent-Length: 3\r\n\r\ndef";
+        tokio::join!(
+            resume_after_short_body(IGNORED_RANGE, valid, None),
+            resume_after_short_body(MISSING_ETAG, valid, None),
+        );
+    }
+
+    #[tokio::test]
+    async fn ffmpeg_plain_retry_must_prove_the_same_version_and_bounds() {
+        let changed = "206 Partial Content\r\nContent-Range: bytes 3-5/6\r\nETag: \"private\"\r\nContent-Length: 3\r\n\r\nXXX";
+        let resized = "206 Partial Content\r\nContent-Range: bytes 3-5/7\r\nETag: \"v1\"\r\nContent-Length: 3\r\n\r\nXXX";
+        let shifted = "206 Partial Content\r\nContent-Range: bytes 2-4/6\r\nETag: \"v1\"\r\nContent-Length: 3\r\n\r\nXXX";
+        tokio::join!(
+            resume_after_short_body(IGNORED_RANGE, changed, Some("ChangedEtag")),
+            resume_after_short_body(IGNORED_RANGE, resized, Some("SizeChanged")),
+            resume_after_short_body(IGNORED_RANGE, shifted, Some("InvalidRange")),
+            resume_after_short_body(IGNORED_RANGE, IGNORED_RANGE, Some("UnexpectedStatus(200)")),
+            resume_after_short_body(MISSING_ETAG, MISSING_ETAG, Some("MissingEtag")),
+        );
+    }
+
+    #[tokio::test]
+    async fn ffmpeg_body_timeout_is_distinct_from_other_reqwest_failures() {
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/audio?token=private", origin.local_addr().unwrap());
+        let origin_task = tokio::spawn(async move {
+            let (mut stream, _) = origin.accept().await.unwrap();
+            read_origin_request(&mut stream).await;
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n").await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        tokio::task::spawn_blocking(move || {
+            let client = BlockingClient::builder().no_proxy().timeout(Duration::from_millis(500)).build().unwrap();
+            let body = client.get(url).send().unwrap();
+            let mut response = SequentialResponse { body, remaining: None };
+            let error = response.read(&mut [0], &AtomicBool::new(false)).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::TimedOut);
+            assert!(!format!("{error:?}").contains("private"));
+        }).await.unwrap();
+        origin_task.abort();
     }
 
     #[tokio::test]

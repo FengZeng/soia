@@ -5,7 +5,7 @@ mod http_responses;
 use super::backends::LocalFileMediaSourceBackend;
 use super::cast::{cast_media_leases, cleanup_expired_cast_media_leases};
 use super::lease::{CastMediaLease, ResourceRegistration};
-use super::registry::media_source_registry;
+use super::registry::{media_source_registry, register_cast_media_source};
 use super::router::handle_lan_connection_with_context;
 use super::{revoke_cast_media_session, DownloadSpeedMeter, DownloadSpeedMeterHandle, MediaSourceBackend};
 use futures_util::future::BoxFuture;
@@ -20,6 +20,8 @@ pub(super) struct TestBackend {
     origin: String,
     meter: DownloadSpeedMeterHandle,
     pub(super) children: Vec<String>,
+    remux_tail: Option<(u64, i64)>,
+    remux_failure: Option<u64>,
 }
 
 impl TestBackend {
@@ -28,6 +30,8 @@ impl TestBackend {
             origin: origin.to_string(),
             meter: Arc::new(Mutex::new(DownloadSpeedMeter::default())),
             children: Vec::new(),
+            remux_tail: None,
+            remux_failure: None,
         }
     }
 }
@@ -40,6 +44,10 @@ impl MediaSourceBackend for TestBackend {
     fn download_speed_meter(&self) -> &DownloadSpeedMeterHandle { &self.meter }
 
     fn playlist_children(&self) -> Vec<String> { self.children.clone() }
+
+    fn remux_tail_delivery(&self) -> Option<(u64, i64)> { self.remux_tail }
+
+    fn remux_failure(&self) -> Option<u64> { self.remux_failure }
 
     fn handle<'a>(
         &'a self,
@@ -137,6 +145,79 @@ async fn lan_local_file_endpoint_enforces_lease_and_range_contract() {
     cast_media_leases().lock().unwrap().revoke_session(&session_id);
     media_source_registry().lock().unwrap().remove(&source_id);
     std::fs::remove_file(media_path).unwrap();
+}
+
+#[test]
+fn remux_tail_delivery_only_uses_the_active_lease_primary() {
+    let receiver = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let register = |tail| {
+        let mut backend = TestBackend::new("https://example.test/video");
+        backend.remux_tail = tail;
+        register_cast_media_source(Arc::new(backend)).unwrap()
+    };
+    let evidence = Some((27, 555_000_000));
+    let primary = register(evidence);
+    let lease = CastMediaLease::new(
+        uuid::Uuid::new_v4().to_string(), primary.clone(), receiver, Duration::from_secs(60),
+    );
+    let other = CastMediaLease::new(
+        uuid::Uuid::new_v4().to_string(), register(None), receiver, Duration::from_secs(60),
+    );
+    {
+        let mut leases = cast_media_leases().lock().unwrap();
+        leases.insert(lease.clone()).unwrap();
+        leases.insert(other.clone()).unwrap();
+        assert!(matches!(leases.register_resource(
+            &other.token, "test-child".to_string(), primary,
+        ), ResourceRegistration::Registered));
+    }
+    assert_eq!(super::cast_remux_tail_delivery(&lease.session_id), evidence);
+    assert_eq!(super::cast_local_file_tail_delivery(&lease.session_id), None);
+    assert_eq!(super::cast_remux_tail_delivery(&other.session_id), None);
+    revoke_cast_media_session(&lease.session_id);
+    assert_eq!(super::cast_remux_tail_delivery(&lease.session_id), None);
+    revoke_cast_media_session(&other.session_id);
+}
+
+fn remux_lease(session_id: &str, failure: Option<u64>, lifetime: Duration) -> CastMediaLease {
+    let mut backend = TestBackend::new("https://example.test/media");
+    backend.remux_failure = failure;
+    let source = register_cast_media_source(Arc::new(backend)).unwrap();
+    CastMediaLease::new(session_id.to_string(), source, IpAddr::V4(Ipv4Addr::LOCALHOST), lifetime)
+}
+
+pub(crate) fn register_failed_remux_for_test(session_id: &str, id: u64) {
+    let active = remux_lease(session_id, Some(id), Duration::from_secs(60));
+    cast_media_leases().lock().unwrap().insert(active).unwrap();
+}
+
+#[test]
+fn remux_failure_requires_the_active_primary_and_cannot_follow_a_replaced_lease() {
+    let session_id = uuid::Uuid::new_v4().to_string();
+    register_failed_remux_for_test(&session_id, 31);
+    assert_eq!(super::cast_remux_failure(&session_id), Some(31));
+    assert_eq!(super::cast_remux_tail_delivery(&session_id), None);
+    revoke_cast_media_session(&session_id);
+    assert_eq!(super::cast_remux_failure(&session_id), None);
+
+    let replacement = remux_lease(&session_id, None, Duration::from_secs(60));
+    let mut child = TestBackend::new("https://example.test/child");
+    child.remux_failure = Some(32);
+    let child = register_cast_media_source(Arc::new(child)).unwrap();
+    {
+        let mut leases = cast_media_leases().lock().unwrap();
+        leases.insert(replacement.clone()).unwrap();
+        assert!(matches!(leases.register_resource(
+            &replacement.token, "failed-child".to_string(), child,
+        ), ResourceRegistration::Registered));
+    }
+    assert_eq!(super::cast_remux_failure(&session_id), None);
+    revoke_cast_media_session(&session_id);
+
+    let expired = remux_lease(&session_id, Some(33), Duration::ZERO);
+    cast_media_leases().lock().unwrap().insert(expired).unwrap();
+    assert_eq!(super::cast_remux_failure(&session_id), None);
+    revoke_cast_media_session(&session_id);
 }
 
 #[test]

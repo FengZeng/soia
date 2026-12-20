@@ -9,6 +9,8 @@ pub(super) struct ActiveCastSession {
     pub(super) adapter: Arc<dyn CastProtocolAdapter>,
     pub(super) adapter_session: Option<CastAdapterSession>,
     pub(super) media_title: Option<String>,
+    pub(super) source_duration: Option<f64>,
+    pub(super) pause_requested: bool,
     pub(super) progress: CastProgress,
     // Keep the original receiver evidence for end detection and pre-LOAD checks.
     pub(super) status: CastReceiverStatus,

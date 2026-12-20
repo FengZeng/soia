@@ -32,7 +32,7 @@ pub(crate) enum ProgressiveFormat {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RemuxEnd {
-    Eof,
+    Eof { tail_us: Option<i64> },
     Cancelled,
 }
 
@@ -67,6 +67,17 @@ struct RemuxProgress {
     stage: &'static str,
     video: TrackProgress,
     audio: TrackProgress,
+}
+
+impl RemuxProgress {
+    // A clean trailer alone can also describe an empty or truncated track.
+    // Only use comparable clocks from two completed tracks for end detection.
+    fn tail_us(&self) -> Option<i64> {
+        let video = self.video.last_time_us?;
+        let audio = self.audio.last_time_us?;
+        (self.video.eof && self.audio.eof && video > 0 && audio > 0
+            && video.abs_diff(audio) <= 2_000_000).then_some(video.max(audio))
+    }
 }
 
 /// Runs on a blocking worker and sends muxed byte chunks to the TCP task.
@@ -140,12 +151,12 @@ fn remux(input: RemuxInput, target: OutputTarget, cancelled: Arc<AtomicBool>) ->
     // Context cleanup can block in a trailer write. Preserve the outcome from
     // the operation that stopped the worker, even if the GET has since closed.
     let end = match run_remux(input, target, cancelled, &mut progress) {
-        Ok(()) => Ok(RemuxEnd::Eof),
+        Ok(()) => Ok(RemuxEnd::Eof { tail_us: progress.tail_us() }),
         Err(RemuxAbort::Cancelled) => Ok(RemuxEnd::Cancelled),
         Err(RemuxAbort::Failed(message)) => Err(message),
     };
     let outcome = match &end {
-        Ok(RemuxEnd::Eof) => "eof",
+        Ok(RemuxEnd::Eof { .. }) => "eof",
         Ok(RemuxEnd::Cancelled) => "cancelled",
         Err(_) => "failed",
     };
@@ -242,7 +253,7 @@ struct CustomInputIo {
 }
 
 struct InputBridge {
-    source: crate::media_gateway::FfmpegByteStream,
+    source: crate::media_gateway::RemuxReader,
     cancelled: Arc<AtomicBool>,
     interrupted: AtomicBool,
 }
@@ -294,6 +305,7 @@ impl InputContext {
         let label = if media_type == ffi::AVMEDIA_TYPE_VIDEO { "video" } else { "audio" };
         let source = input.source.open(cancelled.clone(), remux_id, label)
             .map_err(|_| "FFmpeg could not create a gateway input client".to_string())?;
+        let source = crate::media_gateway::RemuxReader::new(source, media_type == ffi::AVMEDIA_TYPE_AUDIO);
         let mut raw = unsafe { ffi::avformat_alloc_context() };
         if raw.is_null() {
             return Err(RemuxAbort::Failed("FFmpeg could not allocate an input context".to_string()));
@@ -366,7 +378,7 @@ impl Drop for InputContext {
 
 fn attach_custom_input_io(
     format_context: *mut ffi::AVFormatContext,
-    source: crate::media_gateway::FfmpegByteStream,
+    source: crate::media_gateway::RemuxReader,
     cancelled: Arc<AtomicBool>,
 ) -> Result<CustomInputIo, String> {
     let buffer = unsafe { ffi::av_malloc(CUSTOM_AVIO_BUFFER_SIZE) }.cast::<u8>();
@@ -790,6 +802,22 @@ mod tests {
     use super::{check_io, ensure_network_ready, ffi, packet_available, write_packet, PacketSink, RemuxAbort};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
+
+    #[test]
+    fn remux_tail_requires_both_tracks_to_reach_a_matching_end() {
+        let mut progress = super::RemuxProgress::default();
+        progress.video.record(685_837_000);
+        progress.video.eof = true;
+        assert_eq!(progress.tail_us(), None);
+        progress.audio.record(685_973_333);
+        assert_eq!(progress.tail_us(), None);
+        progress.audio.eof = true;
+        assert_eq!(progress.tail_us(), Some(685_973_333));
+        progress.audio.record(610_000_000);
+        assert_eq!(progress.tail_us(), None);
+        progress.audio.record(i64::MIN);
+        assert_eq!(progress.tail_us(), None);
+    }
 
     #[test]
     fn only_a_clean_demuxer_eof_ends_a_track() {

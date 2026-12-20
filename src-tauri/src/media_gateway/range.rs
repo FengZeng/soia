@@ -50,17 +50,30 @@ pub(super) struct RangeVersion {
     pub(super) etag: HeaderValue,
 }
 
+// Safe to log even for signed URLs and opaque origin validators.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RangeVersionMismatch {
+    ChangedUrl,
+    ChangedEtag,
+    MissingEtag,
+    MultipleEtags,
+    WeakEtag,
+    InvalidEtag,
+    UnexpectedStatus(u16),
+}
+
 impl RangeVersion {
-    fn response_etag(headers: &HeaderMap) -> Option<&HeaderValue> {
+    fn response_etag(headers: &HeaderMap) -> Result<&HeaderValue, RangeVersionMismatch> {
         let values = headers.get_all(ETAG);
         let mut tags = values.iter();
-        let etag = tags.next()?;
-        tags.next().is_none().then_some(etag)
-    }
-
-    pub(super) fn from_response(resolved_url: &Url, headers: &HeaderMap) -> Option<Self> {
-        let etag = Self::response_etag(headers)?;
+        let etag = tags.next().ok_or(RangeVersionMismatch::MissingEtag)?;
+        if tags.next().is_some() {
+            return Err(RangeVersionMismatch::MultipleEtags);
+        }
         let value = etag.as_bytes();
+        if value.starts_with(b"W/") {
+            return Err(RangeVersionMismatch::WeakEtag);
+        }
         if value.len() < 2
             || !value.starts_with(b"\"")
             || !value.ends_with(b"\"")
@@ -68,12 +81,35 @@ impl RangeVersion {
                 .iter()
                 .any(|&byte| byte <= b' ' || byte == b'"' || byte == 0x7f)
         {
-            return None;
+            return Err(RangeVersionMismatch::InvalidEtag);
         }
+        Ok(etag)
+    }
+
+    pub(super) fn from_response(resolved_url: &Url, headers: &HeaderMap) -> Option<Self> {
         Some(Self {
             resolved_url: resolved_url.clone(),
-            etag: etag.clone(),
+            etag: Self::response_etag(headers).ok()?.clone(),
         })
+    }
+
+    pub(super) fn check(
+        &self,
+        status: StatusCode,
+        resolved_url: &Url,
+        headers: &HeaderMap,
+    ) -> Result<(), RangeVersionMismatch> {
+        // A strong ETag identifies a version of a particular resource, including after redirects.
+        if resolved_url != &self.resolved_url {
+            return Err(RangeVersionMismatch::ChangedUrl);
+        }
+        if Self::response_etag(headers)? != &self.etag {
+            return Err(RangeVersionMismatch::ChangedEtag);
+        }
+        if status != StatusCode::PARTIAL_CONTENT {
+            return Err(RangeVersionMismatch::UnexpectedStatus(status.as_u16()));
+        }
+        Ok(())
     }
 
     pub(super) fn validate(
@@ -82,14 +118,13 @@ impl RangeVersion {
         resolved_url: &Url,
         headers: &HeaderMap,
     ) -> Result<(), String> {
-        if status != StatusCode::PARTIAL_CONTENT {
-            return Err(format!("upstream returned {status} for a conditional Range request"));
-        }
-        // A strong ETag identifies a version of a particular resource, including after redirects.
-        if resolved_url != &self.resolved_url || Self::response_etag(headers) != Some(&self.etag) {
-            return Err("upstream resource changed during range requests".to_string());
-        }
-        Ok(())
+        self.check(status, resolved_url, headers).map_err(|_| {
+            if status != StatusCode::PARTIAL_CONTENT {
+                format!("upstream returned {status} for a conditional Range request")
+            } else {
+                "upstream resource changed during range requests".to_string()
+            }
+        })
     }
 }
 
@@ -337,9 +372,18 @@ mod tests {
         assert!(version.validate(StatusCode::OK, &url, &headers).is_err());
         let other_url = url.join("other-video").unwrap();
         assert!(version.validate(StatusCode::PARTIAL_CONTENT, &other_url, &headers).is_err());
+        let signed = url.join("?token=private").unwrap();
+        assert_eq!(version.check(StatusCode::OK, &signed, &headers), Err(RangeVersionMismatch::ChangedUrl));
         headers.insert(ETAG, HeaderValue::from_static("\"v2\""));
         assert!(version.validate(StatusCode::PARTIAL_CONTENT, &url, &headers).is_err());
+        assert_eq!(version.check(StatusCode::OK, &url, &headers), Err(RangeVersionMismatch::ChangedEtag));
+        headers.insert(ETAG, HeaderValue::from_static("W/\"v1\""));
+        assert_eq!(version.check(StatusCode::PARTIAL_CONTENT, &url, &headers), Err(RangeVersionMismatch::WeakEtag));
+        headers.insert(ETAG, HeaderValue::from_static("\"v1\""));
+        headers.append(ETAG, HeaderValue::from_static("\"v1\""));
+        assert_eq!(version.check(StatusCode::PARTIAL_CONTENT, &url, &headers), Err(RangeVersionMismatch::MultipleEtags));
         headers.remove(ETAG);
         assert!(version.validate(StatusCode::PARTIAL_CONTENT, &url, &headers).is_err());
+        assert_eq!(version.check(StatusCode::PARTIAL_CONTENT, &url, &headers), Err(RangeVersionMismatch::MissingEtag));
     }
 }

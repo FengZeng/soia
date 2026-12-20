@@ -22,10 +22,11 @@ mod router;
 mod smb;
 mod wire;
 
-pub(crate) use avio::{create_ffmpeg_avio_input, FfmpegAvioInput, FfmpegByteStream};
+pub(crate) use avio::{create_ffmpeg_avio_input, FfmpegAvioInput, RemuxReader};
 pub(crate) use backends::{infer_media_mime, MediaSourceBackend, ProgressiveRemuxFormat};
 pub(crate) use cast::{
-    cast_local_file_tail_delivery, create_cast_hls_cmaf_media_url, create_cast_http_media_url,
+    cast_local_file_tail_delivery, cast_remux_failure, cast_remux_tail_delivery,
+    create_cast_hls_cmaf_media_url, create_cast_http_media_url,
     create_cast_local_file_media_url, create_cast_progressive_remux_media_url,
     create_cast_smb_media_url, renew_cast_media_session, revoke_cast_media_session,
 };
@@ -50,3 +51,5 @@ pub(crate) type ProxyHeaders = Vec<(String, String)>;
 mod local_cast_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::register_failed_remux_for_test;

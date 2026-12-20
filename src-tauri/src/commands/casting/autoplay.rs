@@ -1,6 +1,7 @@
 //! Coordinates one cast session's end observations and bounded autoplay attempts.
 //! The poller owns the command lock and all receiver I/O.
 use super::dlna_end::DlnaEndDetector;
+use super::dlna_remux::DlnaRemuxTail;
 use super::evidence::{vetoes_end, CastEndEvidence, CastEndOfFile};
 use crate::casting::{CastReceiverStatus, DlnaMediaStatus};
 use crate::commands::navigation::{self, CastAdvanceOutcome};
@@ -18,6 +19,7 @@ pub(super) struct CastAutoplay<'a> {
     playback_session_id: Option<&'a str>,
     cancellation_revision: u64,
     dlna: Option<DlnaEndDetector>,
+    remux_tail: DlnaRemuxTail,
     pending: Option<DlnaAutoplayAttempt>,
     endpoint: PlayingEndpoint,
 }
@@ -25,13 +27,13 @@ pub(super) struct CastAutoplay<'a> {
 pub(super) struct EndPlan<'a> {
     pub(super) end: CastEndOfFile<'a>,
     pub(super) advance_generation: Option<u64>,
-    ended_while_playing: bool,
+    keep_session: bool,
     at_endpoint: bool,
 }
 
 impl EndPlan<'_> {
     pub(super) fn restore_position(&self, position: Option<f64>, playback: &PlaybackSnapshotDto) -> Option<f64> {
-        if self.ended_while_playing || playback.playback_session_id.as_deref() != self.end.playback_session_id {
+        if self.keep_session || playback.playback_session_id.as_deref() != self.end.playback_session_id {
             return None;
         }
         Some(match self.end.evidence {
@@ -49,6 +51,7 @@ impl<'a> CastAutoplay<'a> {
         Self {
             session_id, playback_session_id, cancellation_revision,
             dlna: is_dlna.then(DlnaEndDetector::default),
+            remux_tail: DlnaRemuxTail::default(),
             pending: None,
             endpoint: PlayingEndpoint::default(),
         }
@@ -57,6 +60,7 @@ impl<'a> CastAutoplay<'a> {
     // An interrupted poll breaks consecutive PLAYING observations, but is not
     // itself evidence of a seek or a new playback intent.
     pub(super) fn interrupt_poll(&mut self) {
+        self.remux_tail = DlnaRemuxTail::default();
         if let Some(dlna) = &mut self.dlna {
             dlna.interrupt_poll();
         }
@@ -85,7 +89,11 @@ impl<'a> CastAutoplay<'a> {
         let delivery = || crate::media_gateway::cast_local_file_tail_delivery(self.session_id);
         let history = self.dlna.as_ref().map(|detector| detector.stop_history(sample));
         let candidate = self.dlna.as_mut().and_then(|detector| {
-            detector.observe(snapshot, sample, sampled_at, delivery)
+            let remux = self.remux_tail.observe(
+                sample, state.casting_service.remux_autoplay_duration(self.session_id),
+                || crate::media_gateway::cast_remux_tail_delivery(self.session_id),
+            );
+            detector.observe(snapshot, sample, sampled_at, delivery).or(remux)
         });
         // This exact-endpoint fallback also applies to non-DLNA receivers.
         let endpoint = if vetoes_end(sample.dlna_media_status) {
@@ -154,9 +162,11 @@ impl<'a> CastAutoplay<'a> {
         enabled: impl FnOnce() -> bool,
     ) -> Option<EndPlan<'a>> {
         let natural = !matches!(end.evidence, CastEndEvidence::Stopped);
-        let ended_while_playing = natural && snapshot.phase == CastPhaseDto::Playing;
+        // An inferred tail is never a reason to disconnect a paused receiver
+        // when autoplay is off or the next item could not be loaded.
+        let keep_session = natural && matches!(snapshot.phase, CastPhaseDto::Playing | CastPhaseDto::Paused);
         if self.pending.as_ref().is_some_and(|attempt| {
-            attempt.waiting(now) || (attempt.finished() && ended_while_playing)
+            attempt.waiting(now) || (attempt.finished() && keep_session)
         }) {
             return None;
         }
@@ -168,7 +178,7 @@ impl<'a> CastAutoplay<'a> {
             }
             None
         };
-        Some(EndPlan { end, advance_generation, ended_while_playing, at_endpoint })
+        Some(EndPlan { end, advance_generation, keep_session, at_endpoint })
     }
 
     pub(super) fn record_outcome(&mut self, outcome: &CastAdvanceOutcome, now: Instant) {
@@ -384,6 +394,28 @@ mod tests {
             || panic!("exhausted attempts must not start another navigation")).unwrap();
         assert_eq!(plan.advance_generation, None);
         assert_eq!(plan.restore_position(Some(0.0), &playback_at(59.0)), Some(60.0));
+    }
+
+    #[test]
+    fn paused_remux_tail_advances_once_and_never_disconnects_on_disabled_or_failed_autoplay() {
+        let now = Instant::now();
+        let evidence = CastEndEvidence::DlnaRemuxTail {
+            position: 685.0, reported_duration: Some(0.0), paused: true, delivery: 1,
+        };
+        let paused = status(CastPhaseDto::Paused, 685.0, 0.0);
+        for enabled in [true, false] {
+            let mut autoplay = CastAutoplay::new("cast", None, 0, true);
+            DlnaAutoplayAttempt::observe(&mut autoplay.pending, Some(evidence), 5, now, |_| false);
+            let plan = autoplay.ready_plan(cast_end(evidence), &paused, 5, false, now, || enabled).unwrap();
+            assert_eq!(plan.advance_generation, enabled.then_some(5));
+            if enabled {
+                autoplay.record_outcome(&CastAdvanceOutcome::Unable, now);
+            }
+            assert_eq!(plan.restore_position(Some(685.0), &playback_at(685.0)), None);
+            assert!(autoplay.ready_plan(cast_end(evidence), &paused, 5, false, now, || true).is_none());
+            autoplay.control_pending();
+            assert!(autoplay.pending.is_none());
+        }
     }
 
     #[test]

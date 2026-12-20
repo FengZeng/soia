@@ -33,6 +33,8 @@ export const messages: Record<string, string> = {
     Playback: "播放",
     "Playback Title": "播放标题",
     "Auto-Play Next": "自动播放下一个",
+    "Casting stopped because the media stream was interrupted. Select the device to cast again.":
+        "媒体流中断，投屏已停止。请重新选择设备继续投屏。",
     "Disable Subtitles": "禁用字幕",
     "Default Speed": "默认速度",
     "mpv Config File": "mpv 配置文件",

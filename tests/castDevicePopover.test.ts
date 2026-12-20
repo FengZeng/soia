@@ -15,7 +15,7 @@ const load = (code: string, dependencies: Record<string, unknown>) => {
   });
   const exports = {};
   new Function("require", "exports", "window", outputText)(
-    (id: string) => dependencies[id], exports, { addEventListener() {}, removeEventListener() {} },
+    (id: string) => dependencies[id], exports, { addEventListener() {}, removeEventListener() {}, setTimeout, clearTimeout },
   );
   return exports;
 };
@@ -25,7 +25,8 @@ type Element = {
   tag: string; text: string; props: Record<string, unknown>; children: Element[]; parent?: Element;
 };
 const element = (tag: string, text = ""): Element => ({ tag, text, props: {}, children: [] });
-const renderer = vue.createRenderer<Element, Element>({
+const createRenderer = (body: Element) => vue.createRenderer<Element, Element>({
+  querySelector: (selector) => selector === "body" ? body : null,
   createElement: (tag) => element(tag),
   createText: (text) => element("#text", text),
   createComment: () => element("#comment"),
@@ -46,13 +47,21 @@ const mountPopover = (client: object) => {
   const filename = "CastDevicePopover.vue";
   const { descriptor } = parse(source(`components/${filename}`), { filename });
   const script = compileScript(descriptor, { id: "popover", inlineTemplate: true });
+  const settings = load(source("mock/settings.ts"), { "../constants/theme": load(source("constants/theme.ts"), {}) });
+  const i18n = load(source("i18n/index.ts"), {
+    vue, "../mock/settings": settings,
+    "./locales/en": load(source("i18n/locales/en.ts"), {}),
+    "./locales/zh-CN": load(source("i18n/locales/zh-CN.ts"), { "../../mock/settings": settings }),
+  }) as { setSettingsLocale(locale: "en" | "zh-CN"): void };
   const component = load(script.content, {
     vue: { ...vue, Transition: vue.BaseTransition },
+    "../i18n": i18n,
     "../composables/useCasting": load(source("composables/useCasting.ts"), { vue }),
     "../core-client/tauriCastingClient": { tauriCastingClient: client },
   }) as { default: vue.Component };
   const root = element("root");
-  const app = renderer.createApp(component.default, { isFileLoaded: true });
+  const body = element("body");
+  const app = createRenderer(body).createApp(component.default, { isFileLoaded: true });
   const button = (label: string) => {
     const match = descendants(root).find((node) => node.tag === "button" &&
       (node.props["aria-label"] === label || descendants(node).some((child) => child.text === label)));
@@ -61,8 +70,76 @@ const mountPopover = (client: object) => {
   };
   const click = (label: string) => (button(label).onClick as (event: Event) => void)(new Event("click"));
   app.mount(root);
-  return { app, root, click, button };
+  return { app, root, body, click, button, setLocale: i18n.setSettingsLocale };
 };
+
+test("only an interrupted stream shows a temporary localized notice outside the hidden player header", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const playing: CastSnapshotDto = {
+    revision: 1, phase: "playing", sessionId: "cast", device: null, mediaTitle: null,
+    position: 123, duration: 600, volume: 40, muted: false, seekable: false, lastError: null,
+  };
+  const interrupted: CastSnapshotDto = {
+    ...playing, revision: 2, sessionId: null, phase: "disconnected",
+    lastError: { code: "mediaUnavailable", message: "Raw producer error with private URL", deviceId: "tv" },
+  };
+  const device: CastDeviceDto = {
+    id: "tv", protocol: "dlna", name: "TV", modelName: null, address: "", lastSeenAt: 0,
+    capabilities: { play: true, pause: true, seek: true, stop: true, volume: true },
+  };
+  let emitSnapshot!: (snapshot: CastSnapshotDto) => void;
+  const { app, body, root, click, setLocale } = mountPopover({
+    subscribe: (listener: typeof emitSnapshot) => { emitSnapshot = listener; return () => {}; },
+    getSnapshot: async () => playing,
+    getDevices: async () => [device],
+    discover: async () => [device],
+    connect: async () => { throw new Error("Failed to resolve new media"); },
+  });
+  const notice = () => descendants(body).find((node) => node.props.role === "status")?.text;
+  try {
+    await settle();
+    emitSnapshot(interrupted);
+    await vue.nextTick();
+    assert.equal(notice(), "Casting stopped because the media stream was interrupted. Select the device to cast again.");
+    t.mock.timers.tick(4000);
+    setLocale("zh-CN");
+    emitSnapshot({ ...interrupted, revision: 3 });
+    await vue.nextTick();
+    const translated = "媒体流中断，投屏已停止。请重新选择设备继续投屏。";
+    assert.equal(notice(), translated);
+    t.mock.timers.tick(2000);
+    await vue.nextTick();
+    assert.equal(notice(), undefined);
+    click("Cast");
+    await settle();
+    const menu = descendants(root).map((node) => node.text).join(" ");
+    assert.ok(menu.includes(translated));
+    assert.doesNotMatch(menu, /private URL|Retry/);
+    click("Cast");
+    emitSnapshot({ ...playing, revision: 4 });
+    await vue.nextTick();
+    emitSnapshot({ ...interrupted, revision: 5 });
+    await vue.nextTick();
+    assert.equal(notice(), translated);
+    emitSnapshot({ ...playing, revision: 6 });
+    await vue.nextTick();
+    assert.equal(notice(), undefined);
+    emitSnapshot({ ...interrupted, revision: 7, lastError: { code: "deviceDisconnected", message: "Offline", deviceId: "tv" } });
+    await vue.nextTick();
+    assert.equal(notice(), undefined);
+    emitSnapshot({ ...interrupted, revision: 8, phase: "error" });
+    await vue.nextTick();
+    assert.equal(notice(), undefined);
+    click("Cast");
+    emitSnapshot({ ...interrupted, revision: 9 });
+    await settle();
+    assert.equal(notice(), undefined);
+    assert.ok(descendants(root).some((node) => node.text.includes(translated)));
+    click("TV");
+    await settle();
+    assert.ok(descendants(root).some((node) => node.text.includes("Failed to resolve new media")));
+  } finally { app.unmount(); }
+});
 
 test("opening the cast menu preserves a control failure and Retry supersedes the background scan", async () => {
   const scans: boolean[] = [];

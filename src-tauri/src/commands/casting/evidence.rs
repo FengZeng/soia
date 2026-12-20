@@ -18,6 +18,7 @@ pub(super) enum CastEndEvidence {
     DlnaEndOfMedia,
     DlnaFinished(f64),
     DlnaPlayingTail { position: f64, duration: f64, delivery: u64 },
+    DlnaRemuxTail { paused: bool, position: f64, reported_duration: Option<f64>, delivery: u64 },
     DlnaStoppedTail { position: f64, duration: f64, delivery: u64 },
     PlayingEndpoint(f64),
 }
@@ -51,6 +52,11 @@ impl CastEndEvidence {
                 && cast.dlna_media_status == DlnaMediaStatus::CurrentMedia
                 && cast.position == Some(position)
                 && cast.duration == Some(duration),
+            Self::DlnaRemuxTail { paused, position, reported_duration, .. } => {
+                let phase = if paused { CastPhaseDto::Paused } else { CastPhaseDto::Playing };
+                cast.phase == phase && cast.dlna_media_status == DlnaMediaStatus::CurrentMedia
+                    && cast.position == Some(position) && cast.duration == reported_duration
+            }
             Self::DlnaStoppedTail { position, duration, .. } => cast.phase == CastPhaseDto::Stopped
                 && cast.dlna_media_status == DlnaMediaStatus::CurrentMedia
                 // The receiver may finish clearing its position during source preparation.
@@ -71,7 +77,8 @@ impl CastEndEvidence {
 
     fn matches_delivery(self, current_delivery: impl FnOnce() -> Option<u64>) -> bool {
         match self {
-            Self::DlnaPlayingTail { delivery, .. } | Self::DlnaStoppedTail { delivery, .. } => {
+            Self::DlnaPlayingTail { delivery, .. } | Self::DlnaStoppedTail { delivery, .. }
+                | Self::DlnaRemuxTail { delivery, .. } => {
                 current_delivery() == Some(delivery)
             }
             _ => true,
@@ -81,9 +88,14 @@ impl CastEndEvidence {
 
 impl CastEndOfFile<'_> {
     pub(crate) fn matches_receiver(&self, sample: &CastReceiverStatus) -> bool {
-        self.evidence.confirmed_by(sample, || {
-            crate::media_gateway::cast_local_file_tail_delivery(self.session_id)
-        })
+        // The producer can fail while the next episode is being resolved.
+        // Even a receiver's explicit END_OF_MEDIA can refer to a truncated GET.
+        self.evidence.confirmed_by(sample, || match self.evidence {
+            CastEndEvidence::DlnaRemuxTail { .. } => {
+                crate::media_gateway::cast_remux_tail_delivery(self.session_id).map(|(id, _)| id)
+            }
+            _ => crate::media_gateway::cast_local_file_tail_delivery(self.session_id),
+        }) && (sample.media_replaced || crate::media_gateway::cast_remux_failure(self.session_id).is_none())
     }
 
     pub(crate) fn intent_is_current(&self, state: &AppState) -> bool {
@@ -113,6 +125,30 @@ mod tests {
             muted: Some(false), seekable: true, ended_naturally: false, media_replaced: false, observed_at: None,
             dlna_media_status: DlnaMediaStatus::Unconfirmed,
         }
+    }
+
+    #[test]
+    fn producer_failure_during_next_episode_resolution_vetoes_receiver_eof() {
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let mut sample = status(CastPhaseDto::Stopped);
+        sample.dlna_media_status = DlnaMediaStatus::EndOfMedia;
+        sample.ended_naturally = true;
+        let end = |evidence| CastEndOfFile {
+            session_id: &session_id, playback_session_id: None, control_revision: 0,
+            cancellation_revision: 0, evidence,
+        };
+        let evidence = [
+            CastEndEvidence::Reported, CastEndEvidence::DlnaEndOfMedia,
+            CastEndEvidence::DlnaFinished(60.0), CastEndEvidence::PlayingEndpoint(60.0),
+        ];
+        for kind in evidence {
+            assert!(end(kind).matches_receiver(&sample));
+        }
+        crate::media_gateway::register_failed_remux_for_test(&session_id, 7);
+        for kind in evidence {
+            assert!(!end(kind).matches_receiver(&sample));
+        }
+        crate::media_gateway::revoke_cast_media_session(&session_id);
     }
 
     #[test]
