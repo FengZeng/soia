@@ -71,6 +71,12 @@ struct PlaybackLoadAttempt {
     download_fallback: Option<DownloadedPlaybackFallback>,
 }
 
+pub(crate) struct PendingPlaybackLoad {
+    pub generation: u64,
+    pub key: String,
+    pub deferred_start: Option<f64>,
+}
+
 pub(crate) struct DownloadedPlaybackFallback {
     pub playback_key: String,
     pub request_id: Option<String>,

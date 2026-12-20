@@ -28,43 +28,48 @@ pub(super) fn is_cookie_read_error(detail: &str) -> bool {
 }
 
 pub(crate) fn format_failure_message(detail: &str) -> String {
+    failure_diagnosis(detail).1.to_owned()
+}
+
+// Stable log categories and the corresponding user-facing explanations
+// share the same classifier. Neither includes raw extractor output.
+pub(super) fn failure_diagnosis(detail: &str) -> (&'static str, &'static str) {
     let text = terminal_error_text(detail).to_ascii_lowercase();
-    let message = if is_cookie_read_error(detail) {
-        "Browser cookies could not be read. Check Browser Cookies in Settings, then try again."
+    if is_cookie_read_error(detail) {
+        ("cookie_read_failed", "Browser cookies could not be read. Check Browser Cookies in Settings, then try again.")
     } else if text.contains("not a bot") || text.contains("sign in to confirm") {
         if text.contains("youtube") {
-            "YouTube requires sign-in verification. Configure Browser Cookies in Settings, then try again."
+            ("verification_required", "YouTube requires sign-in verification. Configure Browser Cookies in Settings, then try again.")
         } else {
-            "This site requires sign-in verification. Configure Browser Cookies in Settings, then try again."
+            ("verification_required", "This site requires sign-in verification. Configure Browser Cookies in Settings, then try again.")
         }
     } else if [
         "private video", "video is private", "video unavailable", "video is unavailable",
         "video has been removed", "video has been deleted", "video does not exist",
         "this video is not available", "not available in your country",
     ].iter().any(|message| text.contains(message)) {
-        "This video is private, removed, or unavailable to your account or region."
+        ("video_unavailable", "This video is private, removed, or unavailable to your account or region.")
     } else if [
         "sign in", "log in", "login required", "requires login", "authentication required",
         "http error 401",
     ].iter().any(|message| text.contains(message)) {
-        "This page requires you to sign in. Configure Browser Cookies in Settings, then try again."
+        ("login_required", "This page requires you to sign in. Configure Browser Cookies in Settings, then try again.")
     } else if text.contains("requested format is not available")
         || text.contains("no video formats found")
         || text.contains("no suitable formats")
     {
-        "The requested stream format is unavailable. Try Auto for Preferred Video Codec or a different Max Stream Resolution in Settings."
+        ("format_unavailable", "The requested stream format is unavailable. Try Auto for Preferred Video Codec or a different Max Stream Resolution in Settings.")
     } else if text.contains("timed out") || text.contains("timeout") {
-        "The webpage took too long to respond. Check your connection or proxy settings and try again."
+        ("timeout", "The webpage took too long to respond. Check your connection or proxy settings and try again.")
     } else if text.contains("unsupported url") {
-        "The webpage extractor does not support this URL."
+        ("unsupported_url", "The webpage extractor does not support this URL.")
     } else if text.contains("yt-dlp is not configured") {
-        "yt-dlp was not found. Add it to PATH or select its executable in Settings > Video Download Tool (yt-dlp)."
+        ("not_configured", "yt-dlp was not found. Add it to PATH or select its executable in Settings > Video Download Tool (yt-dlp).")
     } else if text.contains("yt-dlp failed to start") {
-        "The video download tool could not be started. Check Video Download Tool (yt-dlp) in Settings."
+        ("start_failed", "The video download tool could not be started. Check Video Download Tool (yt-dlp) in Settings.")
     } else {
-        "Unable to extract playable media from this page. Check access to the page and try again."
-    };
-    message.to_string()
+        ("extraction_failed", "Unable to extract playable media from this page. Check access to the page and try again.")
+    }
 }
 
 #[cfg(test)]

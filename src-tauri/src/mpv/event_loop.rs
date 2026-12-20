@@ -1,6 +1,6 @@
 use super::ffi::{
     mpv_command, mpv_destroy, mpv_error_string, mpv_event_id, mpv_format, mpv_free, mpv_get_property_string,
-    mpv_get_property, mpv_free_node_contents,
+    mpv_get_property, mpv_free_node_contents, mpv_hook_add, mpv_hook_continue, mpv_set_property_string, MpvEventHook,
     mpv_node, mpv_observe_property, mpv_wait_event, MpvEventEndFile, MpvEventProperty, MpvEventStartFile,
 };
 use super::hdr_output::HdrOutputController;
@@ -604,6 +604,24 @@ unsafe fn read_flag(client: *mut c_void, name: &CStr) -> Option<bool> {
     (result >= 0).then_some(flag != 0)
 }
 
+fn can_resume(seekable: Option<bool>, partially_seekable: Option<bool>) -> bool {
+    // A cache built during this playback cannot contain a previous session's position.
+    seekable != Some(false) && partially_seekable != Some(true)
+}
+
+// The demuxer is available at on_preloaded. FILE_LOADED would race mpv's initial seek.
+unsafe fn apply_deferred_start(client: *mut c_void, generation: u64, position: f64) {
+    if !can_resume(read_flag(client, c"seekable"), read_flag(client, c"partially-seekable")) {
+        debug!("Skipping automatic resume generation={generation} reason=not_seekable");
+        return;
+    }
+    let Ok(value) = CString::new(position.to_string()) else { return };
+    let result = mpv_set_property_string(client, c"file-local-options/start".as_ptr(), value.as_ptr());
+    if result < 0 {
+        warn!("Failed to apply automatic resume generation={generation} error={result}");
+    }
+}
+
 unsafe fn run_client_command(client: *mut c_void, args: &[&str]) -> c_int {
     let strings = args
         .iter()
@@ -879,11 +897,16 @@ pub(super) fn mpv_event_loop(
     let mut is_current_file_loaded: bool = false;
     let mut playback_entries = PlaybackEntries::default();
     let mut starting_playback: Option<(u64, String)> = None;
+    let mut deferred_start = None;
     let mut loaded_playback: Option<(u64, String)> = None;
     let mut redirected_playback: Option<(u64, String)> = None;
     let mut external_tracks = super::external_tracks::ExternalTrackLoader::default();
 
     unsafe {
+        const RESUME_HOOK: u64 = 1;
+        if mpv_hook_add(event_client, RESUME_HOOK, c"on_preloaded".as_ptr(), 50) < 0 {
+            warn!("Automatic resume unavailable for live and playlist sources");
+        }
         observe_property(
             event_client,
             TIME_POS_ID,
@@ -1049,6 +1072,20 @@ pub(super) fn mpv_event_loop(
             }
 
             match (*event).event_id {
+                mpv_event_id::MPV_EVENT_HOOK => {
+                    if let Some(hook) = (*event).data.cast::<MpvEventHook>().as_ref() {
+                        let hook_id = hook.id;
+                        if (*event).reply_usrdata == RESUME_HOOK {
+                            if let (Some((generation, _)), Some(position)) = (starting_playback.as_ref(), deferred_start.take()) {
+                                apply_deferred_start(event_client, *generation, position);
+                            }
+                        }
+                        // Every hook must be released, including loads without a resume position.
+                        if mpv_hook_continue(event_client, hook_id) < 0 {
+                            warn!("Failed to continue mpv preload hook");
+                        }
+                    }
+                }
                 mpv_event_id::MPV_EVENT_COMMAND_REPLY => {
                     external_tracks.complete(&app_handle, event_client, (*event).reply_usrdata, (*event).error, &loaded_playback);
                 }
@@ -1085,7 +1122,7 @@ pub(super) fn mpv_event_loop(
                     );
                     apply_audio_route(event_client, &signature, "file-start route");
                     last_audio_route_signature = Some(signature);
-                    starting_playback = {
+                    let pending_load = {
                         let state: tauri::State<'_, AppState> = app_handle.state();
                         state
                             .pending_playback_loads
@@ -1093,6 +1130,8 @@ pub(super) fn mpv_event_loop(
                             .ok()
                             .and_then(|mut pending| pending.pop_front())
                     };
+                    deferred_start = pending_load.as_ref().and_then(|load| load.deferred_start);
+                    starting_playback = pending_load.map(|load| (load.generation, load.key));
                     if starting_playback.is_some() {
                         redirected_playback = None;
                     }
@@ -2079,6 +2118,15 @@ mod tests {
     use super::{audio_output_unavailable, clear_source_load_error_for_playback, failed_playback_for_end_file, is_hdr_transfer, notify_current_playback, playback_error_message};
     use crate::core::playback_loading::PlaybackLoadCoordinator;
     use crate::core::state::PlaybackSnapshot;
+
+    #[test]
+    fn cancel_automatic_resume_only_for_unseekable_or_cache_only_sources() {
+        assert!(!super::can_resume(Some(false), Some(false)));
+        assert!(!super::can_resume(Some(true), Some(true)));
+        assert!(super::can_resume(Some(true), Some(false)));
+        assert!(super::can_resume(Some(true), None));
+        assert!(super::can_resume(None, None));
+    }
 
     #[test]
     fn restart_notifications_do_not_survive_stop_or_a_same_source_reload() {

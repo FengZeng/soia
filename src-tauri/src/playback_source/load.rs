@@ -147,7 +147,6 @@ async fn prepare_loopback_iso(loopback_url: String) -> Result<String, String> {
 async fn prepare_smb_source(
     open_url: &str,
     title: Option<String>,
-    resolution_error: Option<String>,
 ) -> Result<PreparedPlaybackSource, String> {
     let loopback_url = crate::media_gateway::create_loopback_smb_media_url(open_url)
         .ok_or_else(|| "Could not open the SMB source through the Soia media gateway.".to_string())?;
@@ -162,7 +161,7 @@ async fn prepare_smb_source(
         command_mode: LoadCommandMode::Direct,
         title,
         is_live_playback: false,
-        resolution_error,
+        resolution_error: None,
         is_downloaded_youtube: false,
     })
 }
@@ -170,31 +169,29 @@ async fn prepare_smb_source(
 pub(crate) async fn prepare_direct_source(
     app: &tauri::AppHandle,
     url: String,
-    resolution_error: Option<String>,
+    generation: Option<u64>,
 ) -> Result<PreparedPlaybackSource, String> {
     if let Some((protocol, name)) = network_iso_source(&url) {
         let stream_url = crate::mpv::rewrite_network_stream_url(protocol, &url);
         let playback_url = prepare_network_iso(stream_url).await?;
-        let mut prepared = prepare_direct_source_result(playback_url, Ok(None));
+        let mut prepared = prepare_direct_source_result(playback_url, Ok(None))?;
         prepared.command_mode = LoadCommandMode::Direct;
         prepared.title = Some(name);
         return Ok(prepared);
     }
-    let resolution = match resolution_error {
-        // A playlist extractor already tried this source; do not repeat that failed request.
-        Some(error) => Err(error),
-        None => crate::mpv::try_resolve_with_ytdlp(app, &url).await,
-    };
-    Ok(prepare_direct_source_result(url, resolution))
+    let resolution = crate::mpv::try_resolve_with_ytdlp(app, &url, generation).await;
+    prepare_direct_source_result(url, resolution)
 }
 
 fn prepare_direct_source_result(
     url: String,
     resolution: Result<Option<crate::mpv::ResolvedMpvMedia>, String>,
-) -> PreparedPlaybackSource {
+) -> Result<PreparedPlaybackSource, String> {
     let (resolved_media, resolution_error) = match resolution {
         Ok(media) => (media, None),
-        // A probing failure must not prevent mpv from opening a native media URL.
+        // mpv's built-in extractor is disabled. A YouTube page cannot play as a native stream.
+        Err(error) if crate::ytdlp::YoutubePage::parse(&url).is_some() => return Err(error),
+        // Other URLs may still point to native media, including extensionless streams.
         Err(error) => (None, Some(error)),
     };
     let playback_url = resolved_media
@@ -204,7 +201,7 @@ fn prepare_direct_source_result(
     let title = resolved_media
         .as_ref()
         .and_then(|resolved| resolved.title.clone());
-    PreparedPlaybackSource {
+    Ok(PreparedPlaybackSource {
         playback_url,
         mpv_load_options: Vec::new(),
         command_mode: LoadCommandMode::Normal,
@@ -215,7 +212,7 @@ fn prepare_direct_source_result(
             .unwrap_or(false),
         resolution_error,
         is_downloaded_youtube: false,
-    }
+    })
 }
 
 async fn prepare_network_source(
@@ -248,7 +245,7 @@ async fn prepare_network_source(
     let title = network_title(file_path);
     if protocol == "smb" {
         let open_url = crate::network::protocols::smb::playback_open_url(&connection, &playback_url)?;
-        return prepare_smb_source(&open_url, title, None).await;
+        return prepare_smb_source(&open_url, title).await;
     }
 
     let username = connection.username.trim();
@@ -277,7 +274,7 @@ async fn prepare_network_source(
 pub(crate) async fn prepare(
     app: &tauri::AppHandle,
     source: ResolvedPlaybackSourceResult,
-    resolution_error: Option<String>,
+    generation: Option<u64>,
 ) -> Result<PreparedPlaybackSource, String> {
     match source {
         ResolvedPlaybackSourceResult::Local { file_path, .. } => {
@@ -304,7 +301,7 @@ pub(crate) async fn prepare(
                 }
                 None => None,
             };
-            prepare_direct_source(app, disc_url.unwrap_or(file_path), resolution_error).await
+            prepare_direct_source(app, disc_url.unwrap_or(file_path), generation).await
         }
         ResolvedPlaybackSourceResult::Webdav {
             connection_id,
@@ -312,10 +309,10 @@ pub(crate) async fn prepare(
             ..
         } => prepare_network_source(app, "webdav", &connection_id, &file_path).await,
         ResolvedPlaybackSourceResult::Dlna { resource_url, .. } => {
-            prepare_direct_source(app, resource_url, resolution_error).await
+            prepare_direct_source(app, resource_url, generation).await
         }
         ResolvedPlaybackSourceResult::DirectSmb { open_url, .. } => {
-            prepare_smb_source(&open_url, None, resolution_error).await
+            prepare_smb_source(&open_url, None).await
         }
         ResolvedPlaybackSourceResult::Smb {
             connection_id,
@@ -352,27 +349,50 @@ mod tests {
     }
 
     #[test]
-    fn failed_resolution_preserves_native_fallback_and_its_diagnostic() {
-        let source = "https://media.example/stream";
-        let error = "yt-dlp could not resolve this website.";
-        let prepared = prepare_direct_source_result(source.to_string(), Err(error.to_string()));
-        assert_eq!(prepared.playback_url, source);
-        assert_eq!(prepared.resolution_error.as_deref(), Some(error));
+    fn youtube_pages_report_the_extractor_error_without_preparing_an_mpv_load() {
+        for (source, detail) in [
+            ("https://youtu.be/X0-3a2B_yZ1?t=24", "ERROR: [youtube] Sign in to confirm you're not a bot"),
+            ("https://www.youtube.com/watch?v=X0-3a2B_yZ1", "ERROR: Could not read browser cookies: Permission denied"),
+            ("https://youtube.com/playlist?list=PL1", "ERROR: Private video"),
+        ] {
+            let message = crate::ytdlp::format_failure_message(detail);
+            let result = prepare_direct_source_result(source.to_string(), Err(message.clone()));
+            assert_eq!(result.err(), Some(message), "{source}");
+        }
+    }
 
-        let prepared = prepare_direct_source_result(source.to_string(), Ok(None));
-        assert_eq!(prepared.playback_url, source);
-        assert!(prepared.resolution_error.is_none());
+    #[test]
+    fn failed_resolution_preserves_native_fallback_and_its_diagnostic() {
+        let error = crate::ytdlp::format_failure_message("ERROR: Could not read browser cookies");
+        for source in [
+            "https://media.example/stream",
+            "https://rr1.googlevideo.com/videoplayback?id=abc",
+            "https://www.youtube.com/videoplayback?id=abc",
+            "https://www.youtube.com/show/stream.m3u8",
+            "https://youtu.be/live.mp4",
+            "https://youtube.com.example/watch?v=X0-3a2B_yZ1",
+            "https://youtube.com@other.example/watch?v=X0-3a2B_yZ1",
+            "https://media.example/live?url=https://youtu.be/X0-3a2B_yZ1",
+        ] {
+            let prepared = prepare_direct_source_result(source.to_string(), Err(error.clone())).unwrap();
+            assert_eq!(prepared.playback_url, source);
+            assert_eq!(prepared.resolution_error.as_deref(), Some(error.as_str()));
+
+            let prepared = prepare_direct_source_result(source.to_string(), Ok(None)).unwrap();
+            assert_eq!(prepared.playback_url, source);
+            assert!(prepared.resolution_error.is_none());
+        }
     }
 
     #[test]
     fn successful_resolution_keeps_the_resolved_media_without_an_error() {
-        let prepared = prepare_direct_source_result("https://media.example/page".to_string(), Ok(Some(
+        let prepared = prepare_direct_source_result("https://youtu.be/X0-3a2B_yZ1".to_string(), Ok(Some(
             crate::mpv::ResolvedMpvMedia {
                 url: "https://media.example/stream".to_string(),
                 title: Some("Resolved media".to_string()),
                 is_live_playback: true,
             },
-        )));
+        ))).unwrap();
         assert_eq!(prepared.playback_url, "https://media.example/stream");
         assert_eq!(prepared.title.as_deref(), Some("Resolved media"));
         assert!(prepared.is_live_playback);

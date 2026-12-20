@@ -218,6 +218,54 @@ test("a failed multi-file preparation retries the entire selection rather than t
   } finally { f.dispose(); }
 });
 
+test("stopping the previous media preserves a YouTube preparation error and its retry", async () => {
+  const f = fixture();
+  const youtube = "https://www.youtube.com/watch?v=X0-3a2B_yZ1";
+  const error = "YouTube requires sign-in verification. Configure Browser Cookies in Settings, then try again.";
+  try {
+    const playing = f.flow.playPath(sourceA);
+    await settle();
+    const previous = { generation: 1, playbackKey: sourceA };
+    f.flow.onPlaybackLoadPrepared({ ...previous, requestId: f.loads[0].requestId, resumePosition: 15 });
+    f.loads[0].resolve(result(sourceA));
+    await playing;
+    assert.equal(f.fileLoaded(previous), true);
+    f.player.state.playback.isPlaying = true;
+
+    const opening = f.flow.openSelectedPaths([youtube]);
+    await settle();
+    f.flow.onPlaybackLoadStarted({
+      generation: 2, playbackKey: youtube, requestId: f.preparations[0].clientId, revision: 10,
+    });
+    f.flow.onSourceLoadState({ loading: false, loadingKey: youtube, error, revision: 11 });
+    f.preparations[0].reject(new Error(error));
+    await opening;
+
+    f.playbackEvents.onEndFile({ reason: "stop" });
+    assert.equal(f.fileLoaded(previous), false);
+    assert.equal(f.playbackRestart(previous), false);
+    assert.equal(f.loading.isLoading.value, false);
+    assert.equal(f.loading.loadError.value, error);
+    assert.equal(f.loading.failedUrl.value, youtube);
+    assert.equal(f.player.state.media.isFileLoaded, false);
+    assert.equal(f.player.state.playback.isPlaying, false);
+    assert.deepEqual(f.started, [{ url: sourceA, position: 15 }]);
+
+    const retry = f.flow.onRetryFailedLoad();
+    await settle();
+    assert.deepEqual(f.preparations[1].sources, [youtube]);
+    assert.notEqual(f.preparations[1].clientId, f.preparations[0].clientId);
+    assert.equal(f.loading.loadError.value, "");
+    const next = { generation: 3, playbackKey: youtube };
+    f.flow.onPlaybackLoadPrepared({ ...next, requestId: f.preparations[1].clientId, resumePosition: 0 });
+    f.preparations[1].resolve({ type: "completed", result: result(youtube), playlistEntryCount: null });
+    await retry;
+    assert.equal(f.fileLoaded(next), true);
+    assert.equal(f.loading.isLoading.value, false);
+    assert.deepEqual(f.started.at(-1), { url: youtube, position: 0 });
+  } finally { f.dispose(); }
+});
+
 test("old events stay isolated while saving playback intent and awaiting confirmation", async () => {
   const intent = deferred<void>();
   const confirmation = deferred<{ shouldCreate: boolean; name: string }>();

@@ -27,11 +27,16 @@ pub fn load_play_history(app: &tauri::AppHandle) -> Result<Vec<PlayHistoryEntry>
     playback_store::load_play_history(app)
 }
 
-pub fn resolve_resume_position(
+pub(crate) struct PlaybackResume {
+    pub position: f64,
+    pub was_live: bool,
+}
+
+pub(crate) fn resolve_resume_position(
     app: &tauri::AppHandle,
     path: &str,
     skip_intro_seconds: f64,
-) -> Result<f64, String> {
+) -> Result<PlaybackResume, String> {
     playback_store::resolve_resume_position(app, path, skip_intro_seconds)
 }
 

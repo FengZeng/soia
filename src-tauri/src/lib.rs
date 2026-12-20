@@ -37,7 +37,7 @@ pub struct AppState {
     pub(crate) audio_output: audio_output::AudioOutputRuntime,
     pub pending_play_history_entry: Mutex<Option<store::play_history::PlayHistoryEntry>>,
     pub current_playback_key: Mutex<Option<String>>,
-    pub(crate) pending_playback_loads: Mutex<VecDeque<(u64, String)>>,
+    pub(crate) pending_playback_loads: Mutex<VecDeque<core::playback_loading::PendingPlaybackLoad>>,
     now_playing: Mutex<NowPlayingState>,
     pub(crate) playback_command_lock: tokio::sync::Mutex<()>,
     pub(crate) playback_state: core::state::PlaybackStatePublisher,

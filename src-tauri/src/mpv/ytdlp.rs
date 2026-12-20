@@ -9,8 +9,12 @@ pub(crate) struct ResolvedMpvMedia {
 /// Adapts generic yt-dlp stream descriptors to mpv input URLs. This is intentionally separate
 /// from `crate::ytdlp`: both the loopback gateway registration and mpv's EDL syntax are playback
 /// backend concerns, not yt-dlp resolution concerns.
-pub(crate) async fn try_resolve(app: &AppHandle, raw_url: &str) -> Result<Option<ResolvedMpvMedia>, String> {
-    let Some(resolved) = crate::ytdlp::try_resolve(app, raw_url).await? else {
+pub(crate) async fn try_resolve(
+    app: &AppHandle,
+    raw_url: &str,
+    generation: Option<u64>,
+) -> Result<Option<ResolvedMpvMedia>, String> {
+    let Some(resolved) = crate::ytdlp::try_resolve(app, raw_url, generation).await? else {
         return Ok(None);
     };
     let url = match resolved.streams.as_slice() {

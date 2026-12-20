@@ -127,11 +127,10 @@ mod desktop {
     use std::time::Duration;
     use tauri::{ipc::Channel, AppHandle};
     use tokio::sync::watch;
-    use url::Url;
 
     use super::super::{
         configured_binary, format_failure_message, hide_windows_console, redact_error_for_log,
-        run_with_cookie_retry, settings,
+        run_with_cookie_retry, settings, YoutubePage,
     };
 
     use super::process::{download_file, DOWNLOAD_CANCELLED};
@@ -196,34 +195,10 @@ mod desktop {
     }
 
     pub(super) fn video_id(source: &str) -> Option<String> {
-        let url = Url::parse(source.trim()).ok()?;
-        if !matches!(url.scheme(), "http" | "https")
-            || !url.username().is_empty() || url.password().is_some() || url.port().is_some()
-        {
+        let YoutubePage::Video(id) = YoutubePage::parse(source)? else {
             return None;
-        }
-
-        let path = url.path().trim_end_matches('/');
-        let id = match url.host_str()? {
-            "youtu.be" | "www.youtu.be" => path.strip_prefix('/')?.to_string(),
-            "youtube.com" | "www.youtube.com" | "m.youtube.com" | "music.youtube.com" => {
-                if path == "/watch" {
-                    url.query_pairs().find(|(key, _)| key == "v")?.1.into_owned()
-                } else {
-                    let (kind, id) = path.strip_prefix('/')?.split_once('/')?;
-                    if !matches!(kind, "shorts" | "live" | "embed" | "v") {
-                        return None;
-                    }
-                    id.to_string()
-                }
-            }
-            "youtube-nocookie.com" | "www.youtube-nocookie.com" => {
-                path.strip_prefix("/embed/")?.to_string()
-            }
-            _ => return None,
         };
-        (id.len() == 11 && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')))
-            .then_some(id)
+        (id.len() == 11).then_some(id)
     }
 
     fn local_download_dir(app: &AppHandle) -> Result<PathBuf, String> {

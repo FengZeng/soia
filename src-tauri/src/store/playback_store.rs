@@ -383,24 +383,24 @@ pub fn load_play_history(app: &tauri::AppHandle) -> Result<Vec<PlayHistoryEntry>
     collect_rows(rows)
 }
 
-pub fn resolve_resume_position(
+pub(crate) fn resolve_resume_position(
     app: &tauri::AppHandle,
     path: &str,
     skip_intro_seconds: f64,
-) -> Result<f64, String> {
+) -> Result<super::play_history::PlaybackResume, String> {
     let conn = media_db::open_db(app)?;
     let history = conn
         .query_row(
-            "SELECT last_position, duration FROM play_history WHERE path = ?1",
+            "SELECT last_position, duration, is_live_playback FROM play_history WHERE path = ?1",
             [path],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok(((row.get(0)?, row.get(1)?), row.get::<_, bool>(2)?)),
         )
         .optional()
         .map_err(|error| error.to_string())?;
-    Ok(resolve_resume_position_from_history(
-        history,
-        skip_intro_seconds,
-    ))
+    Ok(super::play_history::PlaybackResume {
+        position: resolve_resume_position_from_history(history.map(|(times, _)| times), skip_intro_seconds),
+        was_live: history.is_some_and(|(_, live)| live),
+    })
 }
 
 #[cfg(test)]

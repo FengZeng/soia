@@ -3,13 +3,14 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tauri::{Emitter, Manager};
 
-use crate::core::playback_loading::DownloadedPlaybackFallback;
+use crate::core::playback_loading::{DownloadedPlaybackFallback, PendingPlaybackLoad};
 use crate::core::playback_service::{PlaybackOutputTarget, PlaybackService};
 use crate::protocol::{
     CastSnapshotDto, ContinuePlaylistSourceOperationDto, PlaylistSourceClientActionDto,
     PlaylistSourceContinuationResultDto, PreparePlaylistSourceOperationDto,
     PreparePlaylistSourceOperationResultDto,
 };
+use crate::ytdlp::YoutubePage;
 
 use crate::{
     json_value_to_string, mpv_set_option_string_checked, with_mpv, AppState,
@@ -114,8 +115,6 @@ pub(crate) struct LoadPlaybackSourcePayload {
     #[serde(default)]
     pub request_id: Option<String>,
     #[serde(skip)]
-    resolution_error: Option<String>,
-    #[serde(skip)]
     playback_playlist_id: Option<String>,
     #[serde(default)]
     preferred_title: Option<String>,
@@ -130,7 +129,6 @@ impl LoadPlaybackSourcePayload {
         Self {
             key_or_url,
             request_id: None,
-            resolution_error: None,
             playback_playlist_id: None,
             preferred_title,
             auto_play: true,
@@ -140,11 +138,6 @@ impl LoadPlaybackSourcePayload {
 
     fn with_request_id(mut self, request_id: String) -> Self {
         self.request_id = Some(request_id);
-        self
-    }
-
-    fn with_resolution_error(mut self, resolution_error: Option<String>) -> Self {
-        self.resolution_error = resolution_error;
         self
     }
 
@@ -160,7 +153,6 @@ impl LoadPlaybackSourcePayload {
         Self {
             key_or_url,
             request_id: None,
-            resolution_error: None,
             playback_playlist_id: None,
             preferred_title,
             auto_play: false,
@@ -312,6 +304,52 @@ fn source_load_error_or_superseded(
         .unwrap_or(Ok(None))
 }
 
+// A rejected YouTube page never reaches loadfile, so it cannot replace the
+// previous local item. A public Stop would also cancel the *new* retry target.
+async fn fail_visible_preparation<T>(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    generation: u64,
+    key: &str,
+    error: String,
+    superseded: T,
+) -> Result<T, String> {
+    let _admission = state.playback_command_lock.lock().await;
+    state.playback_load_coordinator.execute_if_current(generation, || {
+        let snapshot = apply_preparation_failure(
+            &state.playback_state, PlaybackService::current_output_target(state), key, &error,
+            || with_mpv_state(state, |mpv| crate::mpv_command_checked(mpv, &["stop"])),
+        );
+        emit_playback_snapshot(app, &snapshot);
+        Err(error)
+    }).unwrap_or(Ok(superseded))
+}
+
+fn apply_preparation_failure(
+    playback: &crate::core::state::PlaybackStatePublisher,
+    output: PlaybackOutputTarget,
+    key: &str,
+    error: &str,
+    stop_local: impl FnOnce() -> Result<(), String>,
+) -> crate::protocol::PlaybackSnapshotDto {
+    let should_stop = output == PlaybackOutputTarget::LocalMpv
+        && YoutubePage::parse(key).is_some()
+        && playback.current().playback_key.is_some();
+    let stopped = should_stop && stop_local().inspect_err(|reason| {
+        log::warn!("Failed to stop previous local playback: {reason}");
+    }).is_ok();
+    playback.update(|snapshot| {
+        if stopped {
+            snapshot.is_playing = false;
+            snapshot.is_buffering = false;
+            snapshot.download_speed_bps = 0.0;
+        }
+        snapshot.source_loading = false;
+        snapshot.source_loading_key = Some(key.to_owned());
+        snapshot.source_load_error = Some(error.to_owned());
+    })
+}
+
 const SKIP_INTRO_SECONDS_SETTING_LABEL: &str = "SKIP_INTRO_SECONDS";
 
 fn parse_skip_intro_seconds(value: Option<String>) -> f64 {
@@ -367,17 +405,16 @@ pub(crate) async fn prepare_playlist_source_operation(
     };
     let preferred_title = request.preferred_title.and_then(normalize_optional_title);
     let Some(prepared) = state.playback_load_coordinator.run_until_current(generation,
-        prepare_playlist_source_operation_data(&app, &state, sources, preferred_title),
+        prepare_playlist_source_operation_data(&app, &state, sources, preferred_title, generation),
     ).await else {
         return Ok(superseded_playlist_preparation());
     };
     let prepared = match prepared {
         Ok(prepared) => prepared,
         Err(error) => {
-            return state.playback_load_coordinator.execute_if_current(generation, || {
-                publish_source_load_state(&app, &state, false, Some(source_key), Some(error.clone()));
-                Err(error)
-            }).unwrap_or_else(|| Ok(superseded_playlist_preparation()));
+            return fail_visible_preparation(
+                &app, &state, generation, &source_key, error, superseded_playlist_preparation(),
+            ).await;
         }
     };
     if state.playback_load_coordinator.current() != generation {
@@ -396,14 +433,12 @@ pub(crate) async fn prepare_playlist_source_operation(
             playback_title,
             is_live_playback,
             playlist_entry_count,
-            resolution_error,
         } = prepared else { unreachable!() };
         let playback = load_source_for_generation(
             &app,
             &state,
             LoadPlaybackSourcePayload::new(playback_key, playback_title)
-                .with_request_id(client_id.to_string())
-                .with_resolution_error(resolution_error),
+                .with_request_id(client_id.to_string()),
             generation,
         )
         .await?;
@@ -452,7 +487,6 @@ enum PreparedPlaylistSourceOperation {
         playback_title: Option<String>,
         is_live_playback: Option<bool>,
         playlist_entry_count: Option<u32>,
-        resolution_error: Option<String>,
     },
     ClientActionRequired {
         prepared_playlist: crate::core::playlist_service::PreparedPlaylist,
@@ -615,6 +649,7 @@ async fn prepare_playlist_source_operation_data(
     state: &AppState,
     sources: Vec<String>,
     preferred_title: Option<String>,
+    generation: u64,
 ) -> Result<PreparedPlaylistSourceOperation, String> {
     if sources.len() > 1 {
         let fallback_name = next_default_playlist_name(state, app)?;
@@ -640,53 +675,9 @@ async fn prepare_playlist_source_operation_data(
     }
 
     let source = &sources[0];
-    if is_youtube_playlist_source(source) {
-        let resolved = match crate::ytdlp::resolve_playlist(app, source).await {
-            Ok(resolved) => resolved,
-            Err(error) => {
-                log::warn!("YouTube playlist preparation failed: {}", crate::ytdlp::redact_error_for_log(&error));
-                return Ok(PreparedPlaylistSourceOperation::DirectPlayback {
-                    playback_key: source.clone(),
-                    playback_title: preferred_title,
-                    is_live_playback: None,
-                    playlist_entry_count: None,
-                    resolution_error: Some(crate::ytdlp::format_failure_message(&error)),
-                });
-            }
-        };
-        let Some(first_entry) = resolved.entries.first() else {
-            log::warn!("YouTube playlist preparation fell back to original source: no playable entries");
-            return Ok(direct_playlist_source_playback(
-                source.clone(),
-                preferred_title,
-                None,
-                None,
-            ));
-        };
-        let playback_key = first_entry.url.clone();
-        let playback_title = first_entry.title.clone();
-        let entries = resolved
-            .entries
-            .into_iter()
-            .enumerate()
-            .map(|(index, entry)| crate::core::playlist_service::PreparedPlaylistEntry {
-                path: entry.url,
-                title: entry.title,
-                artwork_ref: None,
-                added_at: crate::store::media_db::now_millis() + index as i64,
-            })
-            .collect();
-        return Ok(PreparedPlaylistSourceOperation::ClientActionRequired {
-            prepared_playlist: crate::core::playlist_service::PreparedPlaylist {
-                name: resolved.title.unwrap_or_else(|| "YouTube Playlist".to_string()),
-                entries,
-            },
-            playback_key,
-            playback_title: playback_title.or(preferred_title),
-            source_label: source.clone(),
-            is_live_playback: None,
-            playlist_entry_count: None,
-        });
+    if matches!(YoutubePage::parse(source), Some(YoutubePage::Playlist)) {
+        let result = crate::ytdlp::resolve_playlist(app, source, Some(generation)).await;
+        return youtube_playlist_operation(source, preferred_title, result);
     }
 
     if !is_playlist_source(source) {
@@ -780,6 +771,40 @@ async fn prepare_playlist_source_operation_data(
     })
 }
 
+fn youtube_playlist_operation(
+    source: &str,
+    preferred_title: Option<String>,
+    result: Result<crate::ytdlp::ResolvedPlaylist, String>,
+) -> Result<PreparedPlaylistSourceOperation, String> {
+    let resolved = result.map_err(|error| crate::ytdlp::format_failure_message(&error))?;
+    let first_entry = resolved.entries.first()
+        .ok_or_else(|| "The YouTube playlist contains no playable entries.".to_string())?;
+    let playback_key = first_entry.url.clone();
+    let playback_title = first_entry.title.clone();
+    let entries = resolved
+        .entries
+        .into_iter()
+        .enumerate()
+        .map(|(index, entry)| crate::core::playlist_service::PreparedPlaylistEntry {
+            path: entry.url,
+            title: entry.title,
+            artwork_ref: None,
+            added_at: crate::store::media_db::now_millis() + index as i64,
+        })
+        .collect();
+    Ok(PreparedPlaylistSourceOperation::ClientActionRequired {
+        prepared_playlist: crate::core::playlist_service::PreparedPlaylist {
+            name: resolved.title.unwrap_or_else(|| "YouTube Playlist".to_string()),
+            entries,
+        },
+        playback_key,
+        playback_title: playback_title.or(preferred_title),
+        source_label: source.to_string(),
+        is_live_playback: None,
+        playlist_entry_count: None,
+    })
+}
+
 fn direct_playlist_source_playback(
     playback_key: String,
     playback_title: Option<String>,
@@ -791,7 +816,6 @@ fn direct_playlist_source_playback(
         playback_title,
         is_live_playback,
         playlist_entry_count,
-        resolution_error: None,
     }
 }
 
@@ -808,12 +832,6 @@ fn is_playlist_source(source: &str) -> bool {
 fn is_live_hls_playlist(metadata: &ParsedPlaylistMetadata) -> bool {
     !metadata.has_end_list
         && !matches!(metadata.playlist_type.as_deref(), Some(value) if value.eq_ignore_ascii_case("VOD"))
-}
-
-fn is_youtube_playlist_source(source: &str) -> bool {
-    let Ok(url) = url::Url::parse(source.trim()) else { return false; };
-    matches!(url.host_str(), Some("youtube.com" | "www.youtube.com" | "music.youtube.com"))
-        && (url.path() == "/playlist" || url.path().starts_with("/show/"))
 }
 
 fn playlist_name_from_source(source: &str) -> Option<String> {
@@ -891,6 +909,7 @@ pub(crate) struct PreparedSourceLoad {
     source_key: String,
     request_id: Option<String>,
     resume_position: f64,
+    deferred_start: Option<f64>,
     auto_play: bool,
     prepared: crate::playback_source::load::PreparedPlaybackSource,
     effective_title: Option<String>,
@@ -996,9 +1015,12 @@ pub(crate) async fn prepare_source_load(
     ).await.unwrap_or(Ok(None));
     let elapsed_ms = started.elapsed().as_millis();
     match &result {
+        Ok(Some(source)) if source.prepared.resolution_error.is_some() => {
+            log::info!("Original URL prepared generation={generation} elapsed_ms={elapsed_ms}");
+        }
         Ok(Some(_)) => log::info!("Source prepared generation={generation} elapsed_ms={elapsed_ms}"),
         Ok(None) => log::debug!("Source superseded generation={generation} elapsed_ms={elapsed_ms}"),
-        Err(_) => log::warn!("Source preparation failed generation={generation} elapsed_ms={elapsed_ms}"),
+        Err(_) => log::warn!("Playback failed generation={generation} elapsed_ms={elapsed_ms} reason=source_preparation_failed"),
     }
     result
 }
@@ -1052,63 +1074,66 @@ async fn prepare_source_load_inner(
             return Ok(None);
         }
     }
-    let skip_intro_seconds = load_skip_intro_seconds(&app);
-    let resume_position = match payload.resume_position {
-        Some(position) if position.is_finite() && position >= 0.0 => position,
-        Some(_) => {
-            return source_load_error_or_superseded(
-                &app,
-                &state,
-                generation,
-                &source_key,
-                "resume position must be a non-negative finite number".to_string(),
-                publish_preparation,
-            );
-        }
-        None => match crate::store::play_history::resolve_resume_position(
-            &app,
-            &source_key,
-            skip_intro_seconds,
-        ) {
-        Ok(position) => position,
-        Err(error) => {
-            log::warn!("failed to resolve playback resume position: {error}");
-            if skip_intro_seconds.is_finite() {
-                skip_intro_seconds.max(0.0)
-            } else {
-                0.0
-            }
-        }
-        },
-    };
-    let prepared = match crate::playback_source::load::prepare(&app, source, payload.resolution_error).await {
+    if payload.resume_position.is_some_and(|position| !position.is_finite() || position < 0.0) {
+        return source_load_error_or_superseded(
+            app, state, generation, &source_key,
+            "resume position must be a non-negative finite number".to_string(),
+            publish_preparation,
+        );
+    }
+    let prepared = match crate::playback_source::load::prepare(
+        &app, source, Some(generation),
+    ).await {
         Ok(prepared) => prepared,
-        Err(error) => {
-            return source_load_error_or_superseded(
-                &app,
-                &state,
-                generation,
-                &source_key,
-                error,
-                publish_preparation,
-            );
+        Err(error) if publish_preparation => {
+            return fail_visible_preparation(app, state, generation, &source_key, error, None).await;
         }
+        Err(error) => return Err(error),
     };
     if let Some(error) = prepared.resolution_error.as_ref() {
         state.playback_load_coordinator.record_resolution_error(generation, error.clone());
     }
+    let (resume_position, deferred_start) = match payload.resume_position {
+        Some(explicit) => (explicit, None),
+        None => {
+            let skip = load_skip_intro_seconds(app);
+            let history = crate::store::play_history::resolve_resume_position(app, &source_key, skip)
+                .unwrap_or_else(|error| {
+                    log::warn!("failed to resolve playback resume position: {error}");
+                    crate::store::play_history::PlaybackResume { position: skip, was_live: false }
+                });
+            automatic_start(&source_key, history, &prepared)
+        }
+    };
     let effective_title = preferred_title.or(prepared.title.clone());
     Ok(Some(PreparedSourceLoad {
         generation,
         source_key,
         request_id,
         resume_position,
+        deferred_start,
         auto_play: payload.auto_play,
         prepared,
         effective_title,
         playlist_id: payload.playback_playlist_id,
         continuation_of: None,
     }))
+}
+
+// A live history flag or playlist suffix is only a hint. Let the current
+// demuxer distinguish a sliding live stream from a recording or DVR window.
+fn automatic_start(
+    key: &str,
+    history: crate::store::play_history::PlaybackResume,
+    prepared: &crate::playback_source::load::PreparedPlaybackSource,
+) -> (f64, Option<f64>) {
+    if history.position > 0.0 && !prepared.is_downloaded_youtube
+        && (history.was_live || prepared.is_live_playback || is_playlist_source(key))
+    {
+        (0.0, Some(history.position))
+    } else {
+        (history.position, None)
+    }
 }
 
 /// Caller holds playback_command_lock; generation validation and mpv/state commit are atomic.
@@ -1119,7 +1144,7 @@ pub(crate) fn commit_source_load_locked(
     cast: Option<&CastSnapshotDto>,
 ) -> Result<LoadPlaybackSourceResult, String> {
     let PreparedSourceLoad {
-        generation, source_key, request_id, resume_position, auto_play, prepared, effective_title, playlist_id,
+        generation, source_key, request_id, resume_position, deferred_start, auto_play, prepared, effective_title, playlist_id,
         continuation_of,
     } = source;
     let download_fallback = (prepared.is_downloaded_youtube && cast.is_none()).then(|| {
@@ -1171,8 +1196,11 @@ pub(crate) fn commit_source_load_locked(
                     .pending_playback_loads
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                pending_loads.push_back((generation, source_key.clone()));
+                pending_loads.push_back(PendingPlaybackLoad {
+                    generation, key: source_key.clone(), deferred_start,
+                });
             }
+            let dispatch_started = Instant::now();
             match with_mpv_state(state, |mpv_guard| {
                 let load_options = crate::core::playback_loading::PlaybackLoadOptions::from_optional(
                     Some(resume_position), Some(auto_play), Some(state.playback_state.current().speed),
@@ -1182,6 +1210,10 @@ pub(crate) fn commit_source_load_locked(
                     "force-media-title",
                     effective_title.as_deref().unwrap_or(""),
                 )?;
+                // A cancelled or rejected cast may never reach the local player.
+                if prepared.resolution_error.is_some() {
+                    log::info!("Trying original URL generation={generation} fallback=mpv after=yt-dlp");
+                }
                 crate::core::playback_loading::load(
                     mpv_guard,
                     &prepared.playback_url,
@@ -1231,14 +1263,17 @@ pub(crate) fn commit_source_load_locked(
                     })
                 }
                 Err(error) => {
+                    // A rejected load command need not produce an mpv END_FILE.
+                    log::warn!(
+                        "Playback failed generation={generation} elapsed_ms={} reason=load_command_failed",
+                        dispatch_started.elapsed().as_millis()
+                    );
                     {
                         let mut pending_loads = state
                             .pending_playback_loads
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        pending_loads.retain(|(pending_generation, _)| {
-                            *pending_generation != generation
-                        });
+                        pending_loads.retain(|load| load.generation != generation);
                     }
                     publish_source_load_state(
                         &app,
@@ -1305,7 +1340,7 @@ async fn retry_download_playback_online(
     // Use the normal network resolver without checking the filesystem cache again.
     let prepared = state.playback_load_coordinator.run_until_current(
         generation,
-        crate::playback_source::load::prepare_direct_source(app, playback_key.clone(), None),
+        crate::playback_source::load::prepare_direct_source(app, playback_key.clone(), Some(generation)),
     ).await;
     let Some(prepared) = prepared else { return; };
     let _admission_lock = state.playback_command_lock.lock().await;
@@ -1331,6 +1366,7 @@ async fn retry_download_playback_online(
         source_key: playback_key,
         request_id,
         resume_position,
+        deferred_start: None,
         auto_play,
         prepared,
         effective_title,
@@ -1391,14 +1427,82 @@ mod tests {
     }
 
     #[test]
-    fn playlist_resolution_diagnostics_are_owned_by_the_backend() {
-        let payload: LoadPlaybackSourcePayload = serde_json::from_value(serde_json::json!({
-            "keyOrUrl": "https://example.invalid/playlist",
-            "resolutionError": "client supplied diagnostic",
-        })).unwrap();
-        assert!(payload.resolution_error.is_none());
-        let payload = payload.with_resolution_error(Some("first playlist extraction failure".to_string()));
-        assert_eq!(payload.resolution_error.as_deref(), Some("first playlist extraction failure"));
+    fn only_defer_automatic_starts_for_potential_live_sources() {
+        use super::automatic_start;
+        use crate::core::playback_loading::LoadCommandMode;
+        use crate::playback_source::load::PreparedPlaybackSource;
+        use crate::store::play_history::PlaybackResume;
+
+        let mut prepared = PreparedPlaybackSource {
+            playback_url: "http://localhost/stream".into(),
+            mpv_load_options: vec![],
+            command_mode: LoadCommandMode::Normal,
+            title: None,
+            is_live_playback: false,
+            resolution_error: None,
+            is_downloaded_youtube: false,
+        };
+        let history = |was_live| PlaybackResume { position: 133.4, was_live };
+        let url = "https://example.test/stream";
+        assert_eq!(automatic_start(url, history(false), &prepared), (133.4, None));
+        assert_eq!(automatic_start(url, history(true), &prepared), (0.0, Some(133.4)));
+        let hls = "https://example.test/channel.M3U8?quality=auto";
+        assert_eq!(automatic_start(hls, history(false), &prepared), (0.0, Some(133.4)));
+        let zero = PlaybackResume { position: 0.0, was_live: true };
+        assert_eq!(automatic_start(hls, zero, &prepared), (0.0, None));
+        prepared.is_live_playback = true;
+        assert_eq!(automatic_start(url, history(false), &prepared), (0.0, Some(133.4)));
+        prepared.is_downloaded_youtube = true;
+        assert_eq!(automatic_start(url, history(true), &prepared), (133.4, None));
+    }
+
+    #[test]
+    fn failed_youtube_replacement_stops_only_the_previous_local_item_and_keeps_the_error() {
+        use super::{apply_preparation_failure, PlaybackOutputTarget};
+        use crate::core::state::PlaybackStatePublisher;
+
+        let playback = PlaybackStatePublisher::new();
+        let message = "YouTube requires sign-in verification.";
+        let video = "https://youtu.be/X0-3a2B_yZ1";
+        let playlist = "https://www.youtube.com/playlist?list=PL1";
+        let cast = PlaybackOutputTarget::Cast { session_id: "receiver".into() };
+        for (key, output, should_stop) in [
+            (video, PlaybackOutputTarget::LocalMpv, true),
+            (playlist, PlaybackOutputTarget::LocalMpv, true),
+            (video, cast, false),
+            ("https://media.example/stream", PlaybackOutputTarget::LocalMpv, false),
+        ] {
+            playback.update(|s| {
+                s.playback_key = Some("previous.mp4".into());
+                s.source_loading = true;
+                s.is_playing = true;
+                s.is_buffering = true;
+                s.download_speed_bps = 50.0;
+            });
+            let mut stopped = false;
+            let snapshot = apply_preparation_failure(&playback, output, key, message, || {
+                stopped = true;
+                Ok(())
+            });
+            assert_eq!(stopped, should_stop);
+            assert_eq!(snapshot.is_playing, !should_stop);
+            assert_eq!(snapshot.is_buffering, !should_stop);
+            assert_eq!(snapshot.download_speed_bps, if should_stop { 0.0 } else { 50.0 });
+            assert!(!snapshot.source_loading);
+            assert_eq!(snapshot.source_loading_key.as_deref(), Some(key));
+            assert_eq!(snapshot.source_load_error.as_deref(), Some(message));
+        }
+    }
+
+    #[test]
+    fn failed_or_empty_youtube_playlists_never_request_direct_playback() {
+        let source = "https://www.youtube.com/playlist?list=PL1";
+        let error = "ERROR: [youtube] Sign in to confirm you're not a bot";
+        let result = super::youtube_playlist_operation(source, None, Err(error.to_string()));
+        assert_eq!(result.err(), Some(crate::ytdlp::format_failure_message(error)));
+
+        let empty = crate::ytdlp::ResolvedPlaylist { title: None, entries: Vec::new() };
+        assert!(super::youtube_playlist_operation(source, None, Ok(empty)).is_err());
     }
 
     #[test]
@@ -1563,10 +1667,8 @@ pub(crate) async fn resolve_youtube_playlist(
     app: tauri::AppHandle,
     payload: ResolveYoutubePlaylistPayload,
 ) -> Result<ResolvedYoutubePlaylist, String> {
-    let resolved = crate::ytdlp::resolve_playlist(&app, &payload.url).await.map_err(|error| {
-        log::warn!("YouTube playlist resolution failed: {}", crate::ytdlp::redact_error_for_log(&error));
-        crate::ytdlp::format_failure_message(&error)
-    })?;
+    let resolved = crate::ytdlp::resolve_playlist(&app, &payload.url, None).await
+        .map_err(|error| crate::ytdlp::format_failure_message(&error))?;
     Ok(ResolvedYoutubePlaylist {
         playlist_title: resolved.title,
         entries: resolved

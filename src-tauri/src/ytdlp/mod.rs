@@ -13,9 +13,11 @@ pub(crate) mod downloads;
 mod error;
 mod executable;
 mod settings;
+mod youtube;
 
 pub(crate) use error::format_failure_message;
 pub(crate) use settings::{apply_runtime_settings, YtdlpFormatSettings, YtdlpSettings, YtdlpVideoCodec};
+pub(crate) use youtube::YoutubePage;
 
 const YTDLP_TIMEOUT: Duration = Duration::from_secs(60);
 const YTDLP_RESOLUTION_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
@@ -118,18 +120,14 @@ where
         Ok(output) => return Ok(output),
         Err(error) => error,
     };
-    warn!("extraction failed: {}", redact_error_for_log(&first_error));
     if browser.is_none() || !cookie_read_failed {
         return Err(first_error);
     }
-    warn!("retrying without browser cookies");
-    match run(None).await.and_then(checked_output) {
-        Ok(output) => Ok(output),
-        Err(error) => {
-            warn!("anonymous retry failed: {}", redact_error_for_log(&error));
-            Err(format!("{first_error}\n{error}"))
-        }
-    }
+    warn!("Browser cookies unavailable, retrying without cookies");
+    run(None).await.and_then(checked_output).map_err(|error| {
+        warn!("Anonymous retry failed reason={}", error::failure_diagnosis(&error).0);
+        format!("{first_error}\n{error}")
+    })
 }
 
 fn extraction_args(
@@ -154,10 +152,45 @@ fn extraction_args(
     args
 }
 
+// Begin before checking the executable so even a skipped extraction is visible.
+// The player reports a fallback only if it actually submits the original URL.
+async fn log_resolution<T>(
+    kind: &str,
+    raw_url: &str,
+    generation: Option<u64>,
+    resolve: impl std::future::Future<Output = Result<T, String>>,
+    count: impl FnOnce(&T) -> usize,
+) -> Result<T, String> {
+    let origin = safe_origin(raw_url);
+    let attempt = generation.map(|id| format!(" generation={id}")).unwrap_or_default();
+    let started = Instant::now();
+    info!("Resolving {kind}{attempt} origin={origin}");
+    let result = resolve.await;
+    let elapsed_ms = started.elapsed().as_millis();
+    match &result {
+        Ok(value) => {
+            let unit = if kind == "playlist" { "entries" } else { "streams" };
+            info!("Resolved {kind}{attempt} elapsed_ms={elapsed_ms} {unit}={}", count(value));
+        }
+        Err(detail) => {
+            let (reason, _) = error::failure_diagnosis(detail);
+            let status = if reason == "not_configured" { "skipped" } else { "failed" };
+            warn!("Resolution {status} kind={kind}{attempt} origin={origin} elapsed_ms={elapsed_ms} reason={reason}");
+            debug!("Resolution detail{attempt} {}", redact_error_for_log(detail));
+        }
+    }
+    result
+}
+
 pub(crate) async fn resolve_playlist(
     app: &AppHandle,
     raw_url: &str,
+    generation: Option<u64>,
 ) -> Result<ResolvedPlaylist, String> {
+    log_resolution("playlist", raw_url, generation, extract_playlist(app, raw_url), |list| list.entries.len()).await
+}
+
+async fn extract_playlist(app: &AppHandle, raw_url: &str) -> Result<ResolvedPlaylist, String> {
     let settings = settings::resolve(app);
     let ytdl_path = configured_binary(&settings)?;
     let proxy_url = crate::network::proxy::current_proxy_key(app)?;
@@ -174,7 +207,6 @@ pub(crate) async fn resolve_playlist(
     }
 
     let title = extract_media_title(&value);
-    info!("resolved {} playlist entries", entries.len());
     Ok(ResolvedPlaylist { title, entries })
 }
 
@@ -192,7 +224,6 @@ fn run_ytdlp_playlist_command(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    info!("resolving playlist origin={}", safe_origin(raw_url));
     debug!("run {}", format_command_for_log(ytdl_path, &args));
 
     let mut child = command
@@ -221,8 +252,6 @@ fn run_ytdlp_playlist_command(
             .try_wait()
             .map_err(|error| format!("yt-dlp wait failed: {error}"))?
         {
-            let elapsed = started_at.elapsed();
-            info!("playlist finished in {:.3}s", elapsed.as_secs_f64());
             let stdout = stdout_reader
                 .join()
                 .map_err(|_| "yt-dlp stdout reader panicked".to_string())?
@@ -288,14 +317,23 @@ fn extract_playlist_entries(value: &Value) -> Vec<ResolvedPlaylistEntry> {
         .collect()
 }
 
-pub(crate) async fn resolve(app: &AppHandle, raw_url: &str) -> Result<Option<ResolvedMedia>, String> {
+pub(crate) async fn try_resolve(
+    app: &AppHandle,
+    raw_url: &str,
+    generation: Option<u64>,
+) -> Result<Option<ResolvedMedia>, String> {
     if !is_http_url(raw_url) {
         return Ok(None);
     }
     if is_likely_direct_stream_url(raw_url) {
+        debug!("Skipping extraction reason=direct_stream origin={}", safe_origin(raw_url));
         return Ok(None);
     }
+    log_resolution("media", raw_url, generation, extract_media(app, raw_url), |media| media.streams.len())
+        .await.map(Some).map_err(|detail| format_failure_message(&detail))
+}
 
+async fn extract_media(app: &AppHandle, raw_url: &str) -> Result<ResolvedMedia, String> {
     let settings = settings::resolve(app);
     let ytdl_path = configured_binary(&settings)?;
     let proxy_url = crate::network::proxy::current_proxy_key(app)?;
@@ -323,8 +361,7 @@ pub(crate) async fn resolve(app: &AppHandle, raw_url: &str) -> Result<Option<Res
     let is_live_playback = is_live_media(&value);
     let title = extract_media_title(&value);
 
-    info!("resolved {} playable stream(s)", candidates.len());
-    Ok(Some(ResolvedMedia {
+    Ok(ResolvedMedia {
         streams: candidates
             .into_iter()
             .map(|candidate| ResolvedStream {
@@ -335,7 +372,7 @@ pub(crate) async fn resolve(app: &AppHandle, raw_url: &str) -> Result<Option<Res
             .collect(),
         title,
         is_live_playback,
-    }))
+    })
 }
 
 /// Streams selected for a cast session. Receivers cannot mux DASH video and audio themselves, so
@@ -407,6 +444,7 @@ pub(crate) async fn resolve_for_cast(
     }
 
     let ytdl_path = configured_binary(&settings)?;
+    info!("Resolving cast streams origin={}", safe_origin(raw_url));
     let format_selector = settings.format.cast_selector();
     let output = run_extraction(
         ytdl_path, proxy_url, settings.cookies.browser.clone(), Some(format_selector), raw_url.to_string(),
@@ -679,16 +717,6 @@ fn format_number_for_log(format: &Value, field: &str) -> String {
         .unwrap_or_else(|| "<unknown>".to_string())
 }
 
-pub(crate) async fn try_resolve(app: &AppHandle, raw_url: &str) -> Result<Option<ResolvedMedia>, String> {
-    match resolve(app, raw_url).await {
-        Ok(resolved) => Ok(resolved),
-        Err(error) => {
-            warn!("resolve failed for {}: {}", safe_origin(raw_url), redact_error_for_log(&error));
-            Err(format_failure_message(&error))
-        }
-    }
-}
-
 fn run_ytdlp_command(
     ytdl_path: &str,
     proxy_url: Option<&str>,
@@ -704,7 +732,6 @@ fn run_ytdlp_command(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    info!("resolving media origin={}", safe_origin(raw_url));
     debug!("run {}", format_command_for_log(ytdl_path, &args));
 
     let mut child = command
@@ -733,8 +760,6 @@ fn run_ytdlp_command(
             .try_wait()
             .map_err(|error| format!("yt-dlp wait failed: {error}"))?
         {
-            let elapsed = started_at.elapsed();
-            info!("finished in {:.3}s", elapsed.as_secs_f64());
             let stdout = stdout_reader
                 .join()
                 .map_err(|_| "yt-dlp stdout reader panicked".to_string())?
@@ -1148,6 +1173,42 @@ mod tests {
         let settings = YtdlpSettings::new(None, None, YtdlpFormatSettings::default());
         let error = configured_binary(&settings).unwrap_err();
         assert!(super::format_failure_message(&error).contains("Video Download Tool (yt-dlp)"));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn resolution_logs_distinguish_skips_failures_and_success_without_private_urls() {
+        // Isolate the process-wide logger. No external executable or network is needed.
+        const CHILD: &str = "SOIA_TEST_RESOLUTION_LOG";
+        if std::env::var_os(CHILD).is_some() {
+            crate::logging::init();
+            let url = "https://user:private@video.test/watch?id=private";
+            let settings = YtdlpSettings::new(None, None, YtdlpFormatSettings::default());
+            let log = |kind, generation, result: Result<usize, String>| {
+                super::log_resolution(kind, url, generation, std::future::ready(result), |count| *count)
+                    .now_or_never().unwrap()
+            };
+            assert!(log("media", Some(1), configured_binary(&settings).map(|_| 1)).is_err());
+            assert!(log("media", Some(2), Err("yt-dlp failed to start: private".into())).is_err());
+            assert!(log("playlist", None, Err("ERROR: Unsupported URL: private".into())).is_err());
+            assert_eq!(log("media", Some(3), Ok(2)).unwrap(), 2);
+            log::logger().flush();
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "ytdlp::tests::resolution_logs_distinguish_skips_failures_and_success_without_private_urls", "--nocapture"])
+            .env(CHILD, "1").env("RUST_LOG", "info").output().unwrap();
+        let log = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{log}");
+        assert!(log.contains("[soia::ytdlp] Resolving media generation=1 origin=https://video.test"));
+        assert!(log.contains("Resolution skipped kind=media generation=1"));
+        assert!(log.contains("reason=not_configured"));
+        assert!(log.contains("Resolution failed kind=media generation=2"));
+        assert!(log.contains("reason=start_failed"));
+        assert!(log.contains("reason=unsupported_url") && !log.contains("fallback="));
+        assert!(log.contains("Resolved media generation=3 elapsed_ms="));
+        assert!(log.contains("streams=2"));
+        assert!(!log.contains("private") && !log.contains("/watch"));
     }
 
     #[test]

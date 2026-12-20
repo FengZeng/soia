@@ -184,6 +184,12 @@ pub(crate) struct MpvEvent {
 }
 
 #[repr(C)]
+pub(super) struct MpvEventHook {
+    pub name: *const c_char,
+    pub id: u64,
+}
+
+#[repr(C)]
 pub(super) struct MpvEventLogMessage {
     pub prefix: *const c_char,
     pub level: *const c_char,
@@ -229,6 +235,9 @@ unsafe extern "C" {
     pub(super) fn mpv_destroy(ctx: *mut c_void);
     pub(super) fn mpv_terminate_destroy(ctx: *mut c_void);
     pub(super) fn mpv_create_client(ctx: *mut c_void, name: *const c_char) -> *mut c_void;
+    pub(super) fn mpv_hook_add(ctx: *mut c_void, userdata: u64, name: *const c_char, priority: c_int) -> c_int;
+    pub(super) fn mpv_hook_continue(ctx: *mut c_void, id: u64) -> c_int;
+    pub(super) fn mpv_set_property_string(ctx: *mut c_void, name: *const c_char, value: *const c_char) -> c_int;
     pub(super) fn mpv_observe_property(
         ctx: *mut c_void,
         reply_usrdata: u64,
