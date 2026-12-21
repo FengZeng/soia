@@ -28,6 +28,35 @@ const activeOptionIndex = ref(0);
 const trigger = ref<HTMLElement | null>(null);
 const menu = ref<HTMLElement | null>(null);
 const menuStyle = ref<Record<string, string>>({});
+// Option label color for the teleported menu. Resolved from the active theme
+// (see resolveMenuTextColor) and bound as a plain inline `color` on every
+// option, so labels stay visible regardless of CSS custom-property
+// inheritance on macOS WKWebView.
+const menuTextColor = ref("");
+
+// Return the option label color for the currently active theme. These values
+// mirror the token definitions in app-theme.css / panels.css, but are kept
+// FULLY OPAQUE on purpose: macOS WKWebView fails to paint button text whose
+// inline `color` uses rgba() with a fractional alpha (computed style still
+// reads correctly, but no glyphs are drawn). rgb()/hex always paints.
+//   light    -> rgb(15, 40, 86)     on rgba(242, 247, 255, .98) menu
+//   dark     -> #f3f6fb             on rgba(42, 54, 71, .98) menu
+//   graphite -> rgb(233, 241, 255)  on rgba(62, 76, 98, .98) menu
+//   system   -> no data-theme attribute; use the dark-mode media query to
+//               pick the same colors the stylesheet resolves to.
+const resolveMenuTextColor = (): string => {
+    if (typeof document === "undefined") return "#f3f6fb";
+    const theme = document.documentElement.getAttribute("data-theme");
+    if (theme === "light") return "rgb(15, 40, 86)";
+    if (theme === "dark") return "#f3f6fb";
+    if (theme === "graphite") return "rgb(233, 241, 255)";
+    // "system" removes data-theme; the stylesheet then uses :root defaults
+    // (light: #333) or the prefers-color-scheme dark overrides.
+    const prefersDark =
+        typeof window.matchMedia === "function" &&
+        window.matchMedia("(prefers-color-scheme: dark)").matches;
+    return prefersDark ? "#f3f6fb" : "#333333";
+};
 
 const normalizedOptions = computed<SelectOption[]>(() =>
     props.options.map((option) =>
@@ -85,10 +114,28 @@ const updateMenuPosition = () => {
         "--panel-select-menu-hover-bg",
         "--panel-select-menu-selected-bg",
         "--panel-select-menu-selected-border",
-    ].reduce<Record<string, string>>((variables, name) => {
-        variables[name] = triggerStyles.getPropertyValue(name).trim();
-        return variables;
-    }, {});
+    ]
+        .filter((name) => name !== "--panel-select-card-text")
+        .reduce<Record<string, string>>((variables, name) => {
+            variables[name] = triggerStyles.getPropertyValue(name).trim();
+            return variables;
+        }, {});
+
+    // Resolve the option label color from the active theme directly.
+    //
+    // The menu is teleported to <body>, so it cannot inherit the theme
+    // custom properties declared on `.panel--settings`. The old code copied
+    // `--panel-select-card-text` from the trigger, but on macOS WKWebView
+    // that value can be empty on the trigger too; writing the empty value to
+    // the menu makes `color:var(--panel-select-card-text)` an invalid
+    // declaration, so option buttons fall back to the UA button color
+    // (dark) and become invisible on dark menus. Reading the trigger's own
+    // computed color is unreliable for the same reason.
+    //
+    // Hard-coding a palette per theme (matching the values in app-theme.css
+    // and panels.css) removes the dependency on custom-property resolution
+    // entirely and works in every theme, including System (Auto).
+    menuTextColor.value = resolveMenuTextColor();
 
     menuStyle.value = shouldOpenTop
         ? {
@@ -248,6 +295,7 @@ onBeforeUnmount(() => {
                         'panel__custom-select-option--active':
                             optionIndex === activeOptionIndex,
                     }"
+                    :style="menuTextColor ? { color: menuTextColor } : undefined"
                     type="button"
                     role="option"
                     :aria-selected="option.value === modelValue"

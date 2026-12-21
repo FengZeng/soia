@@ -2334,7 +2334,7 @@
 :root[data-theme="light"] .panel--settings {
     --panel-select-card-bg: rgba(30, 111, 255, 0.08);
     --panel-select-card-border: rgba(30, 111, 255, 0.22);
-    --panel-select-card-text: rgba(15, 40, 86, 0.95);
+    --panel-select-card-text: rgb(15, 40, 86);
     --panel-select-card-arrow: rgba(30, 111, 255, 0.78);
     --panel-select-card-hover-bg: rgba(30, 111, 255, 0.12);
     --panel-select-card-hover-border: rgba(30, 111, 255, 0.34);
@@ -2368,7 +2368,7 @@
 :root[data-theme="graphite"] .panel--settings {
     --panel-select-card-bg: rgba(138, 183, 255, 0.1);
     --panel-select-card-border: rgba(138, 183, 255, 0.3);
-    --panel-select-card-text: rgba(233, 241, 255, 0.96);
+    --panel-select-card-text: rgb(233, 241, 255);
     --panel-select-card-arrow: rgba(180, 211, 255, 0.92);
     --panel-select-card-hover-bg: rgba(138, 183, 255, 0.16);
     --panel-select-card-hover-border: rgba(138, 183, 255, 0.5);
