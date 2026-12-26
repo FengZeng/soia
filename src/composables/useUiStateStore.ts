@@ -32,6 +32,8 @@ let cachedUiState: UiStateObject | null = null;
 let hasCachedUiState = false;
 let pendingLoad: Promise<UiStateObject | null> | null = null;
 let settingsSaveQueue: Promise<void> = Promise.resolve();
+let resetting = false;
+const pendingWrites = new Set<Promise<void>>();
 
 const cloneUiState = <T>(value: T): T => {
     if (value === null || value === undefined) return value;
@@ -80,22 +82,35 @@ const writeUiState = async (state: UiStateObject): Promise<void> => {
 };
 
 export const saveUiState = (state: UiStateObject): Promise<void> => {
+    // The old WebView can still flush timers and beforeunload handlers after a reset.
+    if (resetting) return Promise.resolve();
     const snapshot = cloneUiState(state);
-    if (!("settings" in snapshot)) return writeUiState(snapshot);
-
-    // Settings patches replace all groups. Preserve their order across mounts
-    // and let callers handle their own error without blocking subsequent saves.
-    const save = settingsSaveQueue.then(() => writeUiState(snapshot));
-    settingsSaveQueue = save.catch(() => undefined);
-    return save;
+    if ("settings" in snapshot) {
+        // Settings patches replace all groups. Preserve their order across mounts.
+        const save = settingsSaveQueue.then(() => writeUiState(snapshot));
+        settingsSaveQueue = save.catch(() => undefined);
+        return save;
+    }
+    const write = writeUiState(snapshot);
+    pendingWrites.add(write);
+    return write.finally(() => pendingWrites.delete(write));
 };
 
-export const factoryReset = async (): Promise<void> => {
-    await settingsSaveQueue;
-    await invoke("factory_reset");
-    cachedUiState = null;
-    hasCachedUiState = false;
-    pendingLoad = null;
+type FactoryResetStatus = "complete" | "resolverCleanupIncomplete" | "resolverResetFailed";
+
+export const factoryReset = async (): Promise<FactoryResetStatus> => {
+    resetting = true;
+    try {
+        await Promise.allSettled([settingsSaveQueue, ...pendingWrites]);
+        const status = await invoke<FactoryResetStatus>("factory_reset");
+        cachedUiState = null;
+        hasCachedUiState = false;
+        pendingLoad = null;
+        return status;
+    } catch (error) {
+        resetting = false;
+        throw error;
+    }
 };
 
 export const openLogDirectory = async (): Promise<void> => {

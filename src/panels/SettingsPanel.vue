@@ -8,6 +8,8 @@ import {
     type RemoteControlStatus,
 } from "../composables/useRemoteControlQrDialog";
 import RemoteControlQrDialog from "../components/RemoteControlQrDialog.vue";
+import ResolverSettings from "../components/ResolverSettings.vue";
+import { useResolverSettings } from "../composables/useResolverSettings";
 import CustomSelect from "../components/CustomSelect.vue";
 import { AUDIO_GROUP_TITLE } from "../composables/settings-sections";
 import { getPathDisplayName } from "../utils/getPathDisplayName";
@@ -23,6 +25,8 @@ import {
     SUBSOURCE_LANGUAGES_SETTING_LABEL,
     WALLPAPER_MODE_SETTING_LABEL,
     YOUTUBE_DOWNLOAD_DIR_SETTING_LABEL,
+    YTDL_PATH_SETTING_LABEL,
+    YTDL_COOKIES_FROM_BROWSER_SETTING_LABEL,
     type SettingItem,
     type SettingGroup,
 } from "../mock/settings";
@@ -34,6 +38,9 @@ import {
     translateSettingsText,
     type SettingsLocale,
 } from "../i18n";
+
+const isMobilePlatform =
+    typeof navigator !== "undefined" && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
 
 const {
     settingGroups,
@@ -79,7 +86,7 @@ const {
     audioOutputError,
     retryAudioOutput,
     isLoading,
-} = useSettingsPanel();
+} = useSettingsPanel(isMobilePlatform);
 
 const languageSetting = computed(() =>
     settingGroups.value
@@ -168,13 +175,24 @@ const isLinuxPlatform =
     typeof navigator !== "undefined" && /\blinux\b/i.test(navigator.userAgent);
 const isWindowsPlatform =
     typeof navigator !== "undefined" && /\bwindows\b/i.test(navigator.userAgent);
-const isMobilePlatform =
-    typeof navigator !== "undefined" && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+
+const ytdlPathItem = computed(() => {
+    const item = settingGroups.value.flatMap(group => group.items)
+        .find(item => item.label === YTDL_PATH_SETTING_LABEL);
+    return item?.type === "path" ? item : undefined;
+});
+const resolver = reactive(useResolverSettings(isMobilePlatform, () => settingsLocale.value, ytdlPathItem));
+const resetSettings = () => {
+    resetAllSettings();
+    void resolver.reset();
+};
 
 const shouldShowSettingItem = (item: SettingItem): boolean =>
     !(
         (isLinuxPlatform && item.label === ENABLE_COMPACT_MODE_SETTING_LABEL) ||
         (isMobilePlatform && item.label === YOUTUBE_DOWNLOAD_DIR_SETTING_LABEL) ||
+        ((isMobilePlatform || resolver.active)
+            && item.label === YTDL_COOKIES_FROM_BROWSER_SETTING_LABEL) ||
         (!isWindowsPlatform && item.label === WALLPAPER_MODE_SETTING_LABEL)
     );
 
@@ -353,7 +371,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-    <div class="panel panel--settings">
+    <div class="panel panel--settings" :inert="isFactoryResetInProgress">
         <div class="panel__header">
             <div class="panel__title">{{ tr("Settings") }}</div>
             <div class="panel__header-actions">
@@ -409,7 +427,7 @@ onBeforeUnmount(() => {
                         <span class="panel__loading-dot"></span>
                     </span>
                 </button>
-                <button class="panel__reset" type="button" :disabled="isLoading" @click="resetAllSettings">
+                <button class="panel__reset" type="button" :disabled="isLoading" @click="resetSettings">
                     {{ tr("Reset") }}
                 </button>
             </div>
@@ -637,6 +655,7 @@ onBeforeUnmount(() => {
                         v-for="item in displayedGroupItems(group)"
                         :key="item.label"
                         class="panel__row panel__row--card"
+                        :class="{ 'panel__row--ytdl': item.label === YTDL_PATH_SETTING_LABEL }"
                     >
                         <div class="panel__card-text">
                             <div class="panel__card-title">
@@ -676,6 +695,12 @@ onBeforeUnmount(() => {
                                                 {{ tr("Reset") }}
                                             </button>
                                         </template>
+                                        <ResolverSettings
+                                            v-else-if="item.label === YTDL_PATH_SETTING_LABEL"
+                                            :resolver="resolver"
+                                            :label="itemLabel(item)"
+                                            :invalid="Boolean(item.validationMessage && !resolver.active)"
+                                        />
                                         <template v-else>
                                             <input
                                                 v-model="item.value"
@@ -688,11 +713,13 @@ onBeforeUnmount(() => {
                                             />
                                         </template>
                                         <button
+                                            v-if="item.label !== YTDL_PATH_SETTING_LABEL || !isMobilePlatform"
                                             class="panel__action panel__action--ghost panel__action--icon panel__path-action"
                                             type="button"
+                                            :disabled="item.label === YTDL_PATH_SETTING_LABEL && resolver.busy"
                                             :title="isFixedLogPathItem(item) ? tr('Open Folder') : itemBrowseTitle(item)"
                                             :aria-label="isFixedLogPathItem(item) ? tr('Open Folder') : itemBrowseTitle(item)"
-                                            @click="browseForPath(item)"
+                                            @click="browseForPath(item, item.label === YTDL_PATH_SETTING_LABEL ? resolver.useLocal : undefined)"
                                         >
                                             <svg
                                                 class="panel__action-icon panel__path-action-icon"
@@ -711,7 +738,7 @@ onBeforeUnmount(() => {
                                         </button>
                                     </div>
                                     <p
-                                        v-if="item.validationMessage"
+                                        v-if="item.validationMessage && !(item.label === YTDL_PATH_SETTING_LABEL && (resolver.active || resolver.editingServer))"
                                         class="panel__validation"
                                         role="status"
                                     >
@@ -1129,7 +1156,7 @@ onBeforeUnmount(() => {
                             <button
                                 class="panel__reset panel__reset--danger"
                                 type="button"
-                                :disabled="isFactoryResetInProgress"
+                                :disabled="isLoading || isFactoryResetInProgress"
                                 @click="factoryReset"
                             >
                                 {{

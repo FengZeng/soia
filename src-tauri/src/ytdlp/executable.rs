@@ -19,6 +19,23 @@ pub(super) fn resolve(configured: Option<&str>) -> Option<String> {
     )
 }
 
+pub(super) fn discover() -> Vec<String> {
+    if cfg!(mobile) { return Vec::new(); }
+    unique_paths(candidates(
+        env::var("SOIA_YTDL_PATH").ok().as_deref(),
+        env::var_os("PATH").as_deref(),
+        FALLBACK_DIRS,
+    ))
+}
+
+fn unique_paths(paths: impl Iterator<Item = String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    paths.filter(|path| {
+        // Keep the first spelling (e.g. Homebrew's stable symlink) in the picker.
+        seen.insert(std::fs::canonicalize(path).unwrap_or_else(|_| path.into()))
+    }).collect()
+}
+
 fn find(
     configured: Option<&str>,
     env_override: Option<&str>,
@@ -26,31 +43,33 @@ fn find(
     fallback_dirs: &[&str],
 ) -> Option<String> {
     if let Some(path) = configured.map(str::trim).filter(|s| !s.is_empty()) {
-        let resolved = executable(Path::new(path), "settings");
+        let resolved = executable(Path::new(path));
         if resolved.is_none() {
             log::warn!("Configured yt-dlp executable is unavailable");
         }
         return resolved;
     }
 
-    if let Some(path) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some(resolved) = executable(Path::new(path), "SOIA_YTDL_PATH") {
-            return Some(resolved);
-        }
-    }
-
-    // Empty and relative PATH entries would let the working directory select the tool.
-    if let Some(path) = search_path {
-        for dir in env::split_paths(path).filter(|dir| dir.is_absolute()) {
-            if let Some(resolved) = executable(&dir.join(BINARY), "PATH") {
-                return Some(resolved);
-            }
-        }
-    }
-    fallback_dirs.iter().find_map(|dir| executable(&Path::new(dir).join(BINARY), "homebrew"))
+    candidates(env_override, search_path, fallback_dirs).next()
 }
 
-fn executable(path: &Path, source: &str) -> Option<String> {
+fn candidates<'a>(
+    env_override: Option<&'a str>,
+    search_path: Option<&'a OsStr>,
+    fallback_dirs: &'a [&'a str],
+) -> impl Iterator<Item = String> + 'a {
+    let configured = env_override.map(str::trim).filter(|s| !s.is_empty())
+        .and_then(|path| executable(Path::new(path)));
+    // Empty and relative PATH entries would let the working directory select the tool.
+    let paths = search_path.into_iter().flat_map(env::split_paths)
+        .filter(|dir| dir.is_absolute())
+        .filter_map(|dir| executable(&dir.join(BINARY)));
+    let fallbacks = fallback_dirs.iter()
+        .filter_map(|dir| executable(&Path::new(dir).join(BINARY)));
+    configured.into_iter().chain(paths).chain(fallbacks)
+}
+
+fn executable(path: &Path) -> Option<String> {
     if !path.is_file() {
         return None;
     }
@@ -63,9 +82,7 @@ fn executable(path: &Path, source: &str) -> Option<String> {
             return None;
         }
     }
-    let path = std::path::absolute(path).ok()?.into_os_string().into_string().ok()?;
-    log::debug!("Found yt-dlp executable source={source}");
-    Some(path)
+    std::path::absolute(path).ok()?.into_os_string().into_string().ok()
 }
 
 #[cfg(all(test, desktop))]
@@ -119,6 +136,22 @@ mod tests {
         assert_eq!(resolve().as_deref(), manual.to_str());
         fs::remove_file(&manual).unwrap();
         assert_eq!(resolve(), None);
+    }
+
+    #[test]
+    fn picker_preserves_search_order_and_merges_duplicate_installs() {
+        let root = tempfile::tempdir().unwrap();
+        let preferred = install(&root.path().join("override"));
+        let second = install(&root.path().join("bin"));
+        let fallback = install(root.path());
+        let alias = root.path().join("alias");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(second.parent().unwrap(), &alias).unwrap();
+        let search = env::join_paths([
+            Path::new("."), second.parent().unwrap(), preferred.parent().unwrap(), &alias,
+        ]).unwrap();
+        let paths = unique_paths(candidates(preferred.to_str(), Some(&search), &[root.path().to_str().unwrap()]));
+        assert_eq!(paths, [preferred, second, fallback].map(|path| path.to_str().unwrap().to_owned()));
     }
 
     #[test]

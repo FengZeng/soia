@@ -11,19 +11,27 @@ use log::{debug, info};
 use std::sync::Arc;
 use url::Url;
 
-pub(crate) fn create_loopback_media_url_with_headers(
-    url: &str,
-    headers: &[(String, String)],
-    available_at: Option<i64>,
-    audio_fallbacks: &[crate::ytdlp::AudioFallback],
-) -> Option<String> {
-    let options = HttpSourceOptions { headers: headers.to_vec(), ..Default::default() };
-    let mut backend = HttpMediaSourceBackend::new(parse_http_url(url)?, options)
-        .with_audio_fallbacks(audio_fallbacks);
-    backend.available_at = available_at;
-    let proxied = create_loopback_media_url_for_source(Arc::new(backend))?;
-    info!("rewrote yt-dlp stream origin={}", safe_origin(url));
-    Some(proxied)
+pub(crate) fn create_loopback_media_urls(
+    streams: &[crate::ytdlp::ResolvedStream],
+    denied: Option<Arc<std::sync::atomic::AtomicBool>>,
+) -> Option<Vec<String>> {
+    let base = LOOPBACK_MEDIA_BASE_URL.get()?;
+    let mut tracks: Vec<Arc<dyn MediaSourceBackend>> = Vec::with_capacity(streams.len());
+    for stream in streams {
+        let options = HttpSourceOptions {
+            headers: stream.headers.clone(), public_only: denied.is_some(),
+            available_at: stream.available_at, ..Default::default()
+        };
+        let mut backend = HttpMediaSourceBackend::new(parse_http_url(&stream.url)?, options)
+            .with_audio_fallbacks(&stream.audio_fallbacks);
+        backend.resolver_denied = denied.clone();
+        tracks.push(Arc::new(backend));
+    }
+    let tokens = with_media_sources(|registry| registry.register_loopback_tracks(&tracks))?;
+    for stream in streams {
+        info!("rewrote resolved stream origin={}", safe_origin(&stream.url));
+    }
+    Some(tokens.into_iter().map(|token| format!("{base}/stream/{token}")).collect())
 }
 
 pub(crate) fn create_loopback_https_media_url(url: &str) -> Option<String> {

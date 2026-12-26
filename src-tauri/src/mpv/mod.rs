@@ -14,7 +14,7 @@ pub(crate) use disc_image::{disc_image_protocol, probe_remote_disc_image, DiscIm
 pub(crate) use ffi::SoiaUtils;
 pub(crate) use handle::MpvHandle;
 pub(crate) use stream_https::is_https_callback_token;
-pub(crate) use ytdlp::{try_resolve as try_resolve_with_ytdlp, ResolvedMpvMedia};
+pub(crate) use ytdlp::adapt as adapt_resolved_media;
 
 use crate::media_gateway::HttpSourceOptions;
 
@@ -72,3 +72,5 @@ pub(crate) fn register_android_context(
 
 #[cfg(test)]
 mod receiver_test;
+#[cfg(test)]
+pub(crate) use receiver_test::check_audio_video;

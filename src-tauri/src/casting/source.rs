@@ -38,10 +38,8 @@ pub(crate) enum CastMediaSource {
         audio_fallbacks: Vec<AudioFallback>,
         video_url: String,
         audio_url: String,
-        video_headers: Vec<(String, String)>,
-        audio_headers: Vec<(String, String)>,
-        video_available_at: Option<i64>,
-        audio_available_at: Option<i64>,
+        video_options: HttpSourceOptions,
+        audio_options: HttpSourceOptions,
     },
 }
 
@@ -130,10 +128,8 @@ impl CastMediaSource {
                 audio_fallbacks,
                 video_url,
                 audio_url,
-                video_headers,
-                audio_headers,
-                video_available_at,
-                audio_available_at,
+                video_options,
+                audio_options,
                 ..
             } => {
                 let url = crate::media_gateway::create_cast_progressive_remux_media_url(
@@ -143,10 +139,8 @@ impl CastMediaSource {
                     output_format,
                     &video_url,
                     &audio_url,
-                    &video_headers,
-                    &audio_headers,
-                    video_available_at,
-                    audio_available_at,
+                    video_options,
+                    audio_options,
                     &audio_fallbacks,
                 )?;
                 (
@@ -212,7 +206,7 @@ pub(crate) async fn resolve(
     }
     let streams = match crate::ytdlp::resolve_for_cast(app, url).await {
         Ok(Some(streams)) => streams,
-        Ok(None) => return Err(cast_resolution_error("yt-dlp did not return a castable stream")),
+        Ok(None) => return Ok(media_source),
         Err(error) => return Err(cast_resolution_error(&error)),
     };
     // Past this point the original URL is a webpage, not media. Falling back to it would leave the
@@ -235,27 +229,21 @@ fn needs_ytdlp_resolution(url: &str) -> bool {
     if !matches!(parsed.scheme(), "http" | "https") {
         return false;
     }
-    let path = parsed.path().to_ascii_lowercase();
-    let direct_extensions = [
-        "m3u8", "mp4", "m4v", "mov", "mkv", "webm", "flv", "avi", "ts", "mp3", "m4a", "aac",
-        "flac", "wav", "ogg", "opus",
-    ];
-    !direct_extensions
-        .iter()
-        .any(|ext| path.ends_with(&format!(".{ext}")))
+    !crate::ytdlp::is_likely_direct_stream_url(url)
 }
 
 fn cast_source_from_streams(resolved: ResolvedCastStreams) -> CastMediaSource {
     match resolved {
-        ResolvedCastStreams::Single { url, headers } => {
+        ResolvedCastStreams::Single { url, headers, available_at, public_only } => {
             info!("Serving a single muxed yt-dlp stream");
             CastMediaSource::Http {
                 url,
-                options: HttpSourceOptions { headers, ..HttpSourceOptions::default() },
+                options: HttpSourceOptions { headers, available_at, public_only, ..HttpSourceOptions::default() },
             }
         }
         ResolvedCastStreams::VideoAudio {
             duration,
+            public_only,
             audio_fallbacks,
             video_url,
             audio_url,
@@ -278,10 +266,12 @@ fn cast_source_from_streams(resolved: ResolvedCastStreams) -> CastMediaSource {
                 audio_fallbacks,
                 video_url,
                 audio_url,
-                video_headers,
-                audio_headers,
-                video_available_at,
-                audio_available_at,
+                video_options: HttpSourceOptions {
+                    headers: video_headers, available_at: video_available_at, public_only, ..Default::default()
+                },
+                audio_options: HttpSourceOptions {
+                    headers: audio_headers, available_at: audio_available_at, public_only, ..Default::default()
+                },
             }
         }
     }
@@ -412,6 +402,7 @@ mod tests {
     fn remux_source(duration: CastDuration) -> CastMediaSource {
         cast_source_from_streams(ResolvedCastStreams::VideoAudio {
             duration,
+            public_only: true,
             audio_fallbacks: Vec::new(),
             video_url: "https://example.invalid/video".into(),
             audio_url: "https://example.invalid/audio".into(),
@@ -420,6 +411,13 @@ mod tests {
             video_available_at: None,
             audio_available_at: None,
         })
+    }
+
+    #[test]
+    fn remote_remux_restricts_both_inputs_to_public_urls() {
+        let CastMediaSource::ProgressiveRemuxStream { video_options, audio_options, .. } =
+            remux_source(CastDuration::Unknown) else { panic!() };
+        assert!(video_options.public_only && audio_options.public_only);
     }
 
     #[test]

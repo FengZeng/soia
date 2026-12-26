@@ -1177,7 +1177,7 @@ pub(crate) fn load_receiver(
         continuation_of: None, local_hls_live: None, receiver_live: Some(receiver_live),
         prepared: crate::playback_source::load::PreparedPlaybackSource {
             playback_url: local_url.to_owned(), title: Some(title.to_owned()),
-            is_live_playback: false, resolution_error: None, is_local_download: false,
+            is_live_playback: false, resolution_error: None, is_local_download: false, resolver_retry: None,
             command_mode: crate::core::playback_loading::LoadCommandMode::Direct,
             mpv_load_options: crate::cast_receiver::load_options(local_url),
         },
@@ -1208,8 +1208,9 @@ pub(crate) fn commit_source_load_locked(
         generation, source_key, request_id, auto_play, prepared, effective_title, playlist_id,
         continuation_of, local_hls_live, receiver_live, ..
     } = source;
-    let download_fallback = (prepared.is_local_download && cast.is_none()).then(|| {
+    let download_fallback = ((prepared.is_local_download || prepared.resolver_retry.is_some()) && cast.is_none()).then(|| {
         DownloadedPlaybackFallback {
+            resolver_retry: prepared.resolver_retry,
             playback_key: source_key.clone(),
             request_id: request_id.clone(),
             resume_position,
@@ -1356,9 +1357,18 @@ pub(crate) fn try_download_playback_fallback(
     let Some(mut fallback) = state.playback_load_coordinator.take_download_fallback(generation, playback_key) else {
         return false;
     };
-    state.playback_load_coordinator.execute_if_current(generation, || {
-        state.playback_state.mark_download_failed(playback_key);
-    });
+    if let Some(retry) = &fallback.resolver_retry {
+        if !retry.needed() { return false; }
+        if retry.refreshed {
+            state.playback_load_coordinator.record_resolution_error(generation,
+                "Media resolved, but playback was denied. Check the player and YtResolver network routes.".into());
+            return false;
+        }
+    } else {
+        state.playback_load_coordinator.execute_if_current(generation, || {
+            state.playback_state.mark_download_failed(playback_key);
+        });
+    }
     if let Some((position, auto_play)) = active_position_and_autoplay {
         // A damaged container can emit PLAYBACK_RESTART without delivering a time position.
         if let Some(position) = position {
@@ -1379,7 +1389,8 @@ async fn retry_download_playback_online(
     fallback: DownloadedPlaybackFallback,
 ) {
     let state = app.state::<AppState>();
-    let DownloadedPlaybackFallback { playback_key, request_id, resume_position, auto_play, title } = fallback;
+    let DownloadedPlaybackFallback { playback_key, request_id, resume_position, auto_play, title, resolver_retry } = fallback;
+    let resume_position = if resolver_retry.as_ref().is_some_and(|r| r.live) { 0.0 } else { resume_position };
     let generation = {
         let _admission_lock = state.playback_command_lock.lock().await;
         if PlaybackService::current_output_target(&state) != PlaybackOutputTarget::LocalMpv {
@@ -1397,7 +1408,13 @@ async fn retry_download_playback_online(
     // Use the normal network resolver without checking the filesystem cache again.
     let prepared = state.playback_load_coordinator.run_until_current(
         generation,
-        crate::playback_source::load::prepare_direct_source(app, playback_key.clone(), Some(generation)),
+        async {
+            if let Some(retry) = resolver_retry {
+                crate::playback_source::load::retry_resolver_source(app, playback_key.clone(), retry).await
+            } else {
+                crate::playback_source::load::prepare_direct_source(app, playback_key.clone(), Some(generation)).await
+            }
+        },
     ).await;
     let Some(prepared) = prepared else { return; };
     let _admission_lock = state.playback_command_lock.lock().await;
@@ -1495,6 +1512,7 @@ mod tests {
             is_live_playback: false,
             resolution_error: None,
             is_local_download: false,
+            resolver_retry: None,
         }
     }
 

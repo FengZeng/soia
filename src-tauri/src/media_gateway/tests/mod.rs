@@ -282,3 +282,15 @@ fn expired_cast_lease_releases_its_media_source() {
 
     assert!(media_source_registry().lock().unwrap().get(&source_id).is_none());
 }
+
+// For isolated, opt-in tests that play media through the real loopback router without Tauri.
+pub(crate) async fn loopback_for_test() -> tokio::task::JoinHandle<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    super::listener::LOOPBACK_MEDIA_BASE_URL.set(url).unwrap();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(super::router::handle_connection_with_context(stream, None));
+        }
+    })
+}

@@ -40,6 +40,10 @@ fn audio_track(format: &Value) -> Option<(Url, f64)> {
 fn is_aac(format: &Value) -> bool {
     // An M4A container alone also admits codecs such as ALAC.
     let codec = format.get("acodec").and_then(Value::as_str).unwrap_or_default();
+    is_aac_codec(codec)
+}
+
+pub(super) fn is_aac_codec(codec: &str) -> bool {
     matches!(codec.to_ascii_lowercase().as_str(), "aac" | "mp4a.40.2" | "mp4a.40.5" | "mp4a.40.29")
 }
 

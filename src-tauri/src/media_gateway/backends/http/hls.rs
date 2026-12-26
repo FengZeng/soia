@@ -193,6 +193,9 @@ fn rewrite_playlist_url(
     let Ok(resolved) = Url::parse(value).or_else(|_| base.url.join(value)) else {
         return Ok(None);
     };
+    if backend.upstream.public_only && crate::ytdlp::resolver::client::public_host(resolved.as_str()).is_none() {
+        return Err("invalid resolver HLS target".into());
+    }
     if !matches!(resolved.scheme(), "http" | "https") {
         return Ok(None);
     }
@@ -208,6 +211,7 @@ fn rewrite_playlist_url(
         upstream,
         available_at: None,
         audio: None,
+        resolver_denied: backend.resolver_denied.clone(),
         download_speed_meter: backend.download_speed_meter.clone(),
         cast_endpoint: backend.cast_endpoint.clone(),
         loopback_playlist: Default::default(),

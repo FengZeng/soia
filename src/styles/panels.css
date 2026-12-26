@@ -1567,6 +1567,21 @@
     width: 100%;
 }
 
+.panel__row--ytdl .panel__path-control {
+    align-items: flex-start;
+}
+
+.panel__row--ytdl:has(.resolver__token) {
+    align-items: start;
+}
+
+@media (max-width: 640px) {
+    .panel__row.panel__row--ytdl {
+        grid-template-columns: minmax(0, 1fr);
+        gap: 8px;
+    }
+}
+
 .panel__path-field {
     display: flex;
     flex-direction: column;

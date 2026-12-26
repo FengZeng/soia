@@ -270,6 +270,14 @@ test("discovery follows PATH across Settings reloads without saving the detected
   } finally { f.dispose(); }
 });
 
+test("closing with a final path edit applies it even before the watcher schedules a timer", async () => {
+  const f = await fixture();
+  f.setting(pathLabel).value = "/new/yt-dlp";
+  f.dispose();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(f.runtime.path, "/new/yt-dlp");
+});
+
 test("reset requests discovery before the previous manual path has been overwritten", async () => {
   const f = await fixture();
   try {

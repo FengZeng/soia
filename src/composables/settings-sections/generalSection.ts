@@ -649,7 +649,7 @@ export const useGeneralSettingsSection = (isWindowsPlatform: boolean) => {
         }
     };
 
-    const browseForPath = async (item: SettingItem) => {
+    const browseForPath = async (item: SettingItem, onSelect?: (path: string) => void) => {
         if (item.type !== "path") return;
         if (isFixedLogPathItem(item)) {
             try {
@@ -677,6 +677,7 @@ export const useGeneralSettingsSection = (isWindowsPlatform: boolean) => {
         });
         if (!selected) return;
         if (directory) return setDownloadFolder(item, selected);
+        if (onSelect) return onSelect(selected);
         item.value = selected;
         if (item.label === YTDL_PATH_SETTING_LABEL) item.validationMessage = undefined;
     };
@@ -710,12 +711,13 @@ export const useGeneralSettingsSection = (isWindowsPlatform: boolean) => {
         applyVisualSettings(settingGroups.value);
     };
 
-    const dispose = () => {
+    const dispose = (flushYtdl = true) => {
         if (ytdlApplyTimer) {
             window.clearTimeout(ytdlApplyTimer);
             ytdlApplyTimer = null;
-            void applyYtdlOptions(settingGroups.value);
         }
+        // Closing the panel can commit the path draft before the settings watcher runs.
+        if (flushYtdl) void applyYtdlOptions(settingGroups.value);
         if (proxyApplyTimer) {
             window.clearTimeout(proxyApplyTimer);
             proxyApplyTimer = null;

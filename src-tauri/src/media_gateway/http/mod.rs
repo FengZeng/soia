@@ -16,12 +16,15 @@ type BasicAuth = (String, String);
 
 #[derive(Default)]
 pub(crate) struct HttpSourceOptions {
+    pub(crate) available_at: Option<i64>,
+    pub(crate) public_only: bool,
     pub(crate) basic_auth: Option<BasicAuth>,
     pub(crate) tls_certificate: Option<String>,
     pub(crate) headers: ProxyHeaders,
 }
 
 pub(crate) struct HttpUpstream {
+    pub(super) public_only: bool,
     pub(super) url: Url,
     pub(super) basic_auth: Option<BasicAuth>,
     pub(super) tls_certificate: Option<String>,
@@ -35,17 +38,17 @@ pub(super) struct AudioUpstream {
     pub(super) available_at: Option<i64>,
 }
 
-impl From<&crate::ytdlp::AudioFallback> for AudioUpstream {
-    fn from(track: &crate::ytdlp::AudioFallback) -> Self {
-        let options = HttpSourceOptions { headers: track.headers.clone(), ..Default::default() };
-        Self {
+impl HttpUpstream {
+    pub(super) fn audio_fallback(&self, track: &crate::ytdlp::AudioFallback) -> AudioUpstream {
+        let options = HttpSourceOptions {
+            headers: track.headers.clone(), public_only: self.public_only, ..Default::default()
+        };
+        AudioUpstream {
             upstream: Arc::new(HttpUpstream::new(track.url.clone(), options)),
             available_at: track.available_at,
         }
     }
-}
 
-impl HttpUpstream {
     pub(crate) fn new(url: Url, options: HttpSourceOptions) -> Self {
         let basic_auth = options.basic_auth.or_else(|| url_basic_auth(&url));
         let tls_certificate = options.tls_certificate
@@ -59,6 +62,7 @@ impl HttpUpstream {
             basic_auth,
             tls_certificate,
             headers,
+            public_only: options.public_only,
             credential_scope: has_credentials.then(uuid::Uuid::new_v4),
         }
     }
@@ -112,6 +116,7 @@ impl HttpUpstream {
             .cloned()
             .collect();
         Self {
+            public_only: self.public_only,
             url: child_url,
             basic_auth,
             tls_certificate: if same_origin { self.tls_certificate.clone() } else { None },

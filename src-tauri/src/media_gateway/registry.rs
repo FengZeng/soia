@@ -79,6 +79,19 @@ impl MediaSourceRegistry {
         self.insert_owned(token.clone(), backend, owner).then_some(token)
     }
 
+    // Keep all tracks pinned during insertion. A failed second track must not leave the first registered.
+    pub(super) fn register_loopback_tracks(&mut self, tracks: &[Arc<dyn MediaSourceBackend>]) -> Option<Vec<String>> {
+        let mut tokens: Vec<String> = Vec::with_capacity(tracks.len());
+        for track in tracks {
+            let Some(token) = self.register(track.clone(), SourceOwner::Loopback) else {
+                for token in &tokens { self.remove(token); }
+                return None;
+            };
+            tokens.push(token);
+        }
+        Some(tokens)
+    }
+
     fn register_playlist_child(&mut self, key: HlsKey, backend: Arc<dyn MediaSourceBackend>) -> Option<(String, Arc<dyn MediaSourceBackend>)> {
         self.cleanup_if_due(Instant::now());
         if let Some(token) = self.playlist_tokens.get(&key) {
@@ -361,6 +374,27 @@ mod tests {
             assert!(registry.get(&id).is_some());
             assert!(registry.remove(&id).is_some());
             assert!(registry.get(&id).is_none());
+        }
+    }
+
+    #[test]
+    fn split_registration_rolls_back_when_only_one_slot_is_free() {
+        let mut registry = MediaSourceRegistry::new();
+        for i in 0..MEDIA_SOURCE_MAX_ENTRIES - 1 {
+            assert!(registry.insert_owned(
+                i.to_string(), Arc::new(TestBackend::new("protected")), SourceOwner::CastLease,
+            ));
+        }
+        let tracks: Vec<Arc<dyn MediaSourceBackend>> = vec![
+            Arc::new(TestBackend::new("video")), Arc::new(TestBackend::new("audio")),
+        ];
+        assert!(registry.register_loopback_tracks(&tracks).is_none());
+        assert_eq!(registry.entries.len(), MEDIA_SOURCE_MAX_ENTRIES - 1);
+        registry.remove("0");
+        let tokens = registry.register_loopback_tracks(&tracks).unwrap();
+        assert_eq!(tokens.len(), 2);
+        for (token, track) in tokens.iter().zip(&tracks) {
+            assert!(Arc::ptr_eq(&registry.get_loopback(token).unwrap(), track));
         }
     }
 

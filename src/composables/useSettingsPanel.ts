@@ -1,5 +1,5 @@
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
-import { confirm } from "@tauri-apps/plugin-dialog";
+import { confirm, message } from "@tauri-apps/plugin-dialog";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { SETTINGS_UPDATED_EVENT } from "../mock/settings";
 import {
@@ -24,7 +24,7 @@ import {
     translateSettingsText,
 } from "../i18n";
 
-export const useSettingsPanel = () => {
+export const useSettingsPanel = (mobile = false) => {
     const isMacOS =
         typeof navigator !== "undefined" && /mac|darwin/i.test(navigator.userAgent);
     const isWindowsPlatform =
@@ -107,7 +107,7 @@ export const useSettingsPanel = () => {
     };
 
     const factoryReset = async () => {
-        if (isFactoryResetInProgress.value) return;
+        if (isLoading.value || isFactoryResetInProgress.value) return;
 
         const tr = (text: string): string =>
             translateSettingsText(getSettingsLocale(), text);
@@ -117,20 +117,54 @@ export const useSettingsPanel = () => {
             {
                 title: tr("Factory Reset"),
                 kind: "warning",
-                okLabel: tr("Reset and Restart"),
+                okLabel: tr(mobile ? "Reset and Reload" : "Reset and Restart"),
                 cancelLabel: tr("Cancel"),
             },
         ).catch(() => false);
 
-        if (!confirmed) return;
+        if (!confirmed || disposed || isFactoryResetInProgress.value) return;
 
         isFactoryResetInProgress.value = true;
+        uiStateSaver.cancel();
+        let status;
         try {
-            await invokeFactoryReset();
-            await relaunch();
+            status = await invokeFactoryReset();
         } catch {
             isFactoryResetInProgress.value = false;
+            await message(tr("Could not complete factory reset."), {
+                title: tr("Factory Reset"), kind: "error",
+            }).catch(() => {});
+            return;
         }
+
+        // Once storage has been reset, this panel must never save its previous snapshot.
+        general.dispose(false);
+        rendering.dispose();
+        if (status === "resolverCleanupIncomplete" || status === "resolverResetFailed") {
+            const warning = status === "resolverCleanupIncomplete"
+                ? "Resolver settings reset. Some access tokens may remain in system storage."
+                : "Other data was reset, but YtResolver settings and access tokens could not be cleared.";
+            await message(tr(warning), { title: tr("Factory Reset"), kind: "warning" }).catch(() => {});
+        }
+        if (!mobile) {
+            try {
+                await relaunch();
+                return;
+            } catch {
+                await message(tr("Reset complete. Restart Soia manually to apply all changes."), {
+                    title: tr("Factory Reset"), kind: "warning",
+                }).catch(() => {});
+            }
+        }
+
+        // Reloading the WebView leaves the native player running. Apply its defaults first.
+        audio.resetAudioSettings();
+        await Promise.allSettled([
+            general.loadGeneralSettings(),
+            rendering.loadRenderingSettings(),
+            audio.applySectionSideEffects(),
+        ]);
+        window.location.reload();
     };
 
     const formatBytes = (bytes: number): string => {
@@ -168,8 +202,9 @@ export const useSettingsPanel = () => {
 
     onUnmounted(() => {
         disposed = true;
-        if (!isLoading.value) saveStateImmediately();
-        general.dispose();
+        const flush = !isLoading.value && !isFactoryResetInProgress.value;
+        if (flush) saveStateImmediately();
+        general.dispose(flush);
         rendering.dispose();
         update.dispose();
     });
@@ -177,7 +212,7 @@ export const useSettingsPanel = () => {
     watch(
         general.settingGroups,
         () => {
-            if (isLoading.value) return;
+            if (isLoading.value || isFactoryResetInProgress.value) return;
             general.applySectionSideEffects();
             saveStateDebounced();
             emitSettingsUpdated();
@@ -188,7 +223,7 @@ export const useSettingsPanel = () => {
     watch(
         audio.settingGroup,
         () => {
-            if (isLoading.value) return;
+            if (isLoading.value || isFactoryResetInProgress.value) return;
             void audio.applySectionSideEffects();
             saveStateImmediately();
             emitSettingsUpdated();
@@ -203,7 +238,7 @@ export const useSettingsPanel = () => {
             rendering.activeShaderFiles,
         ],
         () => {
-            if (isLoading.value) return;
+            if (isLoading.value || isFactoryResetInProgress.value) return;
             rendering.scheduleApplyRenderingOptions();
             saveStateImmediately();
             emitSettingsUpdated();

@@ -112,7 +112,13 @@ pub(super) fn parse_cast_media_route(target: &str) -> Option<CastMediaRoute<'_>>
         })
 }
 
-pub(super) async fn handle_connection(mut stream: TcpStream, app_handle: &AppHandle) -> Result<(), String> {
+pub(super) async fn handle_connection(stream: TcpStream, app_handle: &AppHandle) -> Result<(), String> {
+    handle_connection_with_context(stream, Some(app_handle)).await
+}
+
+pub(super) async fn handle_connection_with_context(
+    mut stream: TcpStream, app_handle: Option<&AppHandle>,
+) -> Result<(), String> {
     let Some((method, target, range)) = read_media_request(&mut stream).await? else {
         return Ok(());
     };
@@ -128,7 +134,7 @@ pub(super) async fn handle_connection(mut stream: TcpStream, app_handle: &AppHan
         safe_origin(backend.origin())
     );
     backend
-        .handle(Some(app_handle), &mut stream, &method, range.as_deref())
+        .handle(app_handle, &mut stream, &method, range.as_deref())
         .await
 }
 

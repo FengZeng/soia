@@ -55,6 +55,7 @@ const fixture = (initial: Status, language = "English") => {
   const panel = (load(script.content, {
     ...api, "../i18n": i18n, "../mock/settings": settings,
     "../composables/useCastReceiverSettings": load(source("composables/useCastReceiverSettings.ts"), api),
+    "../composables/useResolverSettings": { useResolverSettings: () => ({}) },
     "../composables/useRemoteControlQrDialog": load(source("composables/useRemoteControlQrDialog.ts"), api),
     "../components/RemoteControlQrDialog.vue": { default: () => null },
     "../composables/useSettingsPanel": {

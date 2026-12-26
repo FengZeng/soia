@@ -198,16 +198,14 @@ impl AvioFailure {
 pub(crate) fn create_ffmpeg_avio_input(
     app_handle: AppHandle,
     source_url: &str,
-    headers: &[(String, String)],
-    available_at: Option<i64>,
+    options: HttpSourceOptions,
     download_speed_meter: DownloadSpeedMeterHandle,
 ) -> Result<FfmpegAvioInput, String> {
     let url = parse_http_url(source_url)
         .ok_or_else(|| "FFmpeg AVIO only accepts HTTP(S) sources".to_string())?;
-    let options = HttpSourceOptions { headers: headers.to_vec(), ..Default::default() };
     Ok(FfmpegAvioInput {
+        available_at: options.available_at,
         upstream: Arc::new(HttpUpstream::new(url, options)),
-        available_at,
         audio_fallbacks: VecDeque::new(),
         app_handle,
         download_speed_meter,
@@ -216,7 +214,7 @@ pub(crate) fn create_ffmpeg_avio_input(
 
 impl FfmpegAvioInput {
     pub(super) fn with_audio_fallbacks(mut self, tracks: &[crate::ytdlp::AudioFallback]) -> Self {
-        self.audio_fallbacks = tracks.iter().map(AudioUpstream::from).collect();
+        self.audio_fallbacks = tracks.iter().map(|track| self.upstream.audio_fallback(track)).collect();
         self
     }
 
@@ -231,7 +229,7 @@ impl FfmpegAvioInput {
             upstream: self.upstream.clone(),
             available_at: self.available_at,
             audio_fallbacks: self.audio_fallbacks.clone(),
-            client: build_blocking_client(&self.app_handle)?,
+            client: build_blocking_client(&self.app_handle, self.upstream.public_only)?,
             response: None,
             sequential_version: None,
             position: 0,
@@ -689,7 +687,7 @@ mod tests {
         ]).await;
         tokio::task::spawn_blocking(move || {
             let mut source = test_stream(url);
-            source.audio_fallbacks = tracks.iter().map(AudioUpstream::from).collect();
+            source.audio_fallbacks = tracks.iter().map(|track| source.upstream.audio_fallback(track)).collect();
             // An internal prefetch probe can succeed while the real open fails.
             drop(source.request_at(0, Some(0)).unwrap());
             let mut data = [0; 3];
@@ -715,7 +713,7 @@ mod tests {
         ]).await;
         tokio::task::spawn_blocking(move || {
             let mut source = test_stream(url);
-            source.audio_fallbacks = tracks.iter().map(AudioUpstream::from).collect();
+            source.audio_fallbacks = tracks.iter().map(|track| source.upstream.audio_fallback(track)).collect();
             assert_eq!(source.seek(0, AVSEEK_SIZE), Ok(3));
             assert_eq!(source.read(&mut [0]), Err(ErrorKind::PermissionDenied));
             assert_eq!(source.known_size(), Some(3));
@@ -728,7 +726,7 @@ mod tests {
         let (url, tracks, server) = audio_origin(&[("high", "2-", 403)]).await;
         tokio::task::spawn_blocking(move || {
             let mut source = test_stream(url);
-            source.audio_fallbacks = tracks.iter().map(AudioUpstream::from).collect();
+            source.audio_fallbacks = tracks.iter().map(|track| source.upstream.audio_fallback(track)).collect();
             assert_eq!(source.seek(2, 0), Ok(2));
             assert_eq!(source.read(&mut [0]), Err(ErrorKind::PermissionDenied));
             assert!(source.read_failure().unwrap().contains("offset=2"));
@@ -745,7 +743,7 @@ mod tests {
             let (url, tracks, server) = audio_origin(steps).await;
             tokio::task::spawn_blocking(move || {
                 let mut source = test_stream(url);
-                source.audio_fallbacks = tracks.iter().map(AudioUpstream::from).collect();
+                source.audio_fallbacks = tracks.iter().map(|track| source.upstream.audio_fallback(track)).collect();
                 assert_eq!(source.read(&mut [0]), Err(expected));
                 assert!(source.read_failure().unwrap().contains("offset=0"));
             }).await.unwrap();

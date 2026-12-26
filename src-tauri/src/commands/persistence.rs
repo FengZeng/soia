@@ -73,11 +73,24 @@ pub(crate) fn update_uuid_update_data(
     crate::store::installation_store::update_uuid_update_data(&app, data)
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum FactoryResetStatus {
+    Complete,
+    ResolverCleanupIncomplete,
+    ResolverResetFailed,
+}
+
 #[tauri::command]
-pub(crate) fn factory_reset(app: tauri::AppHandle) -> Result<(), String> {
+pub(crate) async fn factory_reset(app: tauri::AppHandle) -> Result<FactoryResetStatus, String> {
     let result = crate::store::installation_store::factory_reset(&app);
     app.state::<AppState>().cast_receiver.reload(&app);
-    result
+    result?;
+    Ok(match crate::ytdlp::resolver::reset_resolvers(app).await {
+        Ok(reset) if reset.cleanup_incomplete => FactoryResetStatus::ResolverCleanupIncomplete,
+        Ok(_) => FactoryResetStatus::Complete,
+        Err(_) => FactoryResetStatus::ResolverResetFailed,
+    })
 }
 
 #[tauri::command]

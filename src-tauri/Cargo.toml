@@ -52,6 +52,7 @@ chrono = "0.4"
 uuid = { version = "1", features = ["v4", "v7"] }
 qrcode = "0.14"
 if-addrs = "0.14"
+mdns-sd = { version = "0.15.1", default-features = false }
 base64 = "0.22"
 flate2 = "1"
 rand = "0.9"
@@ -67,6 +68,9 @@ keepawake = "0.6.0"
 tempfile = "3.23"
 trash = "5.4"
 
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
+keyring = { version = "3.6", features = ["apple-native"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.1"
 objc2-app-kit = { version = "0.3.1", features = ["NSWindow", "NSView", "NSVisualEffectView", "NSPanel", "NSResponder", "NSButton", "NSControl", "NSMenu", "NSMenuItem", "NSBitmapImageRep", "NSGraphics", "NSImageRep", "NSEvent", "NSScreen", "NSTrackingArea", "NSColor"] }
@@ -77,9 +81,11 @@ objc2-quartz-core = "0.3.1"
 block2 = "0.6.1"
 
 [target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3.6", features = ["windows-native"] }
 windows-sys = { version = "0.61", features = ["Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_RemoteDesktop", "Win32_UI_Shell"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3.6", features = ["sync-secret-service", "crypto-rust"] }
 gio = "0.18"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]

@@ -62,6 +62,13 @@ impl HttpRedirect {
         headers
     }
 
+    async fn require_public_target(&self) -> Result<(), HttpRequestError> {
+        if !crate::ytdlp::resolver::public_page(self.url.as_str()).await {
+            return Err(HttpRequestError::Policy("resolver media request requires a public HTTP(S) target"));
+        }
+        Ok(())
+    }
+
     fn follow(
         &mut self,
         status: StatusCode,
@@ -122,6 +129,9 @@ pub(crate) fn send_blocking_http_request(
     let mut redirect = HttpRedirect::new(upstream);
     let deadline = Instant::now() + headers_timeout;
     loop {
+        if upstream.public_only {
+            tauri::async_runtime::block_on(redirect.require_public_target())?;
+        }
         if cancelled() {
             return Err(HttpRequestError::Policy("upstream request was cancelled"));
         }
@@ -163,6 +173,9 @@ pub(in crate::media_gateway) async fn send_http_request(
 ) -> Result<Response, HttpRequestError> {
     let mut redirect = HttpRedirect::new(upstream);
     loop {
+        if upstream.public_only {
+            redirect.require_public_target().await?;
+        }
         let mut request = client.get(redirect.url.clone())
             .headers(redirect.request_headers(upstream));
         if let Some((username, password)) = upstream.basic_auth.as_ref().filter(|_| redirect.forward_credentials) {
@@ -248,7 +261,7 @@ pub(in crate::media_gateway) async fn wait_until_source_available(remote_url: &s
     }
     let delay = Duration::from_secs(delay_seconds as u64).min(UPSTREAM_RETRY_AFTER_MAX_DELAY);
     info!(
-        "delaying yt-dlp stream request until source availability delay_ms={} origin={}",
+        "delaying resolved stream request until source availability delay_ms={} origin={}",
         delay.as_millis(),
         safe_origin(remote_url),
     );

@@ -29,6 +29,7 @@ pub(in crate::media_gateway) struct HttpMediaSourceBackend {
     upstream: HttpUpstream,
     pub(in crate::media_gateway) available_at: Option<i64>,
     audio: Option<AudioChoices>,
+    pub(in crate::media_gateway) resolver_denied: Option<Arc<std::sync::atomic::AtomicBool>>,
     download_speed_meter: DownloadSpeedMeterHandle,
     cast_endpoint: Option<CastMediaEndpoint>,
     loopback_playlist: OnceLock<hls::LoopbackPlaylist>,
@@ -52,9 +53,10 @@ fn starts_at_zero(range: Option<&str>) -> bool {
 impl HttpMediaSourceBackend {
     pub(in crate::media_gateway) fn new(url: Url, options: HttpSourceOptions) -> Self {
         Self {
+            available_at: options.available_at,
             upstream: HttpUpstream::new(url, options),
-            available_at: None,
             audio: None,
+            resolver_denied: None,
             download_speed_meter: new_download_speed_meter(),
             cast_endpoint: None,
             loopback_playlist: OnceLock::new(),
@@ -65,7 +67,7 @@ impl HttpMediaSourceBackend {
     pub(in crate::media_gateway) fn with_audio_fallbacks(mut self, tracks: &[crate::ytdlp::AudioFallback]) -> Self {
         if !tracks.is_empty() {
             self.audio = Some(AudioChoices {
-                fallbacks: tracks.iter().map(AudioUpstream::from).collect(),
+                fallbacks: tracks.iter().map(|track| self.upstream.audio_fallback(track)).collect(),
                 selected: Default::default(),
             });
         }
@@ -93,7 +95,7 @@ impl HttpMediaSourceBackend {
             }
         }
         wait_until_source_available(upstream.url.as_str(), available_at).await;
-        let client = build_client(app_handle, upstream.tls_certificate.as_deref())?;
+        let client = build_client(app_handle, upstream.tls_certificate.as_deref(), upstream.public_only)?;
         let mut response = fetch_remote(&client, upstream, range).await?;
         if let Some((mut selected, fallbacks)) = selection {
             let mut index = 0;
@@ -115,6 +117,11 @@ impl HttpMediaSourceBackend {
                 if index > 0 {
                     log::info!("loopback audio fallback={index} accepted status={}", response.status().as_u16());
                 }
+            }
+        }
+        if matches!(response.status().as_u16(), 401 | 403 | 410) {
+            if let Some(denied) = &self.resolver_denied {
+                denied.store(true, std::sync::atomic::Ordering::Release);
             }
         }
         Ok((upstream, client, response))

@@ -28,9 +28,8 @@ pub(crate) fn start_loopback_listener(app_handle: AppHandle) -> Result<(), Strin
         .set_nonblocking(true)
         .map_err(|error| error.to_string())?;
 
-    let base_url = format!("http://{addr}");
-    let _ = LOOPBACK_MEDIA_BASE_URL.set(base_url);
-
+    // Do not publish a gateway URL until its worker can accept connections.
+    let (ready, started) = std::sync::mpsc::sync_channel(1);
     std::thread::Builder::new()
         .name("soia-media-gateway".to_string())
         .spawn(move || {
@@ -49,13 +48,19 @@ pub(crate) fn start_loopback_listener(app_handle: AppHandle) -> Result<(), Strin
             };
             runtime.block_on(async move {
                 match TcpListener::from_std(listener) {
-                    Ok(listener) => serve_loopback(listener, app_handle).await,
+                    Ok(listener) => {
+                        if ready.send(()).is_ok() {
+                            serve_loopback(listener, app_handle).await;
+                        }
+                    }
                     Err(error) => warn!("failed to adopt listener: {error}"),
                 }
             });
         })
         .map_err(|error| error.to_string())?;
 
+    started.recv().map_err(|_| "media gateway worker failed to start".to_string())?;
+    let _ = LOOPBACK_MEDIA_BASE_URL.set(format!("http://{addr}"));
     info!("loopback listener on http://{addr}");
     Ok(())
 }

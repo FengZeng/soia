@@ -79,15 +79,13 @@ pub(crate) fn create_cast_hls_cmaf_media_url(
     let video_input = create_ffmpeg_avio_input(
         app_handle.clone(),
         video_url,
-        video_headers,
-        video_available_at,
+        HttpSourceOptions { headers: video_headers.to_vec(), available_at: video_available_at, ..Default::default() },
         download_speed_meter.clone(),
     )?;
     let audio_input = create_ffmpeg_avio_input(
         app_handle.clone(),
         audio_url,
-        audio_headers,
-        audio_available_at,
+        HttpSourceOptions { headers: audio_headers.to_vec(), available_at: audio_available_at, ..Default::default() },
         download_speed_meter.clone(),
     )?;
     let session = backends::HlsCmafSession::new(
@@ -108,10 +106,8 @@ pub(crate) fn create_cast_progressive_remux_media_url(
     output_format: ProgressiveRemuxFormat,
     video_url: &str,
     audio_url: &str,
-    video_headers: &[(String, String)],
-    audio_headers: &[(String, String)],
-    video_available_at: Option<i64>,
-    audio_available_at: Option<i64>,
+    video_options: HttpSourceOptions,
+    audio_options: HttpSourceOptions,
     audio_fallbacks: &[crate::ytdlp::AudioFallback],
 ) -> Result<String, String> {
     if parse_http_url(video_url).is_none() || parse_http_url(audio_url).is_none() {
@@ -121,15 +117,13 @@ pub(crate) fn create_cast_progressive_remux_media_url(
     let video_input = create_ffmpeg_avio_input(
         app_handle.clone(),
         video_url,
-        video_headers,
-        video_available_at,
+        video_options,
         download_speed_meter.clone(),
     )?;
     let audio_input = create_ffmpeg_avio_input(
         app_handle.clone(),
         audio_url,
-        audio_headers,
-        audio_available_at,
+        audio_options,
         download_speed_meter.clone(),
     )?.with_audio_fallbacks(audio_fallbacks);
     let backend = backends::ProgressiveRemuxBackend::new(

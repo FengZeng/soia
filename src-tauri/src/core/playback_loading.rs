@@ -111,6 +111,7 @@ pub(crate) fn take_pending_load(
 }
 
 pub(crate) struct DownloadedPlaybackFallback {
+    pub resolver_retry: Option<crate::ytdlp::resolver::Retry>,
     pub playback_key: String,
     pub request_id: Option<String>,
     pub resume_position: f64,
@@ -542,6 +543,7 @@ mod tests {
 
     fn download_fallback(playback_key: &str) -> DownloadedPlaybackFallback {
         DownloadedPlaybackFallback {
+            resolver_retry: None,
             playback_key: playback_key.to_string(),
             request_id: Some("open-1".to_string()),
             resume_position: 12.5,

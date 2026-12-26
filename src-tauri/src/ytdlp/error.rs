@@ -34,6 +34,27 @@ pub(crate) fn format_failure_message(detail: &str) -> String {
 // Stable log categories and the corresponding user-facing explanations
 // share the same classifier. Neither includes raw extractor output.
 pub(super) fn failure_diagnosis(detail: &str) -> (&'static str, &'static str) {
+    if let Some(code) = detail.strip_prefix("resolver:") {
+        return match code {
+            "disabled" => ("disabled", "Choose a video download tool (yt-dlp) in Settings."),
+            "no_server" => ("no_server", "Select a YtResolver server in Settings."),
+            "unauthorized" | "keyring" => ("unauthorized", "Check the YtResolver access token in Settings."),
+            "identity" | "incompatible" => ("identity", "YtResolver identity or API changed. Check the server in Settings."),
+            "source_forbidden" => ("source_forbidden", "YtResolver denied this device access."),
+            "target_forbidden" => ("target_forbidden", "YtResolver only accepts public web pages."),
+            "route_forbidden" => ("route_forbidden", "YtResolver has no usable default network route."),
+            "engine_unavailable" => ("engine_unavailable", "YtResolver is preparing the extraction engine. Try again later."),
+            "rate_limited" | "queue_full" | "upstream_rate_limited" => ("rate_limited", "Resolver or site is busy. Try again later."),
+            "resolution_timeout" => ("timeout", "YtResolver timed out. Try again later."),
+            "verification_required" => ("verification_required", "The site requires verification for anonymous playback. Try again later."),
+            "login_required" => ("login_required", "The site requires sign-in. YtResolver only supports public media."),
+            "unsupported_url" | "media_unavailable" => ("video_unavailable", "This page is unavailable for anonymous playback."),
+            "format_unavailable" => ("format_unavailable", "No compatible media streams were found."),
+            "pagination" | "empty_playlist" | "no_playlist" => ("playlist", "YtResolver could not read this playlist."),
+            "unreachable" | "address" => ("unreachable", "Cannot reach YtResolver. Check the server address and LAN connection."),
+            _ => ("resolver_failed", "YtResolver could not extract this page."),
+        };
+    }
     let text = terminal_error_text(detail).to_ascii_lowercase();
     if is_cookie_read_error(detail) {
         ("cookie_read_failed", "Browser cookies could not be read. Check Browser Cookies in Settings, then try again.")

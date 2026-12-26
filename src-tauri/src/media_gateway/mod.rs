@@ -37,7 +37,7 @@ pub(crate) use http::{HttpSourceOptions, HttpUpstream};
 pub(crate) use listener::start_loopback_listener;
 pub(crate) use loopback::{
     create_loopback_http_media_url, create_loopback_http_media_url_with_options,
-    create_loopback_https_media_url, create_loopback_media_url_with_headers,
+    create_loopback_https_media_url, create_loopback_media_urls,
     create_loopback_smb_media_url, is_loopback_media_url,
 };
 pub(crate) use metrics::{new_download_speed_meter, DownloadSpeedMeter, DownloadSpeedMeterHandle};
@@ -52,4 +52,4 @@ mod local_cast_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-pub(crate) use tests::register_failed_remux_for_test;
+pub(crate) use tests::{register_failed_remux_for_test, loopback_for_test};

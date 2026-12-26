@@ -43,6 +43,7 @@ class MainActivity : TauriActivity() {
         // WryActivity starts the Rust application in super.onCreate.
         try {
             nativeRegisterApplicationContext(applicationContext)
+            nativeRegisterResolver(ResolverServices(applicationContext))
         } catch (error: IllegalStateException) {
             Log.e("Soia", "Failed to initialize FFmpeg's Android context", error)
         }
@@ -103,6 +104,7 @@ class MainActivity : TauriActivity() {
         }
     }
 
+    private external fun nativeRegisterResolver(services: ResolverServices)
     private external fun nativeRegisterApplicationContext(context: Context)
     private external fun nativeOnSurfaceCreated(surface: Surface)
     private external fun nativeOnSurfaceChanged(width: Int, height: Int)

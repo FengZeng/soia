@@ -17,6 +17,8 @@ const props = defineProps<{
     modelValue: string;
     options: readonly (string | SelectOption)[];
     ariaLabel: string;
+    arrowOnly?: boolean;
+    disabled?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -26,6 +28,7 @@ const emit = defineEmits<{
 const isOpen = ref(false);
 const activeOptionIndex = ref(0);
 const trigger = ref<HTMLElement | null>(null);
+const field = ref<HTMLElement | null>(null);
 const menu = ref<HTMLElement | null>(null);
 const menuStyle = ref<Record<string, string>>({});
 
@@ -61,7 +64,8 @@ const clampOptionIndex = (index: number) => {
 const updateMenuPosition = () => {
     if (!isOpen.value || !trigger.value) return;
 
-    const rect = trigger.value.getBoundingClientRect();
+    const anchor = props.arrowOnly && field.value ? field.value : trigger.value;
+    const rect = anchor.getBoundingClientRect();
     const viewportHeight = window.innerHeight;
     const spaceAbove = rect.top;
     const spaceBelow = viewportHeight - rect.bottom;
@@ -206,8 +210,9 @@ onBeforeUnmount(() => {
 
 <template>
     <div
+        ref="field"
         class="panel__custom-select"
-        :class="{ 'panel__custom-select--open': isOpen }"
+        :class="{ 'panel__custom-select--open': isOpen, 'panel__custom-select--arrow-only': arrowOnly }"
     >
         <button
             ref="trigger"
@@ -216,11 +221,11 @@ onBeforeUnmount(() => {
             :aria-label="ariaLabel"
             :aria-expanded="isOpen"
             aria-haspopup="listbox"
-            :disabled="!normalizedOptions.length"
+            :disabled="disabled || !normalizedOptions.length"
             @click.stop="toggle"
             @keydown="onKeydown"
         >
-            <span class="panel__custom-select-value">
+            <span v-if="!arrowOnly" class="panel__custom-select-value">
                 {{ selectedOption?.label ?? "" }}
             </span>
             <span class="panel__custom-select-arrow" aria-hidden="true">
@@ -243,6 +248,7 @@ onBeforeUnmount(() => {
                     :key="option.value"
                     class="panel__custom-select-option"
                     :class="{
+                        'panel__custom-select-option--single-line': arrowOnly,
                         'panel__custom-select-option--selected':
                             option.value === modelValue,
                         'panel__custom-select-option--active':
@@ -250,6 +256,7 @@ onBeforeUnmount(() => {
                     }"
                     type="button"
                     role="option"
+                    :title="arrowOnly ? option.value : undefined"
                     :aria-selected="option.value === modelValue"
                     @mouseenter="activeOptionIndex = optionIndex"
                     @click="choose(option)"
@@ -304,6 +311,23 @@ onBeforeUnmount(() => {
 .panel__custom-select-trigger:disabled {
     cursor: default;
     opacity: 0.55;
+}
+
+.panel__custom-select--arrow-only {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    display: flex;
+    justify-content: flex-end;
+}
+
+.panel__custom-select--arrow-only .panel__custom-select-trigger {
+    pointer-events: auto;
+    width: auto;
+    padding-left: 10px;
+    border-color: transparent;
+    background: transparent;
+    box-shadow: none;
 }
 
 .panel__custom-select-value {
@@ -367,6 +391,13 @@ onBeforeUnmount(() => {
     padding: 7px 10px;
     cursor: pointer;
     transition: background-color 0.16s ease, color 0.16s ease;
+}
+
+.panel__custom-select-option--single-line {
+    flex-shrink: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
 }
 
 .panel__custom-select-option--active {

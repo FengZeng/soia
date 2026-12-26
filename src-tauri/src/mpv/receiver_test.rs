@@ -43,7 +43,11 @@ impl Headless {
     }
 
     fn wait(&self, predicate: impl Fn() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(8);
+        self.wait_for(Duration::from_secs(8), predicate);
+    }
+
+    fn wait_for(&self, timeout: Duration, predicate: impl Fn() -> bool) {
+        let deadline = Instant::now() + timeout;
         while !predicate() {
             assert!(Instant::now() < deadline, "playback timed out");
             if let Some(event) = unsafe { mpv_wait_event(self.0, 0.05).as_ref() } {
@@ -53,6 +57,18 @@ impl Headless {
             }
         }
     }
+}
+
+pub(crate) fn check_audio_video(url: &str) {
+    let player = Headless::new();
+    player.command(&["loadfile", url, "replace"]);
+    player.wait_for(Duration::from_secs(35), || {
+        player.property("time-pos").parse::<f64>().is_ok_and(|position| position >= 1.0)
+            && !player.property("audio-codec-name").is_empty()
+            && !player.property("video-params/w").is_empty()
+    });
+    println!("mpv video={}x{} audio={}", player.property("video-params/w"),
+        player.property("video-params/h"), player.property("audio-codec-name"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

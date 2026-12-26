@@ -29,6 +29,7 @@ Soia uses tone mapping to adapt Dolby Vision video to the brightness range of th
 
 ### 2. Enhanced online video support (YouTube, Bilibili, and more)
 
+- In **Settings → Tools → Video Download Tool (yt-dlp)**, choose a local executable or a trusted LAN YtResolver. Press Enter to select a suggested gray server address, or type another address and press Enter. Soia remembers the selection and uses the server’s default route to resolve public page URLs. Downloads still use local yt-dlp.
 - Import a YouTube playlist into Soia as a native playlist.
 - Open a Bilibili video link to import its parts or collection. Playback starts at the linked part or episode, even if you skip creating the playlist.
 - On desktop, download individual YouTube videos, Bilibili episodes or parts, or an entire playlist. Playback and casting prefer verified local copies. Bilibili previews, interactive videos and videos that require joining multiple segments are unsupported for download.

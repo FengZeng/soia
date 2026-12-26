@@ -12,6 +12,7 @@ pub(crate) struct PreparedPlaybackSource {
     pub is_live_playback: bool,
     pub resolution_error: Option<String>,
     pub is_local_download: bool,
+    pub resolver_retry: Option<crate::ytdlp::resolver::Retry>,
 }
 
 fn local_file_path(source: &str) -> Option<PathBuf> {
@@ -173,6 +174,7 @@ async fn prepare_smb_source(
         is_live_playback: false,
         resolution_error: None,
         is_local_download: false,
+        resolver_retry: None,
     })
 }
 
@@ -189,16 +191,25 @@ pub(crate) async fn prepare_direct_source(
         prepared.title = Some(name);
         return Ok(prepared);
     }
-    let resolution = crate::mpv::try_resolve_with_ytdlp(app, &url, generation).await;
+    let resolution = crate::ytdlp::try_resolve(app, &url, generation).await;
     prepare_direct_source_result(url, resolution)
+}
+
+pub(crate) async fn retry_resolver_source(
+    app: &tauri::AppHandle, url: String, retry: crate::ytdlp::resolver::Retry,
+) -> Result<PreparedPlaybackSource, String> {
+    let media = retry.refresh(app).await.map_err(|e| crate::ytdlp::format_failure_message(&e))?;
+    prepare_direct_source_result(url, Ok(Some(media)))
 }
 
 fn prepare_direct_source_result(
     url: String,
-    resolution: Result<Option<crate::mpv::ResolvedMpvMedia>, String>,
+    resolution: Result<Option<crate::ytdlp::ResolvedMedia>, String>,
 ) -> Result<PreparedPlaybackSource, String> {
     let (resolved_media, resolution_error) = match resolution {
-        Ok(media) => (media, None),
+        // Only extraction failures can fall back to the original page. A failed gateway
+        // registration must abort playback for every resolver URL, including generic sites.
+        Ok(media) => (media.map(crate::mpv::adapt_resolved_media).transpose()?, None),
         Err(error) if super::requires_extraction(&url) => return Err(error),
         // Other URLs may still point to native media, including extensionless streams.
         Err(error) => (None, Some(error)),
@@ -221,6 +232,7 @@ fn prepare_direct_source_result(
             .unwrap_or(false),
         resolution_error,
         is_local_download: false,
+        resolver_retry: resolved_media.and_then(|m| m.retry),
     })
 }
 
@@ -277,6 +289,7 @@ async fn prepare_network_source(
         is_live_playback: false,
         resolution_error: None,
         is_local_download: false,
+        resolver_retry: None,
     })
 }
 
@@ -309,6 +322,7 @@ pub(crate) async fn prepare(
                         is_live_playback: false,
                         resolution_error: None,
                         is_local_download: true,
+                        resolver_retry: None,
                     });
                 }
             }
@@ -453,15 +467,42 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_media_adapter_does_not_reopen_a_generic_webpage() {
+        let media = crate::ytdlp::ResolvedMedia {
+            retry: None, streams: vec![], title: None, is_live_playback: false,
+        };
+        let result = prepare_direct_source_result("https://media.example/watch".into(), Ok(Some(media)));
+        assert!(result.err().unwrap().contains("media gateway"));
+    }
+
+    #[test]
+    fn local_yt_dlp_retains_its_direct_fallback_when_a_stream_cannot_be_registered() {
+        let url = "rtmp://media.example/live";
+        let media = crate::ytdlp::ResolvedMedia {
+            retry: None, title: None, is_live_playback: true,
+            streams: vec![crate::ytdlp::ResolvedStream {
+                url: url.into(), headers: vec![], available_at: None, audio_fallbacks: vec![],
+            }],
+        };
+        let result = prepare_direct_source_result("https://media.example/watch".into(), Ok(Some(media))).unwrap();
+        assert_eq!(result.playback_url, url);
+    }
+
+    #[test]
     fn successful_resolution_keeps_the_resolved_media_without_an_error() {
         let prepared = prepare_direct_source_result("https://youtu.be/X0-3a2B_yZ1".to_string(), Ok(Some(
-            crate::mpv::ResolvedMpvMedia {
-                url: "https://media.example/stream".to_string(),
+            crate::ytdlp::ResolvedMedia {
+                retry: None,
+                streams: vec![crate::ytdlp::ResolvedStream {
+                    url: "https://media.example/stream".to_string(),
+                    headers: vec![], available_at: None, audio_fallbacks: vec![],
+                }],
                 title: Some("Resolved media".to_string()),
                 is_live_playback: true,
             },
         ))).unwrap();
-        assert_eq!(prepared.playback_url, "https://media.example/stream");
+        assert!(crate::media_gateway::is_loopback_media_url(&prepared.playback_url)
+            || prepared.playback_url == "https://media.example/stream");
         assert_eq!(prepared.title.as_deref(), Some("Resolved media"));
         assert!(prepared.is_live_playback);
         assert!(prepared.resolution_error.is_none());

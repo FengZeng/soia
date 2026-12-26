@@ -14,6 +14,7 @@ pub(crate) mod downloads;
 mod error;
 mod executable;
 mod settings;
+pub(crate) mod resolver;
 mod youtube;
 
 pub(crate) use error::format_failure_message;
@@ -26,7 +27,7 @@ const YTDLP_RESOLUTION_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const DIRECT_STREAM_EXTENSIONS: &[&str] = &[
     "m3u8", "mp4", "m4v", "mov", "mkv", "webm", "flv", "avi", "ts", "mp3", "m4a", "aac", "flac",
-    "wav", "ogg", "opus",
+    "wav", "ogg", "opus", "m4s", "mpd", "m3u", "ism", "cmfv", "cmfa",
 ];
 
 #[derive(Clone)]
@@ -55,6 +56,7 @@ pub(crate) struct ResolvedStream {
 }
 
 pub(crate) struct ResolvedMedia {
+    pub(crate) retry: Option<resolver::Retry>,
     pub(crate) streams: Vec<ResolvedStream>,
     pub(crate) title: Option<String>,
     pub(crate) is_live_playback: bool,
@@ -169,6 +171,7 @@ fn extraction_args(
 // The player reports a fallback only if it actually submits the original URL.
 async fn log_resolution<T>(
     kind: &str,
+    backend: &str,
     raw_url: &str,
     generation: Option<u64>,
     resolve: impl std::future::Future<Output = Result<T, String>>,
@@ -177,18 +180,18 @@ async fn log_resolution<T>(
     let origin = safe_origin(raw_url);
     let attempt = generation.map(|id| format!(" generation={id}")).unwrap_or_default();
     let started = Instant::now();
-    info!("Resolving {kind}{attempt} origin={origin}");
+    info!("Resolving {kind}{attempt} origin={origin} backend={backend}");
     let result = resolve.await;
     let elapsed_ms = started.elapsed().as_millis();
     match &result {
         Ok(value) => {
             let unit = if kind == "playlist" { "entries" } else { "streams" };
-            info!("Resolved {kind}{attempt} elapsed_ms={elapsed_ms} {unit}={}", count(value));
+            info!("Resolved {kind}{attempt} elapsed_ms={elapsed_ms} {unit}={} backend={backend}", count(value));
         }
         Err(detail) => {
             let (reason, _) = error::failure_diagnosis(detail);
             let status = if reason == "not_configured" { "skipped" } else { "failed" };
-            warn!("Resolution {status} kind={kind}{attempt} origin={origin} elapsed_ms={elapsed_ms} reason={reason}");
+            warn!("Resolution {status} kind={kind}{attempt} origin={origin} elapsed_ms={elapsed_ms} reason={reason} backend={backend}");
             debug!("Resolution detail{attempt} {}", redact_error_for_log(detail));
         }
     }
@@ -200,11 +203,25 @@ pub(crate) async fn resolve_playlist(
     raw_url: &str,
     generation: Option<u64>,
 ) -> Result<ResolvedPlaylist, String> {
-    log_resolution("playlist", raw_url, generation, extract_playlist(app, raw_url), |list| list.entries.len()).await
+    let settings = settings::resolve(app);
+    let selected = resolver::active(app, settings.binary.path.is_some());
+    let backend = match &selected {
+        Ok(Some(_)) => "yt-resolver",
+        Ok(None) => "local-yt-dlp",
+        Err(_) => "unavailable",
+    };
+    let resolve = async {
+        match selected? {
+            Some(server) => resolver::playlist(server, raw_url).await,
+            None => extract_playlist(app, raw_url, settings).await,
+        }
+    };
+    log_resolution("playlist", backend, raw_url, generation, resolve, |list| list.entries.len()).await
 }
 
-async fn extract_playlist(app: &AppHandle, raw_url: &str) -> Result<ResolvedPlaylist, String> {
-    let settings = settings::resolve(app);
+async fn extract_playlist(
+    app: &AppHandle, raw_url: &str, settings: YtdlpSettings,
+) -> Result<ResolvedPlaylist, String> {
     let ytdl_path = configured_binary(&settings)?;
     let proxy_url = crate::network::proxy::current_proxy_key(app)?;
     let output = run_extraction(
@@ -342,12 +359,43 @@ pub(crate) async fn try_resolve(
         debug!("Skipping extraction reason=direct_stream origin={}", safe_origin(raw_url));
         return Ok(None);
     }
-    log_resolution("media", raw_url, generation, extract_media(app, raw_url), |media| media.streams.len())
+    let settings = settings::resolve(app);
+    let resolver = page_resolver(app, &settings, raw_url).await.map_err(|e| format_failure_message(&e))?;
+    let backend = match &resolver {
+        PageResolver::Direct => return Ok(None),
+        PageResolver::Remote(_) => "yt-resolver",
+        PageResolver::Local => "local-yt-dlp",
+    };
+    let resolve = async {
+        match resolver {
+            PageResolver::Remote(server) => resolver::resolve_media(server, raw_url, &settings.format).await,
+            _ => extract_media(app, raw_url, settings).await,
+        }
+    };
+    log_resolution("media", backend, raw_url, generation, resolve, |media| media.streams.len())
         .await.map(Some).map_err(|detail| format_failure_message(&detail))
 }
 
-async fn extract_media(app: &AppHandle, raw_url: &str) -> Result<ResolvedMedia, String> {
-    let settings = settings::resolve(app);
+enum PageResolver { Direct, Local, Remote(resolver::Server) }
+
+// Direct leaves the original URL with the native reader, including extensionless LAN media.
+// An actual webpage must report the resolver error instead of sending HTML to the player.
+async fn page_resolver(
+    app: &AppHandle, settings: &YtdlpSettings, url: &str,
+) -> Result<PageResolver, String> {
+    let required = crate::playback_source::requires_extraction(url);
+    match resolver::active(app, settings.binary.path.is_some()) {
+        Err(e) if !required && e == "resolver:disabled" => Ok(PageResolver::Direct),
+        Err(e) => Err(e),
+        Ok(Some(_)) if !resolver::public_page(url).await => {
+            if required { Err("resolver:target_forbidden".into()) } else { Ok(PageResolver::Direct) }
+        }
+        Ok(Some(server)) => Ok(PageResolver::Remote(server)),
+        Ok(None) => Ok(PageResolver::Local),
+    }
+}
+
+async fn extract_media(app: &AppHandle, raw_url: &str, settings: YtdlpSettings) -> Result<ResolvedMedia, String> {
     let ytdl_path = configured_binary(&settings)?;
     let proxy_url = crate::network::proxy::current_proxy_key(app)?;
     let context = CastResolutionContext::new(&settings, proxy_url.clone());
@@ -369,6 +417,7 @@ async fn extract_media(app: &AppHandle, raw_url: &str) -> Result<ResolvedMedia, 
         return Err("yt-dlp did not return a playable URL".to_string());
     }
     Ok(ResolvedMedia {
+        retry: None,
         streams,
         title: extract_media_title(&value),
         is_live_playback: is_live_media(&value),
@@ -430,9 +479,12 @@ pub(crate) enum ResolvedCastStreams {
     Single {
         url: String,
         headers: Vec<(String, String)>,
+        available_at: Option<i64>,
+        public_only: bool,
     },
     VideoAudio {
         duration: CastDuration,
+        public_only: bool,
         video_url: String,
         audio_url: String,
         audio_fallbacks: Vec<AudioFallback>,
@@ -485,16 +537,21 @@ pub(crate) async fn resolve_for_cast(
     }
 
     let settings = settings::resolve(app);
+    match page_resolver(app, &settings, raw_url).await? {
+        PageResolver::Direct => return Ok(None),
+        PageResolver::Remote(server) => return resolver::resolve_cast(server, raw_url, &settings.format).await.map(Some),
+        PageResolver::Local => {}
+    }
     let proxy_url = crate::network::proxy::current_proxy_key(app)?;
     let context = CastResolutionContext::new(&settings, proxy_url.clone());
     if let Some(streams) = cached_cast_resolution(raw_url, &context) {
-        info!("reusing cast descriptor produced during playback resolution");
+        info!("Reusing cast descriptor backend=local-yt-dlp cache=client");
         log_cast_stream_selection(&streams);
         return Ok(Some(streams));
     }
 
     let ytdl_path = configured_binary(&settings)?;
-    info!("Resolving cast streams origin={}", safe_origin(raw_url));
+    info!("Resolving cast streams backend=local-yt-dlp origin={}", safe_origin(raw_url));
     let format_selector = settings.format.cast_selector();
     let output = run_extraction(
         ytdl_path, proxy_url, settings.cookies.browser.clone(), Some(format_selector), raw_url.to_string(),
@@ -550,6 +607,8 @@ fn select_cast_streams(raw_url: &str, value: &Value, format: &YtdlpFormatSetting
         return Some(ResolvedCastStreams::Single {
             url: candidate.url,
             headers: candidate.headers,
+            available_at: candidate.available_at,
+            public_only: false,
         });
     }
 
@@ -569,6 +628,7 @@ fn select_cast_streams(raw_url: &str, value: &Value, format: &YtdlpFormatSetting
             log_selected_format("cast audio stream", audio);
             return Some(ResolvedCastStreams::VideoAudio {
                 duration: cast_duration(value),
+                public_only: false,
                 video_url: video_url.to_string(),
                 audio_url: audio_url.to_string(),
                 audio_fallbacks: bilibili_audio::fallbacks(raw_url, value, audio),
@@ -605,6 +665,8 @@ fn select_cast_streams(raw_url: &str, value: &Value, format: &YtdlpFormatSetting
             return Some(ResolvedCastStreams::Single {
                 url: url.to_string(),
                 headers: top_headers,
+                available_at: value.get("available_at").and_then(Value::as_i64),
+                public_only: false,
             });
         }
     }
@@ -1173,14 +1235,21 @@ fn cached_cast_resolution(raw_url: &str, context: &CastResolutionContext) -> Opt
     Some(result.streams.clone())
 }
 
-fn is_likely_direct_stream_url(raw: &str) -> bool {
+pub(crate) fn is_likely_direct_stream_url(raw: &str) -> bool {
     let Ok(url) = Url::parse(raw) else {
         return false;
     };
     let path = url.path().to_ascii_lowercase();
-    DIRECT_STREAM_EXTENSIONS
-        .iter()
-        .any(|extension| path.ends_with(&format!(".{extension}")))
+    if path.rsplit_once('.').is_some_and(|(_, ext)| {
+        DIRECT_STREAM_EXTENSIONS.contains(&ext) || crate::media_extensions::contains_extension(ext)
+    }) {
+        return true;
+    }
+    let host = url.host_str().unwrap_or_default().trim_end_matches('.');
+    host.ends_with(".googlevideo.com") || host.ends_with(".bilivideo.com")
+        || host.ends_with(".bilivideo.cn") || path.ends_with("/videoplayback")
+        || url.query_pairs().any(|(k, _)| matches!(k.to_ascii_lowercase().as_str(),
+            "x-amz-signature" | "x-goog-signature" | "access_token" | "auth_key" | "signature"))
 }
 
 fn is_cookie_permission_error(stderr: &[u8]) -> bool {
@@ -1237,7 +1306,8 @@ mod tests {
             let url = "https://user:private@video.test/watch?id=private";
             let settings = YtdlpSettings::new(None, None, YtdlpFormatSettings::default());
             let log = |kind, generation, result: Result<usize, String>| {
-                super::log_resolution(kind, url, generation, std::future::ready(result), |count| *count)
+                let backend = if generation == Some(3) { "yt-resolver" } else { "local-yt-dlp" };
+                super::log_resolution(kind, backend, url, generation, std::future::ready(result), |count| *count)
                     .now_or_never().unwrap()
             };
             assert!(log("media", Some(1), configured_binary(&settings).map(|_| 1)).is_err());
@@ -1259,7 +1329,8 @@ mod tests {
         assert!(log.contains("reason=start_failed"));
         assert!(log.contains("reason=unsupported_url") && !log.contains("fallback="));
         assert!(log.contains("Resolved media generation=3 elapsed_ms="));
-        assert!(log.contains("streams=2"));
+        assert!(log.contains("reason=start_failed backend=local-yt-dlp"));
+        assert!(log.contains("streams=2 backend=yt-resolver"));
         assert!(!log.contains("private") && !log.contains("/watch"));
     }
 
@@ -1558,6 +1629,7 @@ mod tests {
         assert!(matches!(
             streams,
             ResolvedCastStreams::VideoAudio {
+                public_only: false,
                 video_url,
                 audio_url,
                 video_available_at,
@@ -1584,7 +1656,7 @@ mod tests {
         }).expect("cast streams");
         assert!(matches!(
             streams,
-            ResolvedCastStreams::Single { url, headers }
+            ResolvedCastStreams::Single { url, headers, .. }
                 if url == "https://cdn.example.com/live/main.m3u8"
                     && headers.iter().any(|(name, value)| name == "User-Agent" && value == "test-agent")
         ));
@@ -1597,6 +1669,7 @@ mod tests {
             raw_url,
             &cache_context(YtdlpFormatSettings::default()),
             ResolvedCastStreams::Single {
+                available_at: None, public_only: false,
                 url: "https://cdn.example.com/stream".to_string(),
                 headers: vec![("User-Agent".to_string(), "test".to_string())],
             },
@@ -1618,6 +1691,7 @@ mod tests {
             raw_url,
             &cache_context(settings.clone()),
             ResolvedCastStreams::Single {
+                available_at: None, public_only: false,
                 url: "https://example.com/h264".to_string(),
                 headers: Vec::new(),
             },
@@ -1642,7 +1716,7 @@ mod tests {
         let original = CastResolutionContext::new(&YtdlpSettings::new(
             Some("yt-dlp-original".to_string()), Some("firefox".to_string()), YtdlpFormatSettings::default(),
         ), Some("http://proxy-a.invalid:8080".to_string()));
-        let descriptor = |url: &str| ResolvedCastStreams::Single { url: url.to_string(), headers: Vec::new() };
+        let descriptor = |url: &str| ResolvedCastStreams::Single { url: url.to_string(), headers: Vec::new(), available_at: None, public_only: false };
         cache_cast_resolution(raw_url, &original, descriptor("https://media.invalid/original"));
         let changed_binary = CastResolutionContext { binary_path: Some("yt-dlp-updated".to_string()), ..original.clone() };
         let removed_binary = CastResolutionContext { binary_path: None, ..original.clone() };
