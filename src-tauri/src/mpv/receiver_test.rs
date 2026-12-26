@@ -84,8 +84,11 @@ async fn cast_receiver_plays_mp4_audio_hls_and_http_flv_through_scoped_relay() {
     generate(&["-i", "clip.mp4", "-vn", "-codec:a", "copy", "audio.m4a"]);
     generate(&["-i", "clip.mp4", "-codec", "copy", "-hls_time", "2", "-hls_list_size", "0", "playlist.m3u8"]);
     generate(&["-i", "clip.mp4", "-codec", "copy", "-flvflags", "no_duration_filesize", "live.flv"]);
-    for name in ["clip.mp4", "audio.m4a", "playlist.m3u8", "live.flv"] {
-        let (url, _relay) = crate::cast_receiver::fixture_relay(directory.path().to_owned(), name);
+    for (name, interrupt_at) in [
+        ("clip.mp4", None), ("clip.mp4", Some(4096)), ("audio.m4a", None),
+        ("playlist.m3u8", None), ("live.flv", None),
+    ] {
+        let (url, _relay) = crate::cast_receiver::fixture_relay(directory.path().to_owned(), name, interrupt_at);
         let player = Headless::new();
         let options = crate::cast_receiver::load_options(&url).join(",");
         player.command(&["loadfile", &url, "replace", "0", &options]);
@@ -107,7 +110,7 @@ async fn cast_receiver_plays_mp4_audio_hls_and_http_flv_through_scoped_relay() {
         let position = time();
         player.command(&["set", "pause", "no"]);
         player.wait(|| time() > position + 0.1);
-        eprintln!("{name} decoded and resumed at {position:.2}s");
+        eprintln!("{name} interrupt_at={interrupt_at:?} decoded and resumed at {position:.2}s");
         player.command(&["stop"]);
         assert_eq!(player.property("idle-active"), "yes");
     }

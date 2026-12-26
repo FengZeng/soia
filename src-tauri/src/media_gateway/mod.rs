@@ -42,7 +42,7 @@ pub(crate) use loopback::{
 };
 pub(crate) use metrics::{new_download_speed_meter, DownloadSpeedMeter, DownloadSpeedMeterHandle};
 pub(crate) use playback::*;
-pub(crate) use range::set_parallel_range_enabled;
+pub(crate) use range::{is_identity_content_encoding, parse_content_range, set_parallel_range_enabled, strong_etag};
 
 pub(crate) type ProxyHeaders = Vec<(String, String)>;
 

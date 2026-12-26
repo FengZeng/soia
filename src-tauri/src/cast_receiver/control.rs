@@ -137,8 +137,11 @@ pub(super) async fn maintain(app: &AppHandle) {
     } else if let Some(session) = receiver.session.as_mut().filter(|s| s.active()) {
         if snapshot.playback_key.as_deref() != Some(&session.key) {
             receiver.retire_session();
-        } else if session.stalled(snapshot.is_buffering) {
-            log::warn!("DLNA receiver stopped after media read failure or timeout");
+        } else if let Some(reason) = session.stall_reason(snapshot.is_buffering) {
+            log::warn!("DLNA receiver stopped reason={reason} generation={} playing={} buffering={} speed={:.2} position_s={:.3} duration_s={:.3} buffered_to_s={:.3} ahead_s={:.3}",
+                session.generation, snapshot.is_playing, snapshot.is_buffering, snapshot.speed,
+                snapshot.position, snapshot.duration, snapshot.buffered_position,
+                (snapshot.buffered_position - snapshot.position).max(0.0));
             session.finish(4, snapshot.duration);
             let _ = player.command(Command::Stop);
         }

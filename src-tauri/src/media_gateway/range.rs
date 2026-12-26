@@ -128,6 +128,10 @@ impl RangeVersion {
     }
 }
 
+pub(crate) fn strong_etag(headers: &HeaderMap) -> Option<&HeaderValue> {
+    RangeVersion::response_etag(headers).ok()
+}
+
 fn update_parallel_range(state: &AtomicU8, enabled: bool) -> bool {
     let value = u8::from(enabled);
     state.swap(value, Ordering::AcqRel) != value
@@ -202,7 +206,7 @@ pub(super) fn parse_single_byte_range(value: &str, total_size: u64) -> Option<(u
     Some((range_start, range_end))
 }
 
-pub(super) fn parse_content_range(value: &str) -> Option<(u64, u64, u64)> {
+pub(crate) fn parse_content_range(value: &str) -> Option<(u64, u64, u64)> {
     let value = value.trim();
     let range = value.strip_prefix("bytes ")?;
     let (range, total) = range.split_once('/')?;
@@ -310,7 +314,7 @@ pub(super) fn validate_range_response(
     }
     Ok(())
 }
-pub(super) fn is_identity_content_encoding(headers: &HeaderMap) -> bool {
+pub(crate) fn is_identity_content_encoding(headers: &HeaderMap) -> bool {
     headers.get(CONTENT_ENCODING).is_none_or(|value| {
         value.as_bytes().eq_ignore_ascii_case(b"identity")
     })

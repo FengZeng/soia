@@ -134,12 +134,27 @@ impl Session {
         !self.active() && self.since.elapsed() >= limit
     }
 
-    pub fn stalled(&mut self, buffering: bool) -> bool {
-        if !self.active() { return false; }
-        if self.relay.as_ref().is_some_and(|r| r.failed.load(Ordering::Relaxed)) { return true; }
-        if !self.ready { return self.since.elapsed() >= STALL_LIMIT; }
-        if !buffering { self.buffering_since = None; return false; }
-        self.buffering_since.get_or_insert_with(Instant::now).elapsed() >= STALL_LIMIT
+    pub fn stall_reason(&mut self, buffering: bool) -> Option<String> {
+        let relay = self.relay.as_ref()?;
+        if let Some(id) = relay.failed_request() {
+            return Some(format!("relay_failure request_id={id}"));
+        }
+        if !self.ready {
+            let elapsed = self.since.elapsed();
+            return (elapsed >= STALL_LIMIT).then(|| format!("load_timeout loading_ms={}", elapsed.as_millis()));
+        }
+        if !buffering {
+            if let Some(start) = self.buffering_since.take() {
+                log::debug!("DLNA receiver buffering ended generation={} elapsed_ms={}", self.generation, start.elapsed().as_millis());
+            }
+            return None;
+        }
+        let since = self.buffering_since.get_or_insert_with(|| {
+            log::debug!("DLNA receiver buffering started generation={}", self.generation);
+            Instant::now()
+        });
+        let elapsed = since.elapsed();
+        (elapsed >= STALL_LIMIT).then(|| format!("buffer_timeout buffering_ms={}", elapsed.as_millis()))
     }
 
     pub fn finish(&mut self, reason: i32, duration: f64) {
@@ -149,7 +164,7 @@ impl Session {
             self.media.duration = Some(duration);
         }
         self.result = Some(match reason {
-            0 if !self.ready || self.live() || self.relay.as_ref().is_some_and(|r| r.failed.load(Ordering::Relaxed)) => End::Error,
+            0 if !self.ready || self.live() || self.relay.as_ref().and_then(Relay::failed_request).is_some() => End::Error,
             0 => End::Natural,
             4 => End::Error,
             _ => End::Stopped,

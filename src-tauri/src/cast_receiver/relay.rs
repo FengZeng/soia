@@ -1,5 +1,11 @@
 //! A playback-scoped loopback origin. mpv never receives the controller's URL.
 //! Redirects and HLS child resources go through the same DNS and address policy.
+mod diagnostics;
+mod resume;
+#[cfg(test)]
+mod regression;
+
+use diagnostics::{RelayState, Transfer};
 use super::soap::Fault;
 use axum::body::Body;
 use axum::http::{header, HeaderMap, Method, Response, StatusCode};
@@ -14,7 +20,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
 use std::time::Duration;
 use tokio::net::TcpListener;
-use tokio::time::timeout;
+use tokio::time::{timeout, timeout_at, Instant};
 use url::{Host, Url};
 use uuid::Uuid;
 
@@ -60,19 +66,25 @@ pub(super) async fn validate(url: &Url) -> Result<(), Fault> {
         .and_then(Result::ok).map(|_| ()).ok_or(716)
 }
 
-type Fetch = Arc<dyn Fn(Url, HeaderMap) -> futures_util::future::BoxFuture<'static, Result<reqwest::Response, ()>> + Send + Sync>;
+type Fetch = Arc<dyn Fn(Url, HeaderMap, usize) -> futures_util::future::BoxFuture<'static, Result<reqwest::Response, ()>> + Send + Sync>;
 
-async fn fetch(mut url: Url, headers: HeaderMap) -> Result<reqwest::Response, ()> {
+async fn fetch(mut url: Url, mut headers: HeaderMap, id: usize) -> Result<reqwest::Response, ()> {
     for _ in 0..=4 {
         // Pin this request to the checked addresses. Do not trust a second DNS
         // resolution, proxy settings, browser credentials or ambient cookies.
-        let addrs = addresses(&url).await?;
+        let addrs = addresses(&url).await.inspect_err(|_| {
+            log::debug!("DLNA relay address validation failed id={id}");
+        })?;
         let client = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
             .resolve_to_addrs(url.host_str().ok_or(())?, &addrs)
             .connect_timeout(Duration::from_secs(5)).read_timeout(TIMEOUT)
             .build().map_err(|_| ())?;
-        let response = client.get(url.clone()).headers(headers.clone()).send().await.map_err(|_| ())?;
+        let response = client.get(url.clone()).headers(headers.clone()).send().await.map_err(|error| {
+            log::debug!("DLNA relay send failed id={id} kind={}", diagnostics::error_kind(&error));
+        })?;
         if !response.status().is_redirection() { return Ok(response); }
+        // A validator belongs to the resource that supplied it.
+        headers.remove(header::IF_RANGE);
         let target = response.headers().get(header::LOCATION).ok_or(())?.to_str().map_err(|_| ())?;
         url = parse_uri(url.join(target).map_err(|_| ())?.as_str()).map_err(|_| ())?;
     }
@@ -105,7 +117,7 @@ struct Origin {
     base: String,
     resources: Mutex<Resources>,
     live: Arc<AtomicBool>,
-    failed: Arc<AtomicBool>,
+    stats: RelayState,
     fetch: Fetch,
 }
 
@@ -182,7 +194,7 @@ impl Origin {
         Ok(result)
     }
 
-    async fn serve(&self, method: Method, path: &str, incoming: HeaderMap) -> Result<Response<Body>, ()> {
+    async fn serve(&self, method: Method, path: &str, incoming: HeaderMap, transfer: &mut Transfer) -> Result<Response<Body>, ()> {
         if method != Method::GET && method != Method::HEAD { return Err(()); }
         let (url, depth) = self.resources.lock().map_err(|_| ())?.targets.get(path).cloned().ok_or(())?;
         let mut headers = HeaderMap::new();
@@ -193,32 +205,69 @@ impl Origin {
             from_start = range.starts_with("bytes=0-");
             headers.insert(header::RANGE, range.parse().map_err(|_| ())?);
         }
-        let mut response = (self.fetch)(url, headers).await.inspect_err(|_| {
-            log::debug!("DLNA receiver media request failed during address validation or transfer");
-        })?;
+        let media = method == Method::GET && depth == 0 && !path.ends_with(".m3u8");
+        transfer.stage = "fetch";
+        // Only single-file GETs supersede earlier requests. HLS reads several
+        // resources concurrently and HEAD is only a probe.
+        let deadline = Instant::now() + TIMEOUT;
+        let opening = timeout_at(deadline, (self.fetch)(url, headers, transfer.id));
+        let result = if media {
+            let request = transfer.pending_media();
+            let result = opening.await;
+            if !matches!(&result, Ok(Ok(response)) if response.status() == StatusCode::RANGE_NOT_SATISFIABLE) {
+                request.activate();
+            }
+            result
+        } else { opening.await };
+        let mut response = result.map_err(|_| transfer.timed_out = true)??;
+        transfer.response(&response);
+        transfer.stage = "upstream_status";
         if !response.status().is_success() {
-            log::debug!("DLNA receiver media server returned HTTP {}", response.status().as_u16());
             return Ok(response.status().into_response());
         }
         let mime = response.headers().get(header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok()).unwrap_or("").to_ascii_lowercase();
-        let mut prefix = Vec::new();
-        while prefix.len() < 16 {
-            let Some(chunk) = response.chunk().await.map_err(|_| ())? else { break; };
-            prefix.extend_from_slice(&chunk);
+        // Snapshot the original response before a short prefix can trigger a
+        // reconnect. The downstream range must never shrink on a retry.
+        let status = response.status();
+        let mut output = Response::builder().status(status);
+        for key in [header::ACCEPT_RANGES, header::CONTENT_RANGE, header::CONTENT_LENGTH] {
+            if let Some(value) = response.headers().get(&key) { output = output.header(key, value); }
         }
-        if path.ends_with(".m3u8") {
-            while let Some(chunk) = response.chunk().await.map_err(|_| ())? {
-                if prefix.len() + chunk.len() > MAX_PLAYLIST { return Err(()); }
+        let mut resume = if media {
+            resume::Resume::new(&response, &self.fetch)
+        } else { None };
+        transfer.resumable = resume.is_some();
+        // Each resumable read has its own reqwest read timeout. A total
+        // deadline here would cancel recovery before the first retry.
+        let resumable = resume.is_some();
+        let mut prefix = Vec::new();
+        let read_prefix = async {
+            transfer.stage = "prefix";
+            while prefix.len() < 16 {
+                let Some(chunk) = resume::read(&mut response, transfer, &mut resume).await? else { break; };
                 prefix.extend_from_slice(&chunk);
             }
+            if path.ends_with(".m3u8") {
+                transfer.stage = "playlist";
+                while let Some(chunk) = transfer.read(&mut response, 0).await? {
+                    if prefix.len() + chunk.len() > MAX_PLAYLIST { return Err(()); }
+                    prefix.extend_from_slice(&chunk);
+                }
+            }
+            Ok(())
+        };
+        if resumable { read_prefix.await?; }
+        else { timeout_at(deadline, read_prefix).await.map_err(|_| transfer.timed_out = true)??; }
+        if path.ends_with(".m3u8") {
             let body = self.playlist(response.url(), &prefix, depth)?;
             return Ok(([(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")], body).into_response());
         }
+        transfer.stage = "media_header";
         if mime.contains("mpegurl") || prefix.starts_with(b"#EXTM3U") || prefix.starts_with(b"\xef\xbb\xbf#EXTM3U") {
             return Err(());
         }
-        if depth == 0 && (from_start || response.status() == StatusCode::OK) {
+        if depth == 0 && (from_start || status == StatusCode::OK) {
             if flv_header(&prefix) {
                 // HTTP-FLV live servers ignore the initial bytes=0- request and
                 // stream without a final size. Keep range-capable recordings seekable.
@@ -241,18 +290,15 @@ impl Origin {
                 return Err(());
             }
         }
-        let mut output = Response::builder().status(response.status());
-        for key in [header::ACCEPT_RANGES, header::CONTENT_RANGE, header::CONTENT_LENGTH] {
-            if let Some(value) = response.headers().get(&key) { output = output.header(key, value); }
-        }
-        let failed = self.failed.clone();
+        transfer.stage = "body";
+        let state = (response, transfer.clone(), resume);
         let chunks = stream::once(async move { Ok::<_, std::io::Error>(prefix) })
-            .chain(stream::try_unfold((response, failed), |(mut response, failed)| async move {
-                let bytes = response.chunk().await.map_err(|_| {
-                    failed.store(true, Ordering::Relaxed);
+            .chain(stream::try_unfold(state, |(mut response, mut transfer, mut resume)| async move {
+                let bytes = resume::read(&mut response, &mut transfer, &mut resume).await.map_err(|_| {
+                    transfer.mark_failed();
                     std::io::Error::other("media read failed")
                 })?;
-                Ok(bytes.map(|data| (data.to_vec(), (response, failed))))
+                Ok(bytes.map(|data| (data.to_vec(), (response, transfer, resume))))
             }));
         output.body(Body::from_stream(chunks)).map_err(|_| ())
     }
@@ -261,13 +307,17 @@ impl Origin {
 pub(super) struct Relay {
     pub url: String,
     pub live: Arc<AtomicBool>,
-    pub failed: Arc<AtomicBool>,
+    stats: RelayState,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl Relay {
+    pub fn failed_request(&self) -> Option<usize> {
+        self.stats.failed_request()
+    }
+
     pub fn start(url: Url, hls: bool) -> Result<Self, Fault> {
-        Self::with_fetch(url, hls, Arc::new(|url, headers| Box::pin(fetch(url, headers)))).map_err(|_| 501)
+        Self::with_fetch(url, hls, Arc::new(|url, headers, id| Box::pin(fetch(url, headers, id)))).map_err(|_| 501)
     }
 
     fn with_fetch(url: Url, hls: bool, fetch: Fetch) -> Result<Self, ()> {
@@ -275,9 +325,10 @@ impl Relay {
         socket.set_nonblocking(true).map_err(|_| ())?;
         let listener = TcpListener::from_std(socket).map_err(|_| ())?;
         let live = Arc::new(AtomicBool::new(false));
-        let failed = Arc::new(AtomicBool::new(false));
+        let stats = RelayState::default();
         let origin = Origin {
-            failed: failed.clone(), base: format!("http://{}", listener.local_addr().map_err(|_| ())?),
+            stats: stats.clone(),
+            base: format!("http://{}", listener.local_addr().map_err(|_| ())?),
             resources: Mutex::default(), live: live.clone(), fetch,
         };
         let url = origin.register(url, 0, if hls { "m3u8" } else { "media" })?;
@@ -290,11 +341,13 @@ impl Relay {
                         let Ok((stream, _)) = incoming else { break; };
                         let handler = service_fn(move |req: hyper::Request<hyper::body::Incoming>| async move {
                             let (parts, _) = req.into_parts();
-                            let result = timeout(TIMEOUT, origin.serve(parts.method, parts.uri.path(), parts.headers)).await;
-                            let response = result.ok().and_then(Result::ok)
-                                .unwrap_or_else(|| StatusCode::BAD_GATEWAY.into_response());
-                            if !response.status().is_success() && response.status() != StatusCode::RANGE_NOT_SATISFIABLE {
-                                origin.failed.store(true, Ordering::Relaxed);
+                            let mut transfer = Transfer::new(&parts.headers, &origin.stats);
+                            let response = origin.serve(parts.method, parts.uri.path(), parts.headers, &mut transfer).await
+                                .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response());
+                            if !response.status().is_success() && response.status() != StatusCode::RANGE_NOT_SATISFIABLE
+                                && transfer.mark_failed() {
+                                log::warn!("DLNA relay request failed id={} stage={} response_status={} serve_timeout={} timeout_ms={}",
+                                    transfer.id, transfer.stage, response.status().as_u16(), transfer.timed_out, TIMEOUT.as_millis());
                             }
                             Ok::<_, Infallible>(response)
                         });
@@ -305,18 +358,23 @@ impl Relay {
                 }
             }
         });
-        Ok(Self { url, live, failed, task })
+        Ok(Self { url, live, stats, task })
     }
 }
 
 impl Drop for Relay {
-    fn drop(&mut self) { self.task.abort(); }
+    fn drop(&mut self) {
+        self.task.abort();
+        log::info!("DLNA receiver session summary {}", self.stats);
+    }
 }
 
 #[cfg(test)]
-pub(crate) fn fixture_relay(directory: std::path::PathBuf, name: &str) -> (String, impl Drop) {
+pub(crate) fn fixture_relay(directory: std::path::PathBuf, name: &str, interrupt_at: Option<usize>) -> (String, impl Drop) {
     use reqwest::ResponseBuilderExt;
-    let fetch: Fetch = Arc::new(move |url, headers| {
+    let interrupted = AtomicBool::new(false);
+    let fetch: Fetch = Arc::new(move |url, headers, _| {
+        let interrupt_at = interrupt_at.filter(|_| !interrupted.swap(true, Ordering::Relaxed));
         let path = directory.join(url.path_segments().unwrap().next_back().unwrap());
         Box::pin(async move {
             let bytes = std::fs::read(path).map_err(|_| ())?;
@@ -332,8 +390,10 @@ pub(crate) fn fixture_relay(directory: std::path::PathBuf, name: &str) -> (Strin
                 if pos >= len { return Err(()); }
                 builder = builder.status(206).header(header::CONTENT_RANGE, format!("bytes {pos}-{}/{len}", len - 1));
             }
-            let body = bytes[start.unwrap_or(0)..].to_vec();
-            Ok(builder.header(header::CONTENT_LENGTH, body.len()).body(body).unwrap().into())
+            let start = start.unwrap_or(0);
+            // Advertise the entire range but drop the initial response mid-file.
+            let end = if start == 0 { interrupt_at.unwrap_or(len) } else { len };
+            Ok(builder.header(header::CONTENT_LENGTH, len - start).body(bytes[start..end].to_vec()).unwrap().into())
         })
     });
     let url = Url::parse(&format!("https://media.example/{name}")).unwrap();
@@ -382,7 +442,7 @@ mod tests {
             bytes.extend_from_slice(b"test-media-data");
             if !valid { bytes[0] = 0; }
             let body = bytes.clone();
-            let fetch: Fetch = Arc::new(move |url, _| {
+            let fetch: Fetch = Arc::new(move |url, _, _| {
                 let mut builder = Response::builder().url(url);
                 if bounded {
                     builder = builder.header(header::CONTENT_LENGTH, body.len());
@@ -409,7 +469,7 @@ mod tests {
     fn rewrites_hls_children_without_disclosing_or_following_their_urls() {
         let origin = Origin {
             base: "http://127.0.0.1:1111".into(), resources: Mutex::default(),
-            live: Arc::default(), failed: Arc::default(), fetch: Arc::new(|_, _| panic!("no network needed")),
+            live: Arc::default(), stats: RelayState::default(), fetch: Arc::new(|_, _, _| panic!("no network needed")),
         };
         let parent = Url::parse("https://media.example/stream/index.m3u8").unwrap();
         let master = b"#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,URI=\"audio.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=400000\nv.m3u8?secret=1\n";
