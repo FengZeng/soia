@@ -785,6 +785,15 @@
     flex: 0 0 auto;
 }
 
+.panel__receiver-header {
+    cursor: pointer;
+    overflow-wrap: anywhere;
+}
+
+.panel__receiver-header .panel__toggle-input:disabled + .panel__toggle-track {
+    opacity: 0.55;
+}
+
 .panel__remote-toolbar {
     display: flex;
     align-items: center;
@@ -1089,6 +1098,11 @@
 }
 
 @media (max-width: 720px) {
+    .panel__receiver-header {
+        padding: 14px 12px;
+        gap: 12px;
+    }
+
     .panel__remote-header,
     .panel__remote-toolbar {
         align-items: flex-start;

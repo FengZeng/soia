@@ -4409,6 +4409,8 @@ dependencies = [
  "env_logger",
  "flate2",
  "futures-util",
+ "gio",
+ "hyper",
  "hyper-util",
  "if-addrs",
  "jni",

@@ -4,6 +4,8 @@ use soia_protocol::{CastDeviceDto, CastErrorDto, CastPhaseDto, CastSnapshotDto};
 use std::sync::Arc;
 
 pub(super) struct ActiveCastSession {
+    // Keep the local renderer offline through remote cleanup, including device changes.
+    pub(super) _outbound: Option<crate::cast_receiver::Outbound>,
     pub(super) session_id: String,
     pub(super) device: CastDeviceDto,
     pub(super) adapter: Arc<dyn CastProtocolAdapter>,

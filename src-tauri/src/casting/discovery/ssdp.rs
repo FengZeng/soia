@@ -94,7 +94,7 @@ fn build_m_search_request(search_target: &str) -> String {
     .join("\r\n")
 }
 
-fn parse_response(packet: &str, source: SocketAddr) -> Option<SsdpResponse> {
+pub(crate) fn parse_response(packet: &str, source: SocketAddr) -> Option<SsdpResponse> {
     let mut lines = packet.lines();
     let status_line = lines.next()?.trim();
     if !status_line.starts_with("HTTP/") || !status_line.contains(" 200") {

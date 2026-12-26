@@ -87,6 +87,7 @@ pub(crate) fn setup(app: &mut tauri::App) -> Result<(), Box<dyn Error>> {
     install_window_event_handlers(window, initial_scale_factor);
 
     crate::platform::setup(app)?;
+    crate::cast_receiver::setup(app.handle());
     Ok(())
 }
 
@@ -121,12 +122,14 @@ fn build_app_state(
     audio_settings: crate::audio_output::AudioSettings,
 ) -> AppState {
     let mpv_player = Arc::new(Mutex::new(mpv_player_handle));
+    let cast_receiver = crate::cast_receiver::Receiver::default();
     AppState {
         playback_service: crate::core::playback_service::PlaybackService::new(mpv_player.clone()),
         casting_service: crate::casting::CastingService::new(vec![
             Arc::new(crate::casting::DlnaRendererAdapter::new()),
             Arc::new(crate::casting::ChromecastAdapter::new()),
-        ]),
+        ]).with_local_receiver(cast_receiver.clone()),
+        cast_receiver,
         playback_load_coordinator: crate::core::playback_loading::PlaybackLoadCoordinator::new(),
         direct_smb_sources: crate::playback_source::direct_smb::DirectSmbSources::default(),
         track_selection: crate::core::track_selection::TrackSelectionRuntime::default(),
@@ -261,6 +264,10 @@ fn install_window_event_handlers(window: tauri::WebviewWindow, initial_scale_fac
 
     window.on_window_event(move |event| {
         let state: tauri::State<AppState> = window_clone.state();
+        #[cfg(desktop)]
+        if matches!(event, tauri::WindowEvent::Focused(_) | tauri::WindowEvent::Resized(_)) {
+            state.cast_receiver.refresh();
+        }
         match event {
             tauri::WindowEvent::Resized(size) => {
                 if should_skip_resize_for_native_pip(&window_clone) {
@@ -304,6 +311,7 @@ fn install_window_event_handlers(window: tauri::WebviewWindow, initial_scale_fac
                 );
             }
             tauri::WindowEvent::CloseRequested { .. } => {
+                state.cast_receiver.shutdown();
                 if let Err(error) =
                     crate::flush_pending_play_history_entry(&window_clone.app_handle())
                 {

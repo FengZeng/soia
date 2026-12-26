@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
+import { useCastReceiverSettings } from "../composables/useCastReceiverSettings";
 import { useSettingsPanel } from "../composables/useSettingsPanel";
 import {
     useRemoteControlQrDialog,
@@ -204,6 +205,7 @@ const activeOnlineSubtitleTab = ref<(typeof onlineSubtitleTabs)[number]["id"]>(
     "opensubtitles",
 );
 
+const receiver = reactive(useCastReceiverSettings());
 const remoteControlError = ref("");
 const isLoadingRemoteControl = ref(false);
 const remoteControlStatus = ref<RemoteControlStatus | null>(null);
@@ -472,6 +474,59 @@ onBeforeUnmount(() => {
                 </div>
 
                 <p v-if="remoteControlError" class="panel__remote-error">{{ remoteControlError }}</p>
+            </div>
+        </section>
+        <section class="panel__section panel__remote-control">
+            <div class="panel__remote-shell">
+                <label class="panel__remote-header panel__receiver-header" data-window-no-drag>
+                    <span class="panel__remote-heading">
+                        <span class="panel__remote-icon" aria-hidden="true">
+                            <svg viewBox="0 0 24 24" fill="none" stroke-linejoin="round">
+                                <path d="M3 9V5a1 1 0 0 1 1-1h16a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-7" />
+                                <path d="M3 12a7 7 0 0 1 7 7M3 16a3 3 0 0 1 3 3M3 19h.01" />
+                            </svg>
+                        </span>
+                        <span class="panel__remote-heading-text">
+                            <span class="panel__remote-title">{{ tr("DLNA Receiver") }}</span>
+                            <span class="panel__remote-copy" id="receiver-description">
+                                {{ tr("Let devices on the same network discover Soia while it is in the foreground") }}
+                            </span>
+                            <span class="panel__remote-state" v-if="receiver.hint" role="status">
+                                <span
+                                    class="panel__remote-state-dot"
+                                    :class="{ 'panel__remote-state-dot--online': receiver.online }"
+                                ></span>
+                                <span>
+                                    {{ tr(receiver.hint) }}
+                                    <bdi v-if="receiver.online">{{ receiver.status?.deviceName }}</bdi>
+                                </span>
+                            </span>
+                        </span>
+                    </span>
+                    <span class="panel__toggle panel__remote-toggle">
+                        <input
+                            class="panel__toggle-input"
+                            type="checkbox"
+                            role="switch"
+                            :aria-label="tr('DLNA Receiver')"
+                            aria-describedby="receiver-description"
+                            :checked="receiver.enabled"
+                            :disabled="!receiver.status || receiver.saving"
+                            @change="receiver.setEnabled(($event.target as HTMLInputElement).checked)"
+                            @keydown.enter.prevent="receiver.setEnabled(!receiver.enabled)"
+                        />
+                        <span class="panel__toggle-track"><span class="panel__toggle-thumb"></span></span>
+                    </span>
+                </label>
+                <div v-if="receiver.error" class="panel__remote-error" role="alert">
+                    {{ tr(receiver.error) }}
+                    <button
+                        v-if="!receiver.status"
+                        class="panel__action panel__action--ghost panel__action--compact"
+                        type="button"
+                        @click="receiver.load"
+                    >{{ tr("Retry") }}</button>
+                </div>
             </div>
         </section>
         <RemoteControlQrDialog

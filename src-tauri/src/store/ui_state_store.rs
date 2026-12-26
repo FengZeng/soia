@@ -27,6 +27,12 @@ pub struct UiState {
     #[serde(default)]
     pub remote_control_enabled: Option<bool>,
     #[serde(default)]
+    pub cast_receiver_enabled: Option<bool>,
+    #[serde(default)]
+    pub cast_receiver_name: Option<String>,
+    #[serde(default)]
+    pub cast_receiver_udn: Option<String>,
+    #[serde(default)]
     pub rendering: Option<RenderingState>,
     #[serde(default)]
     pub audio: Option<crate::audio_output::AudioSettings>,
@@ -58,6 +64,9 @@ impl Default for UiState {
             network: None,
             settings: None,
             remote_control_enabled: None,
+            cast_receiver_enabled: None,
+            cast_receiver_name: None,
+            cast_receiver_udn: None,
             rendering: None,
             audio: None,
             audio_effects: None,
@@ -81,6 +90,9 @@ impl UiState {
             network: incoming.network.or(self.network),
             settings: incoming.settings.or(self.settings),
             remote_control_enabled: incoming.remote_control_enabled.or(self.remote_control_enabled),
+            cast_receiver_enabled: incoming.cast_receiver_enabled.or(self.cast_receiver_enabled),
+            cast_receiver_name: incoming.cast_receiver_name.or(self.cast_receiver_name),
+            cast_receiver_udn: incoming.cast_receiver_udn.or(self.cast_receiver_udn),
             rendering: incoming.rendering.or(self.rendering),
             audio: incoming.audio.or(self.audio),
             audio_effects: match (self.audio_effects, incoming.audio_effects) {
@@ -585,6 +597,28 @@ mod tests {
                 "createdAt": 100,
             }],
         })).unwrap()
+    }
+
+    #[test]
+    fn cast_receiver_preferences_survive_unrelated_saves_and_disk_reload() {
+        let directory = TestDirectory::new();
+        let path = directory.0.join(STATE_FILE_NAME);
+        let legacy_path = directory.0.join(LEGACY_STATE_FILE_NAME);
+        let state = UiState {
+            cast_receiver_enabled: Some(true),
+            cast_receiver_udn: Some("uuid:73a87dfd-8991-47a8-befb-af8699347a1b".into()),
+            cast_receiver_name: Some("Living room".into()),
+            ..UiState::default()
+        };
+        let disabled = state.clone().merge(UiState {
+            cast_receiver_enabled: Some(false),
+            ..UiState::default()
+        }).merge(UiState::default());
+        json_io::write_json(&path, &disabled).unwrap();
+        let reloaded = load_state_from_disk(&path, &legacy_path, &None).unwrap();
+        assert_eq!(reloaded.cast_receiver_enabled, Some(false));
+        assert_eq!(reloaded.cast_receiver_name, state.cast_receiver_name);
+        assert_eq!(reloaded.cast_receiver_udn, state.cast_receiver_udn);
     }
 
     #[test]

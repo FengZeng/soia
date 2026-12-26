@@ -160,6 +160,17 @@ export const messages: Record<string, string> = {
     "Control playback from a web browser on the same local network":
         "通过同一局域网中的浏览器控制播放",
     "Enable Remote Controller": "启用远程控制",
+    "DLNA Receiver": "投屏接收（DLNA）",
+    "Let devices on the same network discover Soia while it is in the foreground":
+        "仅在 Soia 处于前台时，允许同一局域网内的设备发现本机",
+    "Discoverable as": "正在广播",
+    "Starting DLNA discovery…": "正在启动 DLNA 广播…",
+    "Receiving paused while casting to another device": "正在向其他设备投屏，已暂停接收",
+    "Waiting for Soia to be in the foreground": "等待 Soia 回到前台",
+    "Waiting for a local network": "等待连接局域网",
+    "DLNA discovery failed. Retrying…": "DLNA 广播失败，正在重试…",
+    "Could not load the receiver setting.": "无法读取投屏接收设置。",
+    "Could not save the receiver setting. Try again.": "无法保存投屏接收设置，请重试。",
     "Available on local network": "已在局域网中可用",
     "Remote access is off": "远程访问已关闭",
     paired: "个已配对设备",

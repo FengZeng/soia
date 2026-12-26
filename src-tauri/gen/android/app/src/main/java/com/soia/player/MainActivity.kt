@@ -20,6 +20,24 @@ import kotlin.concurrent.thread
 class MainActivity : TauriActivity() {
     private var videoSurface: VideoTextureView? = null
     private lateinit var systemBars: SystemBars
+    private val receiver by lazy {
+        CastReceiverNetwork(applicationContext, ::nativeReceiverNetwork)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        receiver.resume()
+    }
+
+    override fun onPause() {
+        receiver.pause()
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        receiver.pause()
+        super.onDestroy()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         // WryActivity starts the Rust application in super.onCreate.
@@ -53,6 +71,7 @@ class MainActivity : TauriActivity() {
                     surface = Surface(texture)
                     nativeOnSurfaceCreated(surface)
                     nativeOnSurfaceChanged(width, height)
+                    if (videoSurface === video) receiver.surfaceAvailable(true)
                 }
 
                 override fun onSurfaceTextureSizeChanged(texture: SurfaceTexture, width: Int, height: Int) {
@@ -60,6 +79,7 @@ class MainActivity : TauriActivity() {
                 }
 
                 override fun onSurfaceTextureDestroyed(texture: SurfaceTexture): Boolean {
+                    if (videoSurface === video) receiver.surfaceAvailable(false)
                     setScreenAwake(false)
                     // Retain both objects until mpv has stopped using this exact Surface.
                     // Waiting for the decoder on the UI thread can block Activity teardown.
@@ -87,6 +107,11 @@ class MainActivity : TauriActivity() {
     private external fun nativeOnSurfaceCreated(surface: Surface)
     private external fun nativeOnSurfaceChanged(width: Int, height: Int)
     private external fun nativeOnSurfaceDestroyed(surface: Surface)
+    private external fun nativeReceiverNetwork(owner: Long, visible: Boolean, address: String, prefix: Int)
+
+    fun setReceiverListening(owner: Long, active: Boolean) {
+        receiver.listening(owner, active)
+    }
 
     fun setVideoState(width: Int, height: Int, rotation: Int, playing: Boolean) {
         val video = videoSurface ?: return

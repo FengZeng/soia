@@ -75,7 +75,9 @@ pub(crate) fn update_uuid_update_data(
 
 #[tauri::command]
 pub(crate) fn factory_reset(app: tauri::AppHandle) -> Result<(), String> {
-    crate::store::installation_store::factory_reset(&app)
+    let result = crate::store::installation_store::factory_reset(&app);
+    app.state::<AppState>().cast_receiver.reload(&app);
+    result
 }
 
 #[tauri::command]
@@ -94,7 +96,12 @@ pub(crate) fn load_ui_state(app: tauri::AppHandle) -> Result<UiState, String> {
 }
 
 #[tauri::command]
-pub(crate) fn save_ui_state(app: tauri::AppHandle, state: UiState) -> Result<(), String> {
+pub(crate) fn save_ui_state(app: tauri::AppHandle, mut state: UiState) -> Result<(), String> {
+    // Only receiver commands change these. An older UI snapshot may arrive
+    // after a user toggled the service or renamed the device.
+    state.cast_receiver_enabled = None;
+    state.cast_receiver_name = None;
+    state.cast_receiver_udn = None;
     crate::store::ui_state_store::save_ui_state(&app, state)
 }
 

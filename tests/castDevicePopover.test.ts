@@ -1,47 +1,11 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import test from "node:test";
 import { setImmediate as settle } from "node:timers/promises";
-import ts from "typescript";
+import { createRenderer, descendants, element, load, source } from "./vueRenderer.ts";
 import * as vue from "vue";
 import { compileScript, parse } from "vue/compiler-sfc";
 import type { CastDeviceDto } from "../src/core-client/generated/CastDeviceDto.ts";
 import type { CastSnapshotDto } from "../src/core-client/generated/CastSnapshotDto.ts";
-
-const source = (path: string) => readFileSync(new URL(`../src/${path}`, import.meta.url), "utf8");
-const load = (code: string, dependencies: Record<string, unknown>) => {
-  const { outputText } = ts.transpileModule(code, {
-    compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS },
-  });
-  const exports = {};
-  new Function("require", "exports", "window", outputText)(
-    (id: string) => dependencies[id], exports, { addEventListener() {}, removeEventListener() {}, setTimeout, clearTimeout },
-  );
-  return exports;
-};
-
-// Render the actual template without a browser or CSS transitions.
-type Element = {
-  tag: string; text: string; props: Record<string, unknown>; children: Element[]; parent?: Element;
-};
-const element = (tag: string, text = ""): Element => ({ tag, text, props: {}, children: [] });
-const createRenderer = (body: Element) => vue.createRenderer<Element, Element>({
-  querySelector: (selector) => selector === "body" ? body : null,
-  createElement: (tag) => element(tag),
-  createText: (text) => element("#text", text),
-  createComment: () => element("#comment"),
-  patchProp: (node, key, _, value) => { node.props[key] = value; },
-  setElementText: (node, text) => { node.text = text; },
-  setText: (node, text) => { node.text = text; },
-  insert: (node, parent, anchor) => {
-    node.parent = parent;
-    parent.children.splice(anchor ? parent.children.indexOf(anchor) : parent.children.length, 0, node);
-  },
-  remove: (node) => { if (node.parent) node.parent.children.splice(node.parent.children.indexOf(node), 1); },
-  parentNode: (node) => node.parent ?? null,
-  nextSibling: (node) => node.parent?.children[node.parent.children.indexOf(node) + 1] ?? null,
-});
-const descendants = (node: Element): Element[] => [node, ...node.children.flatMap(descendants)];
 
 const mountPopover = (client: object, recovery?: { error: vue.Ref<string>; pending: vue.Ref<boolean>; retry: () => void }) => {
   const settings = load(source("mock/settings.ts"), { "../constants/theme": load(source("constants/theme.ts"), {}) });

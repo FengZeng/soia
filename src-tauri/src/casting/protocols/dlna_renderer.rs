@@ -63,6 +63,14 @@ impl DlnaMediaSession {
 }
 
 impl DlnaRendererAdapter {
+    #[cfg(test)]
+    pub(crate) async fn discover_test_response(
+        client: &reqwest::Client,
+        response: ssdp::SsdpResponse,
+    ) -> Result<CastDeviceDto, String> {
+        discover_renderer(client, response).await.map(|renderer| renderer.device)
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             descriptions: Mutex::new(HashMap::new()),

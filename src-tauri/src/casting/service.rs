@@ -31,6 +31,7 @@ enum SessionCleanup {
 /// completion is checked against the Core session ID so a previous device cannot overwrite a
 /// newer selection.
 pub(crate) struct CastingService {
+    local_receiver: Option<crate::cast_receiver::Receiver>,
     adapters: Vec<Arc<dyn CastProtocolAdapter>>,
     state: Mutex<CastingState>,
     snapshot_sender: watch::Sender<CastSnapshotDto>,
@@ -46,6 +47,7 @@ impl CastingService {
     pub(crate) fn new(adapters: Vec<Arc<dyn CastProtocolAdapter>>) -> Self {
         let (snapshot_sender, _) = watch::channel(CastSnapshotDto::default());
         Self {
+            local_receiver: None,
             adapters,
             state: Mutex::new(CastingState::default()),
             snapshot_sender,
@@ -56,6 +58,11 @@ impl CastingService {
             pending_disconnects: AtomicUsize::new(0),
             disconnect_request_revision: AtomicU64::new(0),
         }
+    }
+
+    pub(crate) fn with_local_receiver(mut self, receiver: crate::cast_receiver::Receiver) -> Self {
+        self.local_receiver = Some(receiver);
+        self
     }
 
     pub(crate) fn current_snapshot(&self) -> CastSnapshotDto {
@@ -194,6 +201,9 @@ impl CastingService {
                 }
             }
         }
+        if let Some(receiver) = &self.local_receiver {
+            devices.retain(|device| device.protocol != soia_protocol::CastProtocolDto::Dlna || !receiver.is_self(&device.id));
+        }
         devices.sort_by(|left, right| {
             left.name
                 .cmp(&right.name)
@@ -323,7 +333,7 @@ impl CastingService {
 
         let adapter_session = match adapter.connect(&device).await {
             Ok(session) => session,
-            Err(error) => return Err(self.fail_session(&session_id, error)),
+            Err(error) => return Err(self.fail_session(&session_id, error).await),
         };
         if !self.install_adapter_session(&session_id, adapter_session.clone()) {
             let _ = adapter.disconnect(&adapter_session).await;
@@ -331,11 +341,7 @@ impl CastingService {
         }
         let media = match create_media(&session_id, &device) {
             Ok(media) => media,
-            Err(error) => {
-                let failure = self.fail_session(&session_id, error);
-                let _ = adapter.disconnect(&adapter_session).await;
-                return Err(failure);
-            }
+            Err(error) => return Err(self.fail_session(&session_id, error).await),
         };
         self.publish_if_current(&session_id, |state, active| {
             state.phase = CastPhaseDto::Loading;
@@ -350,9 +356,7 @@ impl CastingService {
                 let error = skipped_or_failed.err().map(CastLoadError::into_error).unwrap_or_else(|| {
                     error(CastErrorCodeDto::LoadFailed, "receiver did not start casting", Some(device_id))
                 });
-                let failure = self.fail_session(&session_id, error);
-                let _ = adapter.disconnect(&adapter_session).await;
-                return Err(failure);
+                return Err(self.fail_session(&session_id, error).await);
             }
         };
         if !self.apply_status(&session_id, status) {
@@ -380,11 +384,7 @@ impl CastingService {
         }
         let status = match adapter.command(&adapter_session, command.clone()).await {
             Ok(status) => status,
-            Err(error) => {
-                let failure = self.fail_session(&session_id, error);
-                let _ = adapter.disconnect(&adapter_session).await;
-                return Err(failure);
-            }
+            Err(error) => return Err(self.fail_session(&session_id, error).await),
         };
         if !self.apply_control_status(&session_id, status, Some(command)) {
             return Err(stale_session_error(&device_id));
@@ -571,6 +571,7 @@ impl CastingService {
     ) -> Option<ActiveCastSession> {
         let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let replaced_session = state.active.replace(ActiveCastSession {
+            _outbound: self.local_receiver.as_ref().map(|receiver| receiver.outbound()),
             session_id,
             device,
             adapter,
@@ -621,18 +622,23 @@ impl CastingService {
         })
     }
 
-    fn fail_session(&self, session_id: &str, failure: CastErrorDto) -> CastErrorDto {
-        let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if state.active.as_ref().is_some_and(|active| active.session_id == session_id) {
-            // The caller closes the adapter. A failed session must no longer
-            // advertise an active ID or accept late status replies.
-            state.active = None;
+    async fn fail_session(&self, session_id: &str, failure: CastErrorDto) -> CastErrorDto {
+        let active = {
+            let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !state.active.as_ref().is_some_and(|active| active.session_id == session_id) {
+                return failure;
+            }
+            // Reject late status replies immediately, but retain the outbound
+            // role through adapter cleanup.
+            let active = state.active.take();
             state.phase = CastPhaseDto::Error;
             state.last_error = Some(failure.clone());
             state.revision = state.revision.saturating_add(1);
             self.snapshot_sender.send_replace(state.snapshot());
-            drop(state);
-            crate::media_gateway::revoke_cast_media_session(session_id);
+            active
+        };
+        if let Some(active) = active {
+            let _ = Self::release_active_session(active, SessionCleanup::Disconnect).await;
         }
         failure
     }
@@ -918,6 +924,28 @@ mod tests {
             duration: Some(60.0),
             position: 0.0,
         }
+    }
+
+    #[tokio::test]
+    async fn cast_receiver_filters_only_own_udn_and_stays_offline_until_disconnect() {
+        let receiver = crate::cast_receiver::Receiver::test_receiver("uuid:own");
+        let adapter = Arc::new(FakeAdapter::default());
+        let (tx, rx) = oneshot::channel();
+        *adapter.deferred_discovery.lock().unwrap() = Some(rx);
+        let local = CastDeviceDto { name: "Soia".to_string(), ..device("UUID:OWN") };
+        let peer = CastDeviceDto { name: "Soia".to_string(), ..device("uuid:other") };
+        tx.send(Ok(vec![local, peer])).unwrap();
+        let service = CastingService::new(vec![adapter]).with_local_receiver(receiver.clone());
+        let found = service.discover().await.unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, "uuid:other");
+        assert!(!receiver.test_sending());
+        service.connect_and_load("uuid:other", media()).await.unwrap();
+        assert!(receiver.test_sending());
+        service.command(CastProtocolCommand::Stop).await.unwrap();
+        assert!(receiver.test_sending());
+        service.disconnect().await.unwrap();
+        assert!(!receiver.test_sending());
     }
 
     #[tokio::test]

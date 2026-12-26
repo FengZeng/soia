@@ -9,6 +9,7 @@ mod app_bootstrap;
 mod android_surface;
 mod audio_output;
 mod casting;
+mod cast_receiver;
 pub mod protocol;
 mod core;
 mod ffmpeg;
@@ -46,6 +47,7 @@ pub struct AppState {
     pub(crate) playback_state: core::state::PlaybackStatePublisher,
     pub(crate) playback_service: core::playback_service::PlaybackService,
     pub(crate) casting_service: casting::CastingService,
+    pub(crate) cast_receiver: cast_receiver::Receiver,
     pub(crate) playback_load_coordinator: core::playback_loading::PlaybackLoadCoordinator,
     pub(crate) direct_smb_sources: playback_source::direct_smb::DirectSmbSources,
     pub(crate) track_selection: core::track_selection::TrackSelectionRuntime,
@@ -486,6 +488,7 @@ fn cleanup_casting_on_exit(app_handle: &tauri::AppHandle) {
     let Some(state) = app_handle.try_state::<AppState>() else {
         return;
     };
+    state.cast_receiver.shutdown();
     if matches!(
         core::playback_service::PlaybackService::current_output_target(&state),
         core::playback_service::PlaybackOutputTarget::Cast { .. }
@@ -511,6 +514,9 @@ fn show_main_window(app_handle: &tauri::AppHandle) {
     let _ = app_handle_for_thread.run_on_main_thread(move || {
         if let Some(window) = app_handle_for_show.get_webview_window(MAIN_WINDOW_LABEL) {
             let _ = window.show();
+            if let Some(state) = app_handle_for_show.try_state::<AppState>() {
+                state.cast_receiver.refresh();
+            }
             #[cfg(target_os = "windows")]
             if let Err(error) = crate::platform::windows::paint_native_window_background(
                 &window,
@@ -640,6 +646,9 @@ pub fn run() {
             remote_control::get_remote_control_status,
             remote_control::set_remote_control_enabled,
             remote_control::disconnect_remote_control_devices,
+            cast_receiver::get_cast_receiver_status,
+            cast_receiver::set_cast_receiver_enabled,
+            cast_receiver::set_cast_receiver_name,
             commands::navigation::execute_navigation_command,
             commands::persistence::load_play_history,
             commands::persistence::save_play_history,
