@@ -2,6 +2,7 @@
 pub(crate) mod client;
 pub(crate) mod discovery;
 mod selection;
+mod track;
 mod cache;
 mod credentials;
 #[cfg(target_os = "android")]
@@ -14,6 +15,7 @@ use std::path::{Path, PathBuf};
 
 pub(super) use selection::{resolve_media, resolve_cast};
 pub(crate) use selection::Retry;
+pub(crate) use track::Track;
 pub(crate) use client::public_page;
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

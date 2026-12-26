@@ -616,6 +616,33 @@ async fn returning_to_the_original_hls_origin_cannot_recover_stripped_credential
 }
 
 #[tokio::test]
+async fn a_denied_hls_segment_marks_the_parent_resolver_track() {
+    let origin = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let upstream = format!("http://{}/master.m3u8", origin.local_addr().unwrap());
+    let track = crate::ytdlp::resolver::Track::test_audio();
+    let master = loopback_fixture_url(&upstream, HttpSourceOptions {
+        resolver_track: Some(track.clone()), ..Default::default()
+    });
+    let serve = async {
+        let (mut socket, _) = origin.accept().await.unwrap();
+        assert!(read_origin_request_raw(&mut socket).await.starts_with("GET /master.m3u8 "));
+        reply(&mut socket, "200 OK", "Content-Type: application/vnd.apple.mpegurl\r\n", "#EXTM3U\nsegment.ts\n").await;
+        let (mut socket, _) = origin.accept().await.unwrap();
+        assert!(read_origin_request_raw(&mut socket).await.starts_with("GET /segment.ts "));
+        reply(&mut socket, "410 Gone", "", "").await;
+    };
+    let playback = async {
+        let response = get_loopback_source(master.path()).await;
+        let segment = Url::parse(response_body(&response).lines().nth(1).unwrap()).unwrap();
+        assert!(!track.was_denied());
+        assert!(get_loopback_source(segment.path()).await.starts_with("HTTP/1.1 410 "));
+        assert!(track.was_denied());
+        remove_media_sources([master, segment].map(|url| url.path().trim_start_matches("/stream/").into()));
+    };
+    timeout(Duration::from_secs(5), async { tokio::join!(serve, playback) }).await.unwrap();
+}
+
+#[tokio::test]
 async fn a_scheme_change_drops_hls_auth_even_on_the_same_host_and_port() {
     let origin = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let address = origin.local_addr().unwrap();

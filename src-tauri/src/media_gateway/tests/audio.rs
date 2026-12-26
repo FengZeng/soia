@@ -17,6 +17,7 @@ pub(in crate::media_gateway) async fn origin(
         url: primary.join(track).unwrap(),
         headers: vec![("User-Agent".into(), format!("{track}-agent"))],
         available_at: None,
+        expires_at: None,
     });
     let server = tokio::spawn(async move {
         for &(track, range, status) in steps {

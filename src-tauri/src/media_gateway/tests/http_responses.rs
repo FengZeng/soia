@@ -46,15 +46,16 @@ async fn loopback_pins_the_first_playable_audio_for_concurrent_opens_and_seeks()
         ("high", "0-", 403), ("medium", "0-", 403), ("low", "0-", 206),
         ("low", "0-", 206), ("low", "1-", 206),
     ]).await;
-    let mut backend = HttpMediaSourceBackend::new(url, HttpSourceOptions {
-        headers: vec![("Cookie".into(), "only=primary".into())], ..Default::default()
+    let track = crate::ytdlp::resolver::Track::test_audio();
+    let backend = HttpMediaSourceBackend::new(url, HttpSourceOptions {
+        headers: vec![("Cookie".into(), "only=primary".into())],
+        resolver_track: Some(track.clone()), ..Default::default()
     }).with_audio_fallbacks(&tracks);
-    backend.resolver_denied = Some(Default::default());
     let (head, get) = tokio::join!(
         backend_response(&backend, "HEAD", Some("bytes=0-")),
         backend_response(&backend, "GET", Some("bytes=0-")),
     );
-    assert!(!backend.resolver_denied.as_ref().unwrap().load(std::sync::atomic::Ordering::Acquire));
+    assert!(!track.was_denied());
     assert!(head.contains("Content-Length: 2\r\n"));
     assert!(get.ends_with("\r\n\r\nlo"), "{get}");
     let seek = backend_response(&backend, "GET", Some("bytes=1-")).await;
@@ -68,10 +69,12 @@ async fn loopback_returns_403_when_every_audio_choice_is_forbidden() {
     let (url, tracks, server) = audio_origin(&[
         ("high", "", 403), ("medium", "", 403), ("low", "", 403),
     ]).await;
-    let mut backend = HttpMediaSourceBackend::new(url, Default::default()).with_audio_fallbacks(&tracks);
-    backend.resolver_denied = Some(Default::default());
+    let track = crate::ytdlp::resolver::Track::test_audio();
+    let backend = HttpMediaSourceBackend::new(url, HttpSourceOptions {
+        resolver_track: Some(track.clone()), ..Default::default()
+    }).with_audio_fallbacks(&tracks);
     assert!(backend_response(&backend, "GET", None).await.starts_with("HTTP/1.1 403 "));
-    assert!(backend.resolver_denied.as_ref().unwrap().load(std::sync::atomic::Ordering::Acquire));
+    assert!(track.was_denied());
     server.await.unwrap();
 }
 

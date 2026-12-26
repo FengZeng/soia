@@ -58,17 +58,24 @@ pub(in crate::media_gateway) async fn read_http_chunk(
     Ok(chunk)
 }
 
+enum RangeRequest { Prefetch, Resume }
+
 async fn fetch_validated_range(
     client: &Client,
     upstream: &HttpUpstream,
     range: ByteRange,
     total_size: u64,
     version: &RangeVersion,
+    request: RangeRequest,
 ) -> Result<Response, String> {
     let range_header = format!("bytes={}-{}", range.start, range.end);
     let response = send_http_request(client, upstream, Some(&range_header), Some(&version.etag))
         .await
         .map_err(HttpRequestError::message)?;
+    // A failed prefetch can still fall back to the original response or a single range.
+    if matches!(request, RangeRequest::Resume) {
+        upstream.observe_final_status(&response);
+    }
     validate_range_response(response.status(), response.headers(), range, total_size)?;
     version.validate(response.status(), response.url(), response.headers())?;
     Ok(response)
@@ -82,7 +89,7 @@ async fn fetch_range_bytes(
     version: &RangeVersion,
     download_speed_recorder: &DownloadSpeedRecorder,
 ) -> Result<Vec<u8>, String> {
-    let mut response = fetch_validated_range(client, upstream, range, total_size, version).await?;
+    let mut response = fetch_validated_range(client, upstream, range, total_size, version, RangeRequest::Prefetch).await?;
     let expected_len = range.len() as usize;
     let mut bytes = Vec::with_capacity(expected_len);
     while let Some(chunk) = read_http_chunk(&mut response, download_speed_recorder).await? {
@@ -225,7 +232,7 @@ async fn recover_http_range(
     );
     let mut response = match original_response {
         Some(response) => response,
-        None => fetch_validated_range(client, upstream, remaining, total_size, version)
+        None => fetch_validated_range(client, upstream, remaining, total_size, version, RangeRequest::Resume)
             .await
             .map_err(|error| format!("parallel range failed: {range_error}; resume failed: {error}"))?,
     };
@@ -376,17 +383,40 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_parallel_range_resumes_at_the_first_unwritten_byte() {
+        let (result, bytes, denied) = resume_after_prefetch(206, 206).await;
+        result.unwrap();
+        assert_eq!(bytes, b"abcd");
+        assert!(!denied);
+    }
+
+    #[tokio::test]
+    async fn only_a_terminal_range_denial_invalidates_resolver_media() {
+        for status in [206, 401, 403, 410, 500] {
+            let (result, bytes, denied) = resume_after_prefetch(403, status).await;
+            assert_eq!(denied, matches!(status, 401 | 403 | 410), "resume status={status}");
+            if status == 206 {
+                result.unwrap();
+                assert_eq!(bytes, b"abcd");
+            } else {
+                assert!(result.unwrap_err().contains(&format!("upstream returned {status}")));
+                assert_eq!(bytes, b"a");
+            }
+        }
+    }
+
+    async fn resume_after_prefetch(prefetch: u16, resume: u16) -> (Result<(), String>, Vec<u8>, bool) {
         let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/video", origin.local_addr().unwrap());
         let origin_task = tokio::spawn(async move {
-            for (content_range, body) in [("bytes 0-2/4", "abc"), ("bytes 1-3/4", "bcd")] {
+            for (status, content_range, body) in [(prefetch, "bytes 0-2/4", "abc"), (resume, "bytes 1-3/4", "bcd")] {
                 let (mut socket, _) = tokio::time::timeout(Duration::from_secs(2), origin.accept())
                     .await.unwrap().unwrap();
                 let request = read_origin_request(&mut socket).await;
                 assert!(request.contains("\r\nrange: bytes=1-3\r\n"));
                 assert!(request.contains("\r\nif-range: \"v1\"\r\n"));
+                let status = reqwest::StatusCode::from_u16(status).unwrap();
                 let response = format!(
-                    "HTTP/1.1 206 Partial Content\r\nContent-Range: {content_range}\r\nContent-Length: 3\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status}\r\nContent-Range: {content_range}\r\nContent-Length: 3\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n{body}",
                 );
                 socket.write_all(response.as_bytes()).await.unwrap();
             }
@@ -400,16 +430,19 @@ mod tests {
             resolved_url: Url::parse(&url).unwrap(),
             etag: HeaderValue::from_static("\"v1\""),
         };
-        let upstream = HttpUpstream::new(Url::parse(&url).unwrap(), HttpSourceOptions::default());
+        let track = crate::ytdlp::resolver::Track::test_audio();
+        let upstream = HttpUpstream::new(Url::parse(&url).unwrap(), HttpSourceOptions {
+            resolver_track: Some(track.clone()), ..Default::default()
+        });
         gateway.write_all(b"a").await.unwrap();
-        stream_parallel_ranges(
+        let result = stream_parallel_ranges(
             &http, &mut gateway, &upstream, ByteRange { start: 1, end: 3 }, 4, &version, None, &recorder,
-        ).await.unwrap();
+        ).await;
         drop(gateway);
         let mut bytes = Vec::new();
         playback.read_to_end(&mut bytes).await.unwrap();
-        assert_eq!(bytes, b"abcd");
         origin_task.await.unwrap();
+        (result, bytes, track.was_denied())
     }
 
     #[tokio::test]

@@ -13,23 +13,24 @@ use url::Url;
 
 pub(crate) fn create_loopback_media_urls(
     streams: &[crate::ytdlp::ResolvedStream],
-    denied: Option<Arc<std::sync::atomic::AtomicBool>>,
+    public_only: bool,
 ) -> Option<Vec<String>> {
-    let base = LOOPBACK_MEDIA_BASE_URL.get()?;
     let mut tracks: Vec<Arc<dyn MediaSourceBackend>> = Vec::with_capacity(streams.len());
     for stream in streams {
         let options = HttpSourceOptions {
-            headers: stream.headers.clone(), public_only: denied.is_some(),
+            headers: stream.headers.clone(), public_only, resolver_track: stream.resolver_track.clone(),
             available_at: stream.available_at, ..Default::default()
         };
-        let mut backend = HttpMediaSourceBackend::new(parse_http_url(&stream.url)?, options)
+        let backend = HttpMediaSourceBackend::new(parse_http_url(&stream.url)?, options)
             .with_audio_fallbacks(&stream.audio_fallbacks);
-        backend.resolver_denied = denied.clone();
         tracks.push(Arc::new(backend));
     }
+    let base = LOOPBACK_MEDIA_BASE_URL.get()?;
     let tokens = with_media_sources(|registry| registry.register_loopback_tracks(&tracks))?;
-    for stream in streams {
-        info!("rewrote resolved stream origin={}", safe_origin(&stream.url));
+    if !public_only {
+        for stream in streams {
+            info!("rewrote resolved stream origin={}", safe_origin(&stream.url));
+        }
     }
     Some(tokens.into_iter().map(|token| format!("{base}/stream/{token}")).collect())
 }

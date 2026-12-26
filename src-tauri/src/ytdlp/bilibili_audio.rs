@@ -102,6 +102,7 @@ pub(super) fn fallbacks(raw_url: &str, item: &Value, primary: &Value) -> Vec<Aud
             url,
             headers: headers(&page, &common, format),
             available_at: format.get("available_at").and_then(Value::as_i64),
+            expires_at: format.get("expires_at").and_then(Value::as_i64),
         });
         if alternatives.len() == 2 { break; }
     }

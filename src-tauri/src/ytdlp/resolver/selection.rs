@@ -1,11 +1,11 @@
 //! A v1 format is one track or manifest. Select a complete combination before
 //! handing it to the existing mpv and cast adapters.
-use super::{cache, client, Server};
+use super::{cache, client, track::{Attempt, Track}, Server};
 use super::super::{AudioFallback, CastDuration, ResolvedCastStreams, ResolvedMedia,
     ResolvedStream, YtdlpFormatSettings, YtdlpVideoCodec};
 use crate::playback_source::bilibili;
 use serde::Deserialize;
-use std::{cmp::Reverse, collections::HashMap, sync::{Arc, atomic::{AtomicBool, Ordering}}};
+use std::{cmp::Reverse, collections::HashMap, sync::Arc};
 use url::Url;
 
 const NONE: &str = "resolver:format_unavailable";
@@ -24,22 +24,34 @@ pub(super) struct Media {
 }
 
 #[derive(Deserialize)]
-struct Format {
+pub(super) struct Format {
     id: String,
     #[serde(rename = "type")]
-    kind: String,
+    pub(super) kind: String,
     protocol: String,
-    url: String,
+    pub(super) url: String,
     headers: HashMap<String, String>,
     video_codec: Option<String>,
     audio_codec: Option<String>,
+    #[serde(default, deserialize_with = "diagnostic_width")]
+    width: Option<u32>,
     height: Option<u32>,
     language: Option<String>,
     bitrate_kbps: Option<f64>,
     audio_bitrate_kbps: Option<f64>,
     available_at: Option<f64>,
-    expires_at: Option<i64>,
+    pub(super) expires_at: Option<i64>,
     format_id: Option<String>,
+}
+
+// Width only appears in logs. An unexpected value must not discard the whole response.
+fn diagnostic_width<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<u32>, D::Error> {
+    let value = serde_json::Value::deserialize(de)?;
+    Ok(match value {
+        serde_json::Value::Number(n) => n.as_u64().and_then(|v| v.try_into().ok()),
+        serde_json::Value::String(s) => s.parse().ok(),
+        _ => None,
+    })
 }
 
 impl Format {
@@ -67,6 +79,26 @@ impl Format {
         }).map(|(k,v)| (k.clone(), v.clone())).collect()
     }
 
+    pub(super) fn diagnostics(&self) -> String {
+        fn label(value: Option<&str>) -> &str {
+            value.filter(|s| !s.is_empty() && s.len() <= 48
+                && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-+".contains(&b))).unwrap_or("-")
+        }
+        format!("format_id={} protocol={} video_codec={} audio_codec={} width={} height={} bitrate_kbps={} audio_bitrate_kbps={}",
+            label(self.format_id.as_deref()), label(Some(&self.protocol)),
+            label(self.video_codec.as_deref()), label(self.audio_codec.as_deref()),
+            self.width.unwrap_or_default(), self.height.unwrap_or_default(),
+            self.bitrate_kbps.unwrap_or_default(), self.audio_bitrate_kbps.unwrap_or_default())
+    }
+
+    fn stream(&self, attempt: &Arc<Attempt>, audio_fallbacks: Vec<AudioFallback>) -> ResolvedStream {
+        let track = Track::new(attempt.clone(), self, &audio_fallbacks);
+        ResolvedStream {
+            url: self.url.clone(), headers: self.headers(), available_at: self.available_at(),
+            audio_fallbacks, resolver_track: Some(Arc::new(track)),
+        }
+    }
+
     fn direct(&self) -> bool {
         self.protocol == "http" && Url::parse(&self.url).is_ok_and(|u| !u.path().to_ascii_lowercase().ends_with(".m3u8"))
     }
@@ -87,7 +119,7 @@ struct Choice<'a> {
 
 impl Media {
     pub(super) fn is_extract(&self) -> bool {
-        !self.formats.is_empty() && self.streams.is_empty()
+        !self.formats.is_empty()
     }
 
     pub(super) fn cache_lifetime(&self) -> Option<std::time::Duration> {
@@ -101,19 +133,21 @@ impl Media {
     }
 
     pub(super) async fn validate(&mut self) -> Result<(), String> {
+        let all = self.formats.iter().chain(&self.streams).chain(self.alternatives.iter().flatten());
         let mut ids = std::collections::HashSet::new();
-        if self.formats.iter().chain(&self.streams).chain(self.alternatives.iter().flatten())
-            .any(|f| f.id.is_empty() || !ids.insert(&f.id)) {
+        if (self.is_extract() && !self.streams.is_empty())
+            || all.clone().any(|f| f.id.is_empty() || !ids.insert(&f.id)) {
             return Err("resolver:invalid_response".into());
         }
-        let hosts = client::public_hosts(self.formats.iter().chain(&self.streams).chain(self.alternatives.iter().flatten())
-            .map(|f| f.url.as_str())).await;
+        let hosts = client::public_hosts(all.map(|f| f.url.as_str())).await;
         let has_sound = self.formats.iter().any(|f| matches!(f.kind.as_str(), "audio" | "combined"));
         let has_video = self.formats.iter().any(|f| matches!(f.kind.as_str(), "video" | "combined" | "manifest"));
         self.formats.retain(|f| f.valid(&hosts));
         if let Some(alternatives) = &mut self.alternatives {
             alternatives.retain(|f| f.valid(&hosts));
         }
+        // Only a usable response may clear a prior rejection in the cache.
+        if !self.is_extract() { self.resolved_choice()?; }
         if self.streams.iter().any(|f| !f.valid(&hosts))
             || (has_sound && self.formats.iter().all(|f| f.kind == "video"))
             || (has_video && self.formats.iter().all(|f| f.kind == "audio")) {
@@ -122,15 +156,17 @@ impl Media {
         Ok(())
     }
 
-    fn select(&self, prefs: &YtdlpFormatSettings, cast: bool) -> Result<Choice<'_>, String> {
-        if self.formats.is_empty() {
-            // A resolve-only server already chose the pair; never mix in alternatives.
-            return match self.streams.as_slice() {
-                [one] => Ok(Choice { primary: one, audio: None }),
-                [v,a] if v.kind == "video" && a.kind == "audio" => Ok(Choice { primary: v, audio: Some(a) }),
-                _ => Err(NONE.into()),
-            };
+    // A resolve-only server already chose the pair. Never mix in alternatives.
+    fn resolved_choice(&self) -> Result<Choice<'_>, String> {
+        match self.streams.as_slice() {
+            [one] => Ok(Choice { primary: one, audio: None }),
+            [v,a] if v.kind == "video" && a.kind == "audio" => Ok(Choice { primary: v, audio: Some(a) }),
+            _ => Err(NONE.into()),
         }
+    }
+
+    fn select(&self, prefs: &YtdlpFormatSettings, cast: bool) -> Result<Choice<'_>, String> {
+        if !self.is_extract() { return self.resolved_choice(); }
         let audio = self.formats.iter().filter(|f| f.kind == "audio")
             .max_by_key(|f| (cast && f.is_aac(), f.rate(), f.direct()));
         if self.formats.iter().all(|f| f.kind == "audio") {
@@ -173,23 +209,8 @@ impl Media {
             url.set_fragment(None);
             if !bilibili::is_video_cdn(&url) || !used.insert(url.to_string())
                 || f.format_id.as_ref().is_some_and(|id| !ids.insert(id)) { return None; }
-            Some(AudioFallback { url, headers: f.headers(), available_at: f.available_at() })
+            Some(AudioFallback { url, headers: f.headers(), available_at: f.available_at(), expires_at: f.expires_at })
         }).take(2).collect()
-    }
-
-    fn local(&self, url: &str, prefs: &YtdlpFormatSettings) -> Result<ResolvedMedia, String> {
-        let Choice { primary, audio } = self.select(prefs, false)?;
-        let mut streams = vec![ResolvedStream {
-            url: primary.url.clone(), headers: primary.headers(), available_at: primary.available_at(),
-            audio_fallbacks: Vec::new(),
-        }];
-        if let Some(a) = audio {
-            streams.push(ResolvedStream {
-                url: a.url.clone(), headers: a.headers(), available_at: a.available_at(),
-                audio_fallbacks: self.backups(url, primary, a),
-            });
-        }
-        Ok(ResolvedMedia { streams, title: self.title.clone(), is_live_playback: self.is_live, retry: None })
     }
 
     fn cast(&self, url: &str, prefs: &YtdlpFormatSettings) -> Result<ResolvedCastStreams, String> {
@@ -215,47 +236,83 @@ impl Media {
 
 // Only a media rejection can arm this one-shot retry. API failures never get a ticket.
 pub(crate) struct Retry {
-    pub(crate) denied: Arc<AtomicBool>,
-    server: Server,
+    attempt: Arc<Attempt>,
     prefs: YtdlpFormatSettings,
-    page: String,
     pub(crate) live: bool,
-    pub(crate) refreshed: bool,
 }
 
 impl Retry {
-    pub(crate) fn needed(&self) -> bool { self.denied.load(Ordering::Acquire) }
+    pub(crate) fn was_denied(&self) -> bool { self.attempt.denied() }
+
+    pub(crate) fn retried(&self) -> bool { self.attempt.retried }
 
     pub(crate) async fn refresh(self, app: &tauri::AppHandle) -> Result<ResolvedMedia, String> {
+        let key = &self.attempt.origin.key;
         let settings = super::super::settings::resolve(app);
-        if super::active(app, settings.binary.path.is_some())?.as_ref() != Some(&self.server) {
+        if super::active(app, settings.binary.path.is_some())?.as_ref() != Some(&key.server) {
             return Err("resolver:identity".into());
         }
-        if !client::public_page(&self.page).await { return Err("resolver:target_forbidden".into()); }
-        let media = cache::extract(&self.server, &self.page, &self.prefs, false, true).await?;
-        let mut result = media.local(&self.page, &self.prefs)?;
-        result.retry = Some(Self { denied: Arc::default(), refreshed: true, ..self });
-        Ok(result)
+        if !client::public_page(&key.page).await { return Err("resolver:target_forbidden".into()); }
+        resolve_local(&key.server, &key.page, &self.prefs, true).await
     }
+}
+
+pub(super) async fn resolve_local(
+    server: &Server, page: &str, prefs: &YtdlpFormatSettings, retried: bool,
+) -> Result<ResolvedMedia, String> {
+    let batch = cache::extract(server, page, prefs, false, retried).await?;
+    let media = &batch.media;
+    let Choice { primary, audio } = media.select(prefs, false)?;
+    // Bypassing a prior denial on a new open does not spend this playback's retry.
+    let attempt = Arc::new(Attempt::new(&batch, retried));
+    let mut streams = vec![primary.stream(&attempt, Vec::new())];
+    if let Some(audio) = audio {
+        streams.push(audio.stream(&attempt, media.backups(page, primary, audio)));
+    }
+    Ok(ResolvedMedia {
+        streams, title: media.title.clone(), is_live_playback: media.is_live,
+        retry: Some(Retry { attempt, prefs: prefs.clone(), live: media.is_live }),
+    })
 }
 
 pub(crate) async fn resolve_media(server: Server, url: &str, prefs: &YtdlpFormatSettings) -> Result<ResolvedMedia, String> {
     let page = bilibili::video_key(url).unwrap_or_else(|| url.to_string());
-    let data = cache::extract(&server, &page, prefs, false, false).await?;
-    let mut media = data.local(&page, prefs)?;
-    media.retry = Some(Retry { denied: Arc::default(), server, prefs: prefs.clone(), page, live: data.is_live, refreshed: false });
-    Ok(media)
+    resolve_local(&server, &page, prefs, false).await
 }
 
 pub(crate) async fn resolve_cast(server: Server, url: &str, prefs: &YtdlpFormatSettings) -> Result<ResolvedCastStreams, String> {
     let page = bilibili::video_key(url).unwrap_or_else(|| url.to_string());
-    cache::extract(&server, &page, prefs, true, false).await?.cast(&page, prefs)
+    cache::extract(&server, &page, prefs, true, false).await?.media.cast(&page, prefs)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn combined_track_logs_total_and_audio_bitrates_separately() {
+        let format: Format = serde_json::from_value(json!({
+            "id":"av", "type":"combined", "protocol":"http", "url":"https://1.1.1.1/movie",
+            "headers":{}, "format_id":"251-drc", "bitrate_kbps":2500, "audio_bitrate_kbps":128
+        })).unwrap();
+        let description = format.diagnostics();
+        assert!(description.contains("format_id=251-drc"));
+        assert!(description.contains("bitrate_kbps=2500 audio_bitrate_kbps=128"));
+    }
+
+    #[test]
+    fn track_diagnostics_exclude_headers_urls_and_control_characters() {
+        let format: Format = serde_json::from_value(json!({
+            "id":"v", "type":"video", "protocol":"http", "url":"https://1.1.1.1/private",
+            "headers":{"Referer":"private"}, "format_id":"a?token=private", "video_codec":"avc1.640028",
+            "audio_codec":"unsafe\nprivate", "width":"1920", "height":1080, "bitrate_kbps":1280
+        })).unwrap();
+        let description = format.diagnostics();
+        assert!(description.contains("format_id=- protocol=http video_codec=avc1.640028 audio_codec=-"));
+        assert!(description.contains("width=1920 height=1080 bitrate_kbps=1280"));
+        assert!(!description.contains("private"));
+    }
 
     #[test]
     fn bilibili_backups_keep_the_part_headers_language_and_actual_codec() {
@@ -274,13 +331,19 @@ mod tests {
         ]})).unwrap();
         media.formats[5].format_id = Some("same".into());
         media.formats[7].format_id = Some("same".into());
-        let tracks = media.local(page, &Default::default()).unwrap();
-        let backups = &tracks.streams[1].audio_fallbacks;
+        media.formats[7].expires_at = Some(1_900_000_000);
+        let selected_backups = |media: &Media| {
+            let Choice { primary, audio } = media.select(&Default::default(), false).unwrap();
+            media.backups(page, primary, audio.unwrap())
+        };
+        let backups = selected_backups(&media);
         assert_eq!(backups.iter().map(|a| a.url.path()).collect::<Vec<_>>(), ["/high", "/medium"]);
         assert_eq!(backups[0].available_at, Some(124));
+        assert_eq!(backups[0].expires_at, Some(1_900_000_000));
+        assert_eq!(backups[1].expires_at, None);
         assert!(backups[0].headers.contains(&("Referer".into(), page.into())));
         assert!(backups[0].headers.contains(&("User-Agent".into(), "high".into())));
         media.is_live = true;
-        assert!(media.local(page, &Default::default()).unwrap().streams[1].audio_fallbacks.is_empty());
+        assert!(selected_backups(&media).is_empty());
     }
 }

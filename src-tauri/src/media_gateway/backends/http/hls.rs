@@ -211,7 +211,6 @@ fn rewrite_playlist_url(
         upstream,
         available_at: None,
         audio: None,
-        resolver_denied: backend.resolver_denied.clone(),
         download_speed_meter: backend.download_speed_meter.clone(),
         cast_endpoint: backend.cast_endpoint.clone(),
         loopback_playlist: Default::default(),

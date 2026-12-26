@@ -1358,8 +1358,8 @@ pub(crate) fn try_download_playback_fallback(
         return false;
     };
     if let Some(retry) = &fallback.resolver_retry {
-        if !retry.needed() { return false; }
-        if retry.refreshed {
+        if !retry.was_denied() { return false; }
+        if retry.retried() {
             state.playback_load_coordinator.record_resolution_error(generation,
                 "Media resolved, but playback was denied. Check the player and YtResolver network routes.".into());
             return false;

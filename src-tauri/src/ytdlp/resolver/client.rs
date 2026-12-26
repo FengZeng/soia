@@ -143,7 +143,25 @@ fn log_request_id(value: Option<&str>) -> &str {
     )).unwrap_or("-")
 }
 
-async fn send<T: DeserializeOwned>(request: RequestBuilder, operation: &str) -> Result<T, String> {
+pub(super) struct ResponseMeta {
+    pub request_id: String,
+    pub cache: &'static str,
+}
+
+impl ResponseMeta {
+    fn from_headers(headers: &reqwest::header::HeaderMap) -> Self {
+        let request_id = log_request_id(headers.get("x-request-id").and_then(|h| h.to_str().ok()));
+        let cache = match headers.get("x-resolver-cache").and_then(|h| h.to_str().ok()) {
+            Some("hit") => "hit",
+            Some("miss") => "miss",
+            Some("merged") => "merged",
+            _ => "unknown",
+        };
+        Self { request_id: request_id.into(), cache }
+    }
+}
+
+async fn send<T: DeserializeOwned>(request: RequestBuilder, operation: &str) -> Result<(T, ResponseMeta), String> {
     let started = std::time::Instant::now();
     let mut response = request.send().await.map_err(network_error)?;
     let status = response.status().as_u16();
@@ -152,10 +170,10 @@ async fn send<T: DeserializeOwned>(request: RequestBuilder, operation: &str) -> 
         if bytes.len() + chunk.len() > MAX_RESULT { return Err("resolver:result_too_large".into()); }
         bytes.extend_from_slice(&chunk);
     }
+    let meta = ResponseMeta::from_headers(response.headers());
     if matches!(operation, "extract" | "resolve" | "playlist") {
-        let request_id = log_request_id(response.headers().get("x-request-id").and_then(|h| h.to_str().ok()));
-        log::info!("Resolver response backend=yt-resolver operation={operation} request_id={request_id} status={status} elapsed_ms={}",
-            started.elapsed().as_millis());
+        log::info!("Resolver response backend=yt-resolver operation={operation} request_id={} status={status} cache={} elapsed_ms={}",
+            meta.request_id, meta.cache, started.elapsed().as_millis());
     }
     if status != 200 {
         let problem = serde_json::from_slice::<Value>(&bytes).unwrap_or_default();
@@ -171,7 +189,7 @@ async fn send<T: DeserializeOwned>(request: RequestBuilder, operation: &str) -> 
         };
         return Err(format!("resolver:{reason}"));
     }
-    serde_json::from_slice(&bytes).map_err(|_| BAD.to_string())
+    serde_json::from_slice(&bytes).map(|data| (data, meta)).map_err(|_| BAD.to_string())
 }
 
 pub(super) struct Api {
@@ -192,7 +210,7 @@ impl Api {
             .resolve(host, (ip, port).into()).connect_timeout(Duration::from_secs(4))
             .timeout(Duration::from_secs(7)).build().map_err(network_error)?;
         let base = url.as_str().trim_end_matches('/').to_string();
-        let info: Info = send(client.get(format!("{base}/v1/info")), "info").await?;
+        let (info, _): (Info, _) = send(client.get(format!("{base}/v1/info")), "info").await?;
         if info.api_version.split('.').next() != Some("1")
             || !matches!(info.auth.as_str(), "none" | "token")
             || uuid::Uuid::parse_str(&info.instance_id).is_err()
@@ -203,7 +221,7 @@ impl Api {
     }
 
     pub(super) async fn status(&self, secret: &str) -> Result<(), String> {
-        let _: HashMap<String, Value> = send(self.client.get(format!("{}/v1/status", self.base))
+        let _: (HashMap<String, Value>, _) = send(self.client.get(format!("{}/v1/status", self.base))
             .bearer_auth(secret), "status").await?;
         Ok(())
     }
@@ -255,7 +273,7 @@ impl Connection {
         Ok(Self { api, info, token, route: server.route.clone() })
     }
 
-    async fn post<T: DeserializeOwned>(&self, path: &str, body: Value) -> Result<T, String> {
+    async fn post<T: DeserializeOwned>(&self, path: &str, body: Value) -> Result<(T, ResponseMeta), String> {
         let mut request = self.api.client.post(format!("{}/v1/{path}", self.api.base))
             .timeout(Duration::from_secs(self.info.limits.request_timeout_seconds.clamp(60,600) + 5))
             .json(&body);
@@ -264,20 +282,20 @@ impl Connection {
     }
 
     pub(super) async fn media(&self, url: &str, format: &super::super::YtdlpFormatSettings, cast: bool,
-        refresh: bool) -> Result<super::selection::Media, String> {
+        refresh: bool) -> Result<(super::selection::Media, ResponseMeta), String> {
         let mut body = json!({"url":url, "route":self.route, "refresh":refresh});
         if self.info.capabilities.extract {
-            let media: super::selection::Media = self.post("extract", body).await?;
+            let (media, meta): (super::selection::Media, _) = self.post("extract", body).await?;
             if !media.is_extract() { return Err(BAD.into()); }
-            return Ok(media);
+            return Ok((media, meta));
         }
         body["max_height"] = json!(format.max_height);
         body["preferred_video_codec"] = json!(format.video_codec.setting_value().to_lowercase().replace('.', ""));
         if cast { body["preferred_audio_codec"] = json!("aac"); }
         if self.info.capabilities.alternatives { body["include_alternatives"] = json!(true); }
-        let media: super::selection::Media = self.post("resolve", body).await?;
+        let (media, meta): (super::selection::Media, _) = self.post("resolve", body).await?;
         if media.is_extract() { return Err(BAD.into()); }
-        Ok(media)
+        Ok((media, meta))
     }
 }
 
@@ -296,7 +314,7 @@ pub(super) async fn playlist(server: Server, url: &str) -> Result<ResolvedPlayli
     let mut result = ResolvedPlaylist { title: None, entries: Vec::new() };
     let mut offset = 0;
     loop {
-        let page: Page = api.post("playlist", json!({
+        let (page, _): (Page, _) = api.post("playlist", json!({
             "url":url, "route":api.route, "offset":offset, "limit":limit,
         })).await?;
         if page.entries.len() > limit { return Err(BAD.into()); }

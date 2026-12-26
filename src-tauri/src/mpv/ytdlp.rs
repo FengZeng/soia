@@ -11,15 +11,14 @@ pub(crate) struct ResolvedMpvMedia {
 
 /// Remote media must stay behind the gateway for redirect checks, headers and denial tracking.
 pub(crate) fn adapt(resolved: ResolvedMedia) -> Result<ResolvedMpvMedia, String> {
-    let urls = match &resolved.retry {
-        Some(ticket) => crate::media_gateway::create_loopback_media_urls(
-            &resolved.streams, Some(ticket.denied.clone()),
-        ).ok_or(GATEWAY_UNAVAILABLE)?,
-        None => resolved.streams.iter().map(|stream| {
-            crate::media_gateway::create_loopback_media_urls(std::slice::from_ref(stream), None)
+    let urls = if resolved.retry.is_some() {
+        crate::media_gateway::create_loopback_media_urls(&resolved.streams, true).ok_or(GATEWAY_UNAVAILABLE)?
+    } else {
+        resolved.streams.iter().map(|stream| {
+            crate::media_gateway::create_loopback_media_urls(std::slice::from_ref(stream), false)
                 .and_then(|mut urls| urls.pop())
                 .unwrap_or_else(|| stream.url.clone())
-        }).collect(),
+        }).collect()
     };
     let url = match urls.as_slice() {
         [] => return Err(GATEWAY_UNAVAILABLE.into()),

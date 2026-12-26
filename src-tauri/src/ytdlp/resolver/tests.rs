@@ -1,6 +1,7 @@
-use super::{client, discovery, Mode, Preferences, Server, resolve_media, resolve_cast};
-use super::super::{ResolvedCastStreams, YtdlpFormatSettings, YtdlpVideoCodec};
+use super::{client, discovery, Mode, Preferences, Server, Track, resolve_media, resolve_cast};
+use super::super::{ResolvedCastStreams, ResolvedMedia, YtdlpFormatSettings, YtdlpVideoCodec};
 use serde_json::{json, Value};
+use std::sync::Arc;
 
 const ID: &str = "8ca6f502-93bf-4db4-a9ae-263564b46885";
 const PAGE: &str = "https://1.1.1.1/watch?v=test&p=2";
@@ -64,6 +65,16 @@ fn saved_instance_must_match_before_sending_media_or_tokens() {
 
 // A real loopback HTTP peer also checks the prefix, payload and request order.
 async fn peer(actions: Vec<(&'static str, Value, Value)>) -> (Server, tokio::task::JoinHandle<()>) {
+    peer_with_cache(actions, "").await
+}
+
+async fn peer_with_cache(actions: Vec<(&'static str, Value, Value)>, cache: &'static str) -> (Server, tokio::task::JoinHandle<()>) {
+    peer_with_hook(actions, cache, |_| {}).await
+}
+
+async fn peer_with_hook(
+    actions: Vec<(&'static str, Value, Value)>, cache: &'static str, before_reply: impl Fn(&str) + Send + 'static,
+) -> (Server, tokio::task::JoinHandle<()>) {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let saved = server(&format!("http://{}/prefix", listener.local_addr().unwrap()));
@@ -88,8 +99,10 @@ async fn peer(actions: Vec<(&'static str, Value, Value)>) -> (Server, tokio::tas
                 reader.read_exact(&mut body).await.unwrap();
                 assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), expected);
             } else { assert!(expected.is_null()); }
+            before_reply(path);
             let data = response.to_string();
-            let reply = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}", data.len());
+            let header = if cache.is_empty() { String::new() } else { format!("X-Resolver-Cache: {cache}\r\n") };
+            let reply = format!("HTTP/1.1 200 OK\r\n{header}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}", data.len());
             reader.get_mut().write_all(reply.as_bytes()).await.unwrap();
         }
     });
@@ -118,6 +131,10 @@ async fn playlist_crosses_empty_pages_and_rejects_stuck_cursor() {
 
 // These tests exercise the same process-wide current-item cache.
 static SELECTION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn track(media: &ResolvedMedia, index: usize) -> &Arc<Track> {
+    media.streams[index].resolver_track.as_ref().unwrap()
+}
 
 #[derive(Default)]
 struct TestTokens {
@@ -290,7 +307,7 @@ async fn extract_has_no_preferences_and_never_uses_an_incompatible_combined_trac
     assert_eq!(local.streams[0].headers.len(), 1);
     assert!(local.streams[1].url.ends_with("/opus"));
     assert!(local.streams[1].headers.is_empty());
-    assert!(!local.retry.unwrap().needed());
+    assert!(!local.retry.unwrap().was_denied());
     // Cast and a codec change must work even after the peer has stopped serving.
     let changed = resolve_media(s.clone(), PAGE, &YtdlpFormatSettings {
         video_codec: YtdlpVideoCodec::H264, ..Default::default()
@@ -307,16 +324,19 @@ async fn extract_has_no_preferences_and_never_uses_an_incompatible_combined_trac
 async fn a_failed_gateway_registration_never_exposes_a_remote_stream_to_mpv() {
     let _guard = SELECTION.lock().await;
     let data = json!({"is_live":false,"formats":[
-        {"id":"v","type":"video","protocol":"http","url":"https://1.1.1.1/video","headers":{}},
+        {"id":"c","type":"combined","protocol":"http","url":"https://1.1.1.1/movie","headers":{},"video_codec":"avc1"},
+        {"id":"v","type":"video","protocol":"http","url":"https://1.1.1.1/video","headers":{},"video_codec":"av01"},
         {"id":"a","type":"audio","protocol":"http","url":"https://1.1.1.1/audio","headers":{}}
     ]});
     let (s, task) = peer(vec![
         ("info", Value::Null, info(ID)),
         ("extract", json!({"url":PAGE, "route":"direct", "refresh":false}), data),
     ]).await;
-    for count in [1, 2] {
-        let mut media = resolve_media(s.clone(), PAGE, &Default::default()).await.unwrap();
-        media.streams.truncate(count);
+    for (video_codec, count) in [(YtdlpVideoCodec::H264, 1), (YtdlpVideoCodec::Av1, 2)] {
+        let prefs = YtdlpFormatSettings { video_codec, ..Default::default() };
+        let mut media = resolve_media(s.clone(), PAGE, &prefs).await.unwrap();
+        assert_eq!(media.streams.len(), count);
+        assert!(media.streams.iter().all(|s| s.resolver_track.is_some()));
         // Force registration to return None even when another test has started the global listener.
         media.streams.last_mut().unwrap().url = "invalid:unregisterable".into();
         let error = crate::mpv::adapt_resolved_media(media).err().unwrap();
@@ -346,6 +366,7 @@ async fn resolve_only_negotiation_keeps_manifest_and_live_status() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs a trusted local server and a public sample"]
 async fn lan_playback() {
+    crate::logging::init();
     let address = std::env::var("SOIA_TEST_RESOLVER").unwrap();
     let url = std::env::var("SOIA_TEST_PAGE").unwrap();
     let (api, info) = client::Api::connect(&address).await.unwrap();
@@ -369,6 +390,7 @@ async fn lan_playback() {
     assert!(media.url.starts_with("edl://") || crate::media_gateway::is_loopback_media_url(&media.url));
     tokio::task::spawn_blocking(move || crate::mpv::check_audio_video(&media.url)).await.unwrap();
     listener.abort();
+    log::logger().flush();
 }
 
 #[tokio::test]
@@ -426,4 +448,202 @@ async fn a_rejected_audio_url_cannot_silently_turn_a_sound_video_into_a_silent_o
         {"id":"a","type":"audio","protocol":"http","url":"http://localhost/audio","headers":{}}
     ]})).unwrap();
     assert_eq!(media.validate().await.unwrap_err(), "resolver:format_unavailable");
+}
+
+#[tokio::test]
+async fn a_youtube_denial_retries_once_and_reopening_has_its_own_retry() {
+    let _guard = SELECTION.lock().await;
+    let page = "https://youtu.be/abcdefghijk";
+    let request = |refresh| json!({"url":page, "route":"direct", "refresh":refresh});
+    let data = |suffix: &str| json!({"is_live":false,"formats":[
+        {"id":"v","type":"video","protocol":"http","url":format!("https://1.1.1.1/v/{suffix}"),"headers":{}},
+        {"id":"a","type":"audio","protocol":"http","url":format!("https://1.1.1.1/a/{suffix}"),"headers":{}}
+    ]});
+    let (server, task) = peer_with_cache(vec![
+        ("info", Value::Null, info(ID)), ("extract", request(false), data("original")),
+        ("info", Value::Null, info(ID)), ("extract", request(true), data("refreshed")),
+        ("info", Value::Null, info(ID)), ("extract", request(true), data("reopened")),
+    ], "miss").await;
+    let prefs = Default::default();
+    let first = resolve_media(server.clone(), page, &prefs).await.unwrap();
+    let late = resolve_media(server.clone(), page, &prefs).await.unwrap();
+    let retry = first.retry.as_ref().unwrap();
+    assert!(!retry.was_denied() && !retry.retried());
+    track(&first, 1).final_status(403);
+    assert!(retry.was_denied() && !retry.retried());
+
+    let next = super::selection::resolve_local(&server, page, &prefs, true).await.unwrap();
+    assert!(next.streams.iter().all(|t| t.url.ends_with("/refreshed")));
+    track(&late, 0).final_status(403);
+    let hit = resolve_media(server.clone(), page, &prefs).await.unwrap();
+    assert!(hit.streams.iter().all(|t| t.url.ends_with("/refreshed")));
+    track(&next, 1).final_status(403);
+    track(&next, 0).final_status(410);
+    let refreshed = next.retry.unwrap();
+    assert!(refreshed.was_denied() && refreshed.retried());
+    let reopened = resolve_media(server, page, &prefs).await.unwrap();
+    assert!(reopened.streams.iter().all(|t| t.url.ends_with("/reopened")));
+    track(&reopened, 0).response(Some(206), "1.1.1.1", Some(0), "initial", std::time::Duration::ZERO, 0);
+    track(&reopened, 0).final_status(410);
+    let retry = reopened.retry.unwrap();
+    assert!(retry.was_denied() && !retry.retried());
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn cached_legacy_and_live_media_retain_one_refresh() {
+    let _guard = SELECTION.lock().await;
+    for (cache, live, client_hit) in [
+        ("hit", false, false), ("", false, false), ("miss", true, false),
+        ("miss", false, true), ("merged", false, false),
+    ] {
+        let page = "https://youtu.be/abcdefghijk";
+        let data = json!({"is_live":live, "formats":[
+            {"id":"av","type":"combined","protocol":"http","url":"https://1.1.1.1/movie","headers":{}}
+        ]});
+        let (server, task) = peer_with_cache(vec![
+            ("info", Value::Null, info(ID)),
+            ("extract", json!({"url":page, "route":"direct", "refresh":false}), data),
+        ], cache).await;
+        let mut media = resolve_media(server.clone(), page, &Default::default()).await.unwrap();
+        if client_hit { media = resolve_media(server, page, &Default::default()).await.unwrap(); }
+        track(&media, 0).final_status(403);
+        let retry = media.retry.unwrap();
+        assert!(retry.was_denied() && !retry.retried(), "{cache} live={live} client={client_hit}");
+        task.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_late_denial_marks_only_its_page_and_survives_a_failed_refresh() {
+    let _guard = SELECTION.lock().await;
+    let other = "https://1.1.1.1/other";
+    let request = |page: &str, refresh| json!({"url":page, "route":"direct", "refresh":refresh});
+    let data = json!({"is_live":false,"formats":[
+        {"id":"av","type":"combined","protocol":"http","url":"https://1.1.1.1/movie","headers":{}}
+    ]});
+    let (server, task) = peer(vec![
+        ("info", Value::Null, info(ID)), ("extract", request(PAGE, false), data.clone()),
+        ("info", Value::Null, info(ID)), ("extract", request(other, false), data.clone()),
+        ("info", Value::Null, info(ID)), ("extract", request(PAGE, true), Value::Null),
+        ("info", Value::Null, info(ID)), ("extract", request(PAGE, true), data),
+    ]).await;
+    let prefs = Default::default();
+    let first = resolve_media(server.clone(), PAGE, &prefs).await.unwrap();
+    resolve_media(server.clone(), other, &prefs).await.unwrap();
+    track(&first, 0).final_status(401);
+    let retry = first.retry.unwrap();
+    assert!(retry.was_denied() && !retry.retried());
+    // The other page still hits the client cache. The next network request must be for PAGE.
+    resolve_media(server.clone(), other, &prefs).await.unwrap();
+    assert!(resolve_media(server.clone(), PAGE, &prefs).await.is_err());
+    resolve_media(server.clone(), PAGE, &prefs).await.unwrap();
+    task.await.unwrap();
+    resolve_media(server, PAGE, &prefs).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_replaced_batch_and_a_cleared_batch_cannot_reject_new_media() {
+    let _guard = SELECTION.lock().await;
+    let request = |refresh| json!({"url":PAGE, "route":"direct", "refresh":refresh});
+    let data = json!({"is_live":false,"formats":[
+        {"id":"av","type":"combined","protocol":"http","url":"https://1.1.1.1/movie","headers":{}}
+    ]});
+    let (server, task) = peer(vec![
+        ("info", Value::Null, info(ID)), ("extract", request(false), data.clone()),
+        ("info", Value::Null, info(ID)), ("extract", request(true), data.clone()),
+        ("info", Value::Null, info(ID)), ("extract", request(false), data),
+    ]).await;
+    let prefs = Default::default();
+    let old = resolve_media(server.clone(), PAGE, &prefs).await.unwrap();
+    let new = super::selection::resolve_local(&server, PAGE, &prefs, true).await.unwrap();
+    track(&old, 0).final_status(403);
+    resolve_media(server.clone(), PAGE, &prefs).await.unwrap();
+    super::cache::clear();
+    track(&new, 0).final_status(403);
+    resolve_media(server, PAGE, &prefs).await.unwrap();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn resolve_only_keeps_bypassing_cache_until_the_streams_are_playable() {
+    let _guard = SELECTION.lock().await;
+    let mut old = info(ID);
+    old["capabilities"]["extract"] = json!(false);
+    let request = |refresh| json!({"url":PAGE,"route":"direct","refresh":refresh,
+        "max_height":1080,"preferred_video_codec":"auto"});
+    let movie = json!({"is_live":false,"streams":[
+        {"id":"av","type":"combined","protocol":"http","url":"https://1.1.1.1/av","headers":{}}
+    ]});
+    let empty = json!({"is_live":false,"streams":[]});
+    let reversed = json!({"is_live":false,"streams":[
+        {"id":"a","type":"audio","protocol":"http","url":"https://1.1.1.1/audio","headers":{}},
+        {"id":"v","type":"video","protocol":"http","url":"https://1.1.1.1/video","headers":{}}
+    ]});
+    let (server, task) = peer(vec![
+        ("info", Value::Null, old.clone()), ("resolve", request(false), movie.clone()),
+        ("info", Value::Null, old.clone()), ("resolve", request(true), empty),
+        ("info", Value::Null, old.clone()), ("resolve", request(true), reversed),
+        ("info", Value::Null, old.clone()), ("resolve", request(true), movie.clone()),
+        ("info", Value::Null, old), ("resolve", request(false), movie),
+    ]).await;
+    let prefs = Default::default();
+    let first = resolve_media(server.clone(), PAGE, &prefs).await.unwrap();
+    track(&first, 0).final_status(403);
+    let refresh = super::selection::resolve_local(&server, PAGE, &prefs, true).await;
+    assert_eq!(refresh.err().as_deref(), Some("resolver:format_unavailable"));
+    let reopened = resolve_media(server.clone(), PAGE, &prefs).await;
+    assert_eq!(reopened.err().as_deref(), Some("resolver:format_unavailable"));
+    resolve_media(server.clone(), PAGE, &prefs).await.unwrap();
+    resolve_media(server, PAGE, &prefs).await.unwrap();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn diagnostic_width_cannot_break_format_selection() {
+    let _guard = SELECTION.lock().await;
+    let movie = json!({"is_live":false,"formats":[
+        {"id":"av","type":"combined","protocol":"http","url":"https://1.1.1.1/av","headers":{},"height":1080,"width":"1920"},
+        {"id":"low","type":"combined","protocol":"http","url":"https://1.1.1.1/low","headers":{},"height":360,"width":{}}
+    ]});
+    let (server, task) = peer(vec![
+        ("info", Value::Null, info(ID)),
+        ("extract", json!({"url":PAGE,"route":"direct","refresh":false}), movie),
+    ]).await;
+    let media = resolve_media(server, PAGE, &Default::default()).await.unwrap();
+    assert_eq!(media.streams[0].url, "https://1.1.1.1/av");
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn cast_discards_a_link_denied_during_extraction_without_retrying() {
+    let _guard = SELECTION.lock().await;
+    let request = |refresh| json!({"url":PAGE,"route":"direct","refresh":refresh});
+    // The short lifetime forces another extraction while the original track is still open.
+    let data = json!({"is_live":false,"formats":[
+        {"id":"av","type":"combined","protocol":"http","url":"https://1.1.1.1/denied",
+            "headers":{},"expires_at":chrono::Utc::now().timestamp() + 25}
+    ]});
+    let fresh = json!({"is_live":false,"formats":[
+        {"id":"av","type":"combined","protocol":"http","url":"https://1.1.1.1/fresh","headers":{}}
+    ]});
+    let (selected, during_fetch) = std::sync::mpsc::channel::<Arc<Track>>();
+    let (server, task) = peer_with_hook(vec![
+        ("info", Value::Null, info(ID)), ("extract", request(false), data.clone()),
+        ("info", Value::Null, info(ID)), ("extract", request(false), data),
+        ("info", Value::Null, info(ID)), ("extract", request(true), fresh),
+    ], "hit", move |path| {
+        if path == "extract" {
+            if let Ok(track) = during_fetch.try_recv() { track.final_status(403); }
+        }
+    }).await;
+    let prefs = Default::default();
+    let first = resolve_media(server.clone(), PAGE, &prefs).await.unwrap();
+    selected.send(track(&first, 0).clone()).unwrap();
+    let cast = resolve_cast(server.clone(), PAGE, &prefs).await;
+    assert_eq!(cast.err().as_deref(), Some("resolver:format_unavailable"));
+    assert!(first.retry.unwrap().was_denied());
+    let reopened = resolve_media(server, PAGE, &prefs).await.unwrap();
+    assert_eq!(reopened.streams[0].url, "https://1.1.1.1/fresh");
+    task.await.unwrap();
 }

@@ -24,7 +24,7 @@ async fn resolver_avio_refuses_private_redirects_and_fallback_tracks() {
         let upstream = HttpUpstream::new(Url::parse("http://1.1.1.1/video").unwrap(),
             HttpSourceOptions { public_only: true, ..Default::default() });
         let fallback = upstream.audio_fallback(&crate::ytdlp::AudioFallback {
-            url: Url::parse("http://127.0.0.1/audio").unwrap(), headers: vec![], available_at: None,
+            url: Url::parse("http://127.0.0.1/audio").unwrap(), headers: vec![], available_at: None, expires_at: None,
         });
         for track in [&upstream, fallback.upstream.as_ref()] {
             let result = send_blocking_http_request(

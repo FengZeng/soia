@@ -5,7 +5,7 @@ use super::MediaSourceBackend;
 use crate::logging::safe_origin;
 use crate::media_gateway::cast::CastMediaEndpoint;
 use crate::media_gateway::http::client::build_client;
-use crate::media_gateway::http::request::{fetch_remote, wait_until_source_available};
+use crate::media_gateway::http::request::{fetch_remote, wait_until_source_available, RedirectHops};
 use crate::media_gateway::http::stream::{read_http_chunk, stream_response};
 use crate::media_gateway::http::{content_type, AudioUpstream};
 use crate::media_gateway::metrics::DownloadSpeedRecorder;
@@ -29,7 +29,6 @@ pub(in crate::media_gateway) struct HttpMediaSourceBackend {
     upstream: HttpUpstream,
     pub(in crate::media_gateway) available_at: Option<i64>,
     audio: Option<AudioChoices>,
-    pub(in crate::media_gateway) resolver_denied: Option<Arc<std::sync::atomic::AtomicBool>>,
     download_speed_meter: DownloadSpeedMeterHandle,
     cast_endpoint: Option<CastMediaEndpoint>,
     loopback_playlist: OnceLock<hls::LoopbackPlaylist>,
@@ -56,7 +55,6 @@ impl HttpMediaSourceBackend {
             available_at: options.available_at,
             upstream: HttpUpstream::new(url, options),
             audio: None,
-            resolver_denied: None,
             download_speed_meter: new_download_speed_meter(),
             cast_endpoint: None,
             loopback_playlist: OnceLock::new(),
@@ -74,6 +72,22 @@ impl HttpMediaSourceBackend {
         self
     }
 
+    async fn fetch_track(
+        client: &Client, upstream: &HttpUpstream, range: Option<&str>, index: usize,
+    ) -> Result<Response, String> {
+        let start = std::time::Instant::now();
+        let result = fetch_remote(client, upstream, range).await;
+        if let Some(track) = &upstream.resolver_track {
+            let response = result.as_ref().ok();
+            let host = response.and_then(|r| r.url().host_str()).unwrap_or("unknown");
+            let redirects = response.map(|r| r.extensions().get::<RedirectHops>().map_or(0, |h| h.0));
+            let range = if range.is_none() { "none" } else if starts_at_zero(range) { "initial" } else { "partial" };
+            track.response(response.map(|r| r.status().as_u16()), host, redirects,
+                range, start.elapsed(), index);
+        }
+        result
+    }
+
     async fn fetch(
         &self,
         app_handle: Option<&AppHandle>,
@@ -81,12 +95,14 @@ impl HttpMediaSourceBackend {
     ) -> Result<(&HttpUpstream, Client, Response), String> {
         let mut upstream = &self.upstream;
         let mut available_at = self.available_at;
+        let mut index = 0;
         let mut selection = None;
         if let Some(audio) = &self.audio {
             let selected = audio.selected.lock().await;
             match *selected {
                 Some(0) => {}
-                Some(index) => {
+                Some(pinned) => {
+                    index = pinned;
                     let chosen = &audio.fallbacks[index - 1];
                     upstream = &chosen.upstream;
                     available_at = chosen.available_at;
@@ -96,9 +112,8 @@ impl HttpMediaSourceBackend {
         }
         wait_until_source_available(upstream.url.as_str(), available_at).await;
         let client = build_client(app_handle, upstream.tls_certificate.as_deref(), upstream.public_only)?;
-        let mut response = fetch_remote(&client, upstream, range).await?;
+        let mut response = Self::fetch_track(&client, upstream, range, index).await?;
         if let Some((mut selected, fallbacks)) = selection {
-            let mut index = 0;
             if starts_at_zero(range) {
                 for track in fallbacks {
                     if response.status() != StatusCode::FORBIDDEN {
@@ -109,7 +124,7 @@ impl HttpMediaSourceBackend {
                     warn!("loopback initial audio request rejected status=403 trying fallback={index}");
                     upstream = &track.upstream;
                     wait_until_source_available(upstream.url.as_str(), track.available_at).await;
-                    response = fetch_remote(&client, upstream, range).await?;
+                    response = Self::fetch_track(&client, upstream, range, index).await?;
                 }
             }
             if response.status().is_success() {
@@ -119,11 +134,7 @@ impl HttpMediaSourceBackend {
                 }
             }
         }
-        if matches!(response.status().as_u16(), 401 | 403 | 410) {
-            if let Some(denied) = &self.resolver_denied {
-                denied.store(true, std::sync::atomic::Ordering::Release);
-            }
-        }
+        upstream.observe_final_status(&response);
         Ok((upstream, client, response))
     }
 
@@ -222,7 +233,7 @@ async fn handle_http_stream_source(
         };
         warn!(
             "upstream rejected request host={} status={} reason={:?} proxy_configured={} range_requested={} request_headers={:?} response_content_type={:?} response_body_bytes={} response_body_summary={:?}",
-            diagnostic_host(upstream.url.as_str()),
+            response.url().host_str().unwrap_or("unknown"),
             code,
             reason,
             app_handle.is_some_and(|app| crate::network::proxy::current_proxy_key(app).ok().flatten().is_some()),
@@ -308,13 +319,6 @@ async fn read_error_body(response: &mut Response) -> Vec<u8> {
         body.extend_from_slice(&chunk[..take]);
     }
     body
-}
-
-fn diagnostic_host(remote_url: &str) -> String {
-    Url::parse(remote_url)
-        .ok()
-        .and_then(|url| url.host_str().map(str::to_string))
-        .unwrap_or_else(|| "<invalid>".to_string())
 }
 
 fn diagnostic_request_header_names(upstream: &HttpUpstream, range: Option<&str>) -> Vec<String> {

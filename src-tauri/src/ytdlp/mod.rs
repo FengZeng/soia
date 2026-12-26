@@ -4,7 +4,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::io::Read;
 use std::process::{Command, Stdio};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::AppHandle;
 use url::Url;
@@ -46,6 +46,7 @@ pub(crate) struct AudioFallback {
     pub(crate) url: Url,
     pub(crate) headers: Vec<(String, String)>,
     pub(crate) available_at: Option<i64>,
+    pub(crate) expires_at: Option<i64>,
 }
 
 pub(crate) struct ResolvedStream {
@@ -53,6 +54,7 @@ pub(crate) struct ResolvedStream {
     pub(crate) headers: Vec<(String, String)>,
     pub(crate) available_at: Option<i64>,
     pub(crate) audio_fallbacks: Vec<AudioFallback>,
+    pub(crate) resolver_track: Option<Arc<resolver::Track>>,
 }
 
 pub(crate) struct ResolvedMedia {
@@ -432,6 +434,7 @@ fn select_local_streams(raw_url: &str, value: &Value) -> Vec<ResolvedStream> {
             headers: candidate.headers,
             available_at: candidate.available_at,
             audio_fallbacks: Vec::new(),
+            resolver_track: None,
         }
     }).collect();
 

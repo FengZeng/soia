@@ -4,6 +4,7 @@ pub(super) mod request;
 pub(super) mod stream;
 
 use super::ProxyHeaders;
+use crate::ytdlp::resolver::Track;
 use percent_encoding::percent_decode_str;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT_ENCODING, CONTENT_TYPE, USER_AGENT};
 use reqwest::Response;
@@ -18,6 +19,7 @@ type BasicAuth = (String, String);
 pub(crate) struct HttpSourceOptions {
     pub(crate) available_at: Option<i64>,
     pub(crate) public_only: bool,
+    pub(crate) resolver_track: Option<Arc<Track>>,
     pub(crate) basic_auth: Option<BasicAuth>,
     pub(crate) tls_certificate: Option<String>,
     pub(crate) headers: ProxyHeaders,
@@ -25,6 +27,7 @@ pub(crate) struct HttpSourceOptions {
 
 pub(crate) struct HttpUpstream {
     pub(super) public_only: bool,
+    pub(super) resolver_track: Option<Arc<Track>>,
     pub(super) url: Url,
     pub(super) basic_auth: Option<BasicAuth>,
     pub(super) tls_certificate: Option<String>,
@@ -39,9 +42,16 @@ pub(super) struct AudioUpstream {
 }
 
 impl HttpUpstream {
+    pub(super) fn observe_final_status(&self, response: &Response) {
+        if let Some(track) = &self.resolver_track {
+            track.final_status(response.status().as_u16());
+        }
+    }
+
     pub(super) fn audio_fallback(&self, track: &crate::ytdlp::AudioFallback) -> AudioUpstream {
         let options = HttpSourceOptions {
-            headers: track.headers.clone(), public_only: self.public_only, ..Default::default()
+            headers: track.headers.clone(), public_only: self.public_only,
+            resolver_track: self.resolver_track.clone(), ..Default::default()
         };
         AudioUpstream {
             upstream: Arc::new(HttpUpstream::new(track.url.clone(), options)),
@@ -63,6 +73,7 @@ impl HttpUpstream {
             tls_certificate,
             headers,
             public_only: options.public_only,
+            resolver_track: options.resolver_track,
             credential_scope: has_credentials.then(uuid::Uuid::new_v4),
         }
     }
@@ -117,6 +128,7 @@ impl HttpUpstream {
             .collect();
         Self {
             public_only: self.public_only,
+            resolver_track: self.resolver_track.clone(),
             url: child_url,
             basic_auth,
             tls_certificate: if same_origin { self.tls_certificate.clone() } else { None },

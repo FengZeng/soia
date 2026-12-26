@@ -482,6 +482,7 @@ mod tests {
             retry: None, title: None, is_live_playback: true,
             streams: vec![crate::ytdlp::ResolvedStream {
                 url: url.into(), headers: vec![], available_at: None, audio_fallbacks: vec![],
+                resolver_track: None,
             }],
         };
         let result = prepare_direct_source_result("https://media.example/watch".into(), Ok(Some(media))).unwrap();
@@ -496,6 +497,7 @@ mod tests {
                 streams: vec![crate::ytdlp::ResolvedStream {
                     url: "https://media.example/stream".to_string(),
                     headers: vec![], available_at: None, audio_fallbacks: vec![],
+                    resolver_track: None,
                 }],
                 title: Some("Resolved media".to_string()),
                 is_live_playback: true,

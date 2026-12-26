@@ -165,6 +165,9 @@ pub(crate) fn send_blocking_http_request(
 #[derive(Clone, Copy)]
 pub(in crate::media_gateway) struct CredentialsStripped;
 
+#[derive(Clone, Copy)]
+pub(in crate::media_gateway) struct RedirectHops(pub usize);
+
 pub(in crate::media_gateway) async fn send_http_request(
     client: &Client,
     upstream: &HttpUpstream,
@@ -189,6 +192,9 @@ pub(in crate::media_gateway) async fn send_http_request(
         }
         let mut response = request.send().await?;
         if !redirect.follow(response.status(), response.headers(), upstream.tls_certificate.is_some())? {
+            if redirect.hops > 0 {
+                response.extensions_mut().insert(RedirectHops(redirect.hops));
+            }
             if !redirect.forward_credentials {
                 response.extensions_mut().insert(CredentialsStripped);
             }
