@@ -495,9 +495,9 @@ onBeforeUnmount(() => {
             </div>
         </section>
         <section class="panel__section panel__remote-control">
-            <div class="panel__remote-shell">
-                <label class="panel__remote-header panel__receiver-header" data-window-no-drag>
-                    <span class="panel__remote-heading">
+            <div class="panel__remote-shell" :class="{ 'panel__remote-shell--disabled': receiver.status && !receiver.enabled }">
+                <div class="panel__remote-header panel__receiver-header" data-window-no-drag>
+                    <div class="panel__remote-heading">
                         <span class="panel__remote-icon" aria-hidden="true">
                             <svg viewBox="0 0 24 24" fill="none" stroke-linejoin="round">
                                 <path d="M3 9V5a1 1 0 0 1 1-1h16a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-7" />
@@ -507,21 +507,11 @@ onBeforeUnmount(() => {
                         <span class="panel__remote-heading-text">
                             <span class="panel__remote-title">{{ tr("DLNA Receiver") }}</span>
                             <span class="panel__remote-copy" id="receiver-description">
-                                {{ tr("Let devices on the same network discover Soia while it is in the foreground") }}
-                            </span>
-                            <span class="panel__remote-state" v-if="receiver.hint" role="status">
-                                <span
-                                    class="panel__remote-state-dot"
-                                    :class="{ 'panel__remote-state-dot--online': receiver.online }"
-                                ></span>
-                                <span>
-                                    {{ tr(receiver.hint) }}
-                                    <bdi v-if="receiver.online">{{ receiver.status?.deviceName }}</bdi>
-                                </span>
+                                {{ tr("Allow devices on the same local network to cast to this device") }}
                             </span>
                         </span>
-                    </span>
-                    <span class="panel__toggle panel__remote-toggle">
+                    </div>
+                    <label class="panel__toggle panel__remote-toggle">
                         <input
                             class="panel__toggle-input"
                             type="checkbox"
@@ -529,21 +519,27 @@ onBeforeUnmount(() => {
                             :aria-label="tr('DLNA Receiver')"
                             aria-describedby="receiver-description"
                             :checked="receiver.enabled"
-                            :disabled="!receiver.status || receiver.saving"
+                            :disabled="!receiver.status || receiver.toggling"
                             @change="receiver.setEnabled(($event.target as HTMLInputElement).checked)"
                             @keydown.enter.prevent="receiver.setEnabled(!receiver.enabled)"
                         />
                         <span class="panel__toggle-track"><span class="panel__toggle-thumb"></span></span>
-                    </span>
-                </label>
-                <form
-                    v-if="receiver.status && receiver.enabled"
+                    </label>
+                </div>
+                <div
+                    v-if="receiver.status && (receiver.enabled || receiver.saving)"
                     class="panel__remote-toolbar panel__receiver-name"
                     data-window-no-drag
-                    @submit.prevent="receiver.saveName"
                     @keydown.stop
                 >
-                    <label for="receiver-name">{{ tr("Receiver name") }}</label>
+                    <div class="panel__remote-state" role="status">
+                        <span
+                            v-if="receiver.hint"
+                            class="panel__remote-state-dot"
+                            :class="{ 'panel__remote-state-dot--online': receiver.online }"
+                        ></span>
+                        <span>{{ tr(receiver.hint) }}</span>
+                    </div>
                     <input
                         id="receiver-name"
                         type="text"
@@ -551,24 +547,30 @@ onBeforeUnmount(() => {
                         :class="{ 'panel__input--invalid': receiver.nameInvalid }"
                         :value="receiver.deviceName"
                         :disabled="receiver.saving"
+                        :aria-label="tr('Receiver name')"
                         :aria-invalid="receiver.nameInvalid"
-                        :aria-describedby="receiver.nameInvalid ? 'receiver-name-error' : undefined"
+                        :aria-describedby="receiver.nameInvalid
+                            ? 'receiver-name-error'
+                            : receiver.nameError ? 'receiver-save-error' : undefined"
                         autocomplete="off"
                         spellcheck="false"
                         enterkeyhint="done"
                         dir="auto"
                         @input="receiver.editName(($event.target as HTMLInputElement).value)"
-                        @keydown.esc="receiver.editName(null)"
+                        @blur="receiver.saveName"
+                        @keydown.enter="!$event.isComposing && ($event.target as HTMLInputElement).blur()"
+                        @keydown.esc="!$event.isComposing && receiver.editName(null)"
                     />
-                    <button
-                        class="panel__action panel__action--accent"
-                        type="submit"
-                        :disabled="!receiver.canRename"
-                    >{{ tr("Save") }}</button>
                     <span v-if="receiver.nameInvalid" id="receiver-name-error" role="alert">
                         {{ tr("Enter a name with 1–64 printable characters.") }}
                     </span>
-                </form>
+                </div>
+                <div v-if="receiver.nameError" id="receiver-save-error" class="panel__remote-error" role="alert">
+                    {{ tr(receiver.nameError) }}
+                    <span v-if="receiver.online">
+                        {{ tr("Discoverable as") }} <bdi>{{ receiver.status?.deviceName }}</bdi>
+                    </span>
+                </div>
                 <div v-if="receiver.error" class="panel__remote-error" role="alert">
                     {{ tr(receiver.error) }}
                     <button

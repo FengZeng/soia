@@ -31,6 +31,7 @@ import { useWindowDragRegion } from "./composables/useWindowDragRegion";
 import { useMediaInfo } from "./composables/useMediaInfo";
 import { usePlaylistEntriesWithProgress } from "./composables/usePlaylistEntriesWithProgress";
 import { useAppStartupBindings } from "./composables/useAppStartupBindings";
+import { useAppToast } from "./composables/useAppToast";
 import { usePlaybackSeekActions } from "./composables/usePlaybackSeekActions";
 import { usePlaybackLoadingState } from "./composables/usePlaybackLoadingState";
 import { usePlaybackNavigation } from "./composables/usePlaybackNavigation";
@@ -87,6 +88,7 @@ const {
 } = useAppBootstrap(tauriCoreClient);
 
 const clearNavSelectionDuringLoad = ref(false);
+const appToast = useAppToast();
 const isCastPopoverOpen = ref(false);
 const playbackLoadingState = usePlaybackLoadingState();
 const { isLoading, loadingUrl, loadError, clearLoadError } = playbackLoadingState;
@@ -951,6 +953,8 @@ useAppStartupBindings({
             @cancel="playlistCreationPrompt.cancelPlaylistCreation"
             @confirm="playlistCreationPrompt.confirmPlaylistCreation"
         />
+
+        <div v-if="appToast" class="app-toast" role="alert">{{ appToast }}</div>
 
         <WindowResizeRegions
             v-if="isLinuxPlatform && !player.state.window.isFullscreen"

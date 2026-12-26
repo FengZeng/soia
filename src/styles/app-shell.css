@@ -27,3 +27,21 @@
 .cursor-hidden {
     cursor: none;
 }
+
+.app-toast {
+    position: fixed;
+    top: calc(var(--top-bar-height) + 12px);
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 10001;
+    width: max-content;
+    max-width: calc(100% - 32px);
+    box-sizing: border-box;
+    padding: 10px 16px;
+    border-radius: 10px;
+    background: rgba(32, 35, 42, 0.96);
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.2);
+    color: white;
+    font-size: 13px;
+    pointer-events: none;
+}

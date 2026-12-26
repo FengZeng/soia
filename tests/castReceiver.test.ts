@@ -51,7 +51,12 @@ const fixture = (initial: Status, language = "English") => {
     listeners.add(handler);
     return () => listeners.delete(handler);
   };
-  const api = { vue, "@tauri-apps/api/core": { invoke }, "@tauri-apps/api/event": { listen } };
+  const toast = load(source("composables/useAppToast.ts"), {
+    vue, "../i18n": i18n,
+  }) as typeof import("../src/composables/useAppToast.ts");
+  const api = {
+    vue, "@tauri-apps/api/core": { invoke }, "@tauri-apps/api/event": { listen }, "./useAppToast": toast,
+  };
   const panel = (load(script.content, {
     ...api, "../i18n": i18n, "../mock/settings": settings,
     "../composables/useCastReceiverSettings": load(source("composables/useCastReceiverSettings.ts"), api),
@@ -70,17 +75,25 @@ const fixture = (initial: Status, language = "English") => {
     const app = createRenderer(element("body")).createApp(panel);
     app.mount(root);
     const nodes = () => descendants(root);
-    const control = () => {
+    const switchInput = () => {
       const input = nodes().find(node => node.tag === "input" && node.props.role === "switch");
       assert.ok(input);
-      return input.props;
+      return input;
     };
-    const nameField = () => nodes().find(node => node.props.id === "receiver-name")?.props;
+    const control = () => switchInput().props;
+    const nameInput = () => nodes().find(node => node.props.id === "receiver-name");
+    const nameField = () => nameInput()?.props;
+    const nameRow = () => descendants(nameInput()!.parent!);
+    const blur = () => (nameField()!.onBlur as () => void)();
     return {
-      control, nameField,
+      control, switchInput, nameField, blur,
+      nameRowText: () => nameRow().map(node => node.text).join(" "),
+      hasNameButton: () => nameRow().some(node => node.tag === "button"),
       edit: (value: string) => (nameField()!.onInput as (event: unknown) => void)({ target: { value } }),
-      saveDisabled: () => nodes().find(node => node.props.type === "submit")!.props.disabled,
-      submit: () => (nodes().find(node => node.tag === "form")!.props.onSubmit as (event: unknown) => void)({ preventDefault() {} }),
+      nameKey: (key: string, isComposing = false) => {
+        const handlers = nameField()!.onKeydown as ((event: unknown) => void)[];
+        for (const handler of handlers) handler({ key, isComposing, target: { blur } });
+      },
       toggle: (checked: boolean) => (control().onChange as (event: unknown) => void)({ target: { checked } }),
       enter: () => (control().onKeydown as (event: unknown) => void)({ key: "Enter", preventDefault() {} }),
       text: () => nodes().map(node => node.text).join(" "),
@@ -89,11 +102,11 @@ const fixture = (initial: Status, language = "English") => {
     };
   };
   const emit = (phase: string) => listeners.forEach(handler => handler({ payload: snapshot(phase) }));
-  return { open, backend, writes, names, listeners, emit };
+  return { open, backend, writes, names, listeners, emit, useAppToast: toast.useAppToast };
 };
 
 for (const android of [false, true]) {
-  test((android ? "Android" : "desktop") + " edits the receiver name without changing the switch", async t => {
+  test((android ? "Android" : "desktop") + " saves the receiver name on blur without changing the switch", async t => {
     t.mock.getter(navigator, "userAgent", () => android ? "Android" : "Macintosh");
     const f = fixture(snapshot(android ? "listening" : "disabled"), android ? "简体中文" : "English");
     const page = f.open();
@@ -103,15 +116,19 @@ for (const android of [false, true]) {
       page.toggle(true);
       await settle();
     }
-    assert.ok(page.text().includes(android ? "接收端名称" : "Receiver name"));
+    assert.ok(page.nameRowText().includes(android ? "正在广播" : "Discoverable as"));
+    assert.equal(page.nameField()?.autofocus, undefined);
+    assert.equal(page.hasNameButton(), false);
+    assert.equal(page.nameField()?.["aria-label"], android ? "接收端名称" : "Receiver name");
     assert.equal(page.nameField()?.value, "Living room");
-    assert.equal(page.saveDisabled(), true);
+    assert.doesNotMatch(page.text(), /Living room|Receiver name|接收端名称/);
     page.edit("  客厅 & 电视  ");
     f.emit("sending");
     await vue.nextTick();
     assert.equal(page.nameField()?.value, "  客厅 & 电视  ");
-    assert.equal(page.saveDisabled(), false);
-    page.submit();
+    assert.equal(page.hasNameButton(), false);
+    assert.deepEqual(f.names, []);
+    page.blur();
     await settle();
     assert.equal(page.nameField()?.value, "客厅 & 电视");
     assert.deepEqual(f.names, ["客厅 & 电视"]);
@@ -120,7 +137,6 @@ for (const android of [false, true]) {
     const reopened = f.open();
     await settle();
     assert.equal(reopened.nameField()?.value, "客厅 & 电视");
-    assert.match(reopened.text(), /客厅 & 电视/);
     reopened.close();
   });
 
@@ -147,6 +163,17 @@ for (const android of [false, true]) {
   });
 }
 
+test("only the receiver switch is inside the clickable label", async () => {
+  const page = fixture(snapshot("listening")).open();
+  await settle();
+  const label = page.switchInput().parent!;
+  assert.equal(label.tag, "label");
+  assert.ok(label.children.some(node => node.props.class === "panel__toggle-track"));
+  assert.ok(!descendants(label).some(node => node.text.trim()));
+  assert.notEqual(label.parent?.tag, "label");
+  page.close();
+});
+
 test("sending and network loss preserve the preference, and a delayed save cannot hide a live announcement", async () => {
   const f = fixture(snapshot("disabled"), "简体中文");
   const save = Promise.withResolvers<Status>();
@@ -159,7 +186,8 @@ test("sending and network loss preserve the preference, and a delayed save canno
   f.emit("listening");
   save.resolve(snapshot("starting"));
   await settle();
-  assert.match(page.text(), /正在广播.*Living room/);
+  assert.match(page.text(), /正在广播/);
+  assert.equal(page.nameField()?.value, "Living room");
   for (const [phase, text] of [["sending", "已暂停接收"], ["noNetwork", "等待连接局域网"], ["error", "正在重试"]]) {
     f.emit(phase);
     await vue.nextTick();
@@ -222,6 +250,133 @@ test("leaving settings while subscription is pending releases the late listener"
   assert.deepEqual(f.writes, []);
 });
 
+test("unchanged and cancelled names skip saving, and Enter respects IME composition", async () => {
+  const f = fixture(snapshot("listening"));
+  const page = f.open();
+  await settle();
+  page.blur();
+  page.edit("  Living room  ");
+  page.blur();
+  await vue.nextTick();
+  assert.equal(page.nameField()?.value, "Living room");
+  page.edit("Office");
+  page.nameKey("Escape");
+  page.blur();
+  await vue.nextTick();
+  assert.equal(page.nameField()?.value, "Living room");
+  page.edit("客厅");
+  page.nameKey("Enter", true);
+  assert.deepEqual(f.names, []);
+  page.nameKey("Enter");
+  await settle();
+  assert.deepEqual(f.names, ["客厅"]);
+  page.close();
+});
+
+test("a switch click that blurs the name waits for the rename before toggling", async () => {
+  const f = fixture(snapshot("listening"));
+  const save = Promise.withResolvers<Status>();
+  f.backend.rename = () => save.promise;
+  const page = f.open();
+  await settle();
+  page.edit("Office");
+  page.blur();
+  await vue.nextTick();
+  assert.equal(page.control().disabled, false);
+  page.toggle(false);
+  assert.deepEqual(f.writes, []);
+  save.resolve({ ...snapshot("listening"), deviceName: "Office" });
+  await settle();
+  assert.deepEqual(f.writes, [false]);
+  assert.equal(page.control().checked, false);
+  assert.equal(f.backend.current.deviceName, "Office");
+  page.close();
+});
+
+test("leaving settings with an unsaved name commits it once even without a blur event", async () => {
+  const f = fixture(snapshot("listening"));
+  const page = f.open();
+  await settle();
+  page.edit("Office");
+  page.close();
+  await settle();
+  assert.deepEqual(f.names, ["Office"]);
+});
+
+test("toggling after a failed rename keeps the error and does not advertise or resubmit the draft", async t => {
+  const f = fixture(snapshot("listening"));
+  const scope = vue.effectScope();
+  t.after(() => scope.stop());
+  const toast = scope.run(f.useAppToast)!;
+  const save = Promise.withResolvers<Status>();
+  f.backend.rename = () => save.promise;
+  const page = f.open();
+  await settle();
+  page.edit("Office");
+  page.blur();
+  page.toggle(false);
+  save.reject(Error("private data"));
+  await settle();
+  assert.equal(page.control().checked, false);
+  assert.match(page.text(), /Could not save the receiver name/);
+  page.toggle(true);
+  await settle();
+  assert.equal(page.nameField()?.value, "Office");
+  assert.equal(page.nameField()?.["aria-describedby"], "receiver-save-error");
+  assert.match(page.text(), /Could not save the receiver name/);
+  assert.match(page.text(), /Discoverable as\s+Living room/);
+  assert.doesNotMatch(page.nameRowText(), /Discoverable as/);
+  assert.equal(f.backend.current.deviceName, "Living room");
+  page.close();
+  await settle();
+  assert.deepEqual(f.names, ["Office"]);
+  assert.equal(toast.value, "");
+});
+
+test("a failed toggle and a failed rename can be cleared independently", async () => {
+  const f = fixture(snapshot("listening"));
+  f.backend.save = f.backend.rename = async () => { throw Error("private data"); };
+  const page = f.open();
+  await settle();
+  page.edit("Office");
+  page.blur();
+  await settle();
+  page.toggle(false);
+  await settle();
+  assert.match(page.text(), /Could not save the receiver setting/);
+  assert.match(page.text(), /Could not save the receiver name/);
+  page.nameKey("Escape");
+  await vue.nextTick();
+  assert.equal(page.nameField()?.value, "Living room");
+  assert.doesNotMatch(page.text(), /Could not save the receiver name/);
+  assert.match(page.text(), /Could not save the receiver setting/);
+  page.close();
+});
+
+for (const blur of [true, false]) {
+  test(`a failed ${blur ? "blur" : "unmount"} save notifies the user after leaving settings`, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const f = fixture(snapshot("listening"), blur ? "English" : "简体中文");
+    const scope = vue.effectScope();
+    t.after(() => scope.stop());
+    const toast = scope.run(f.useAppToast)!;
+    const save = Promise.withResolvers<Status>();
+    f.backend.rename = () => save.promise;
+    const page = f.open();
+    await settle();
+    page.edit("Office");
+    if (blur) page.blur();
+    page.close();
+    assert.equal(toast.value, "");
+    save.reject(Error("private data"));
+    await settle();
+    assert.deepEqual(f.names, ["Office"]);
+    assert.equal(toast.value, blur ? "Could not save the receiver name. Try again." : "无法保存接收端名称，请重试。");
+    t.mock.timers.tick(5000);
+    assert.equal(toast.value, "");
+  });
+}
+
 test("receiver names are validated by code point and failed saves preserve the draft", async () => {
   const f = fixture(snapshot("listening"));
   const page = f.open();
@@ -229,19 +384,19 @@ test("receiver names are validated by code point and failed saves preserve the d
   for (const invalid of ["  ", "A\u0000B", "电视".repeat(33), "A\ufffeB"]) {
     page.edit(invalid);
     await vue.nextTick();
-    assert.equal(page.saveDisabled(), true);
+    assert.equal(page.nameField()?.["aria-invalid"], true);
     assert.match(page.text(), /1–64/);
-    page.submit();
+    page.blur();
   }
   assert.deepEqual(f.names, []);
   const name = "📺".repeat(64);
   page.edit(name);
   const save = Promise.withResolvers<Status>();
   f.backend.rename = () => save.promise;
-  page.submit();
-  page.submit();
+  page.blur();
+  page.blur();
   await vue.nextTick();
-  assert.equal(page.control().disabled, true);
+  assert.equal(page.nameField()?.disabled, true);
   assert.deepEqual(f.names, [name]);
   save.reject(Error("private data"));
   await settle();
@@ -249,6 +404,11 @@ test("receiver names are validated by code point and failed saves preserve the d
   assert.doesNotMatch(page.text(), /private data/);
   assert.equal(page.nameField()?.value, name);
   assert.equal(page.control().disabled, false);
-  assert.equal(page.saveDisabled(), false);
+  assert.equal(page.nameField()?.disabled, false);
+  f.backend.rename = async deviceName => ({ ...snapshot("listening"), deviceName });
+  page.blur();
+  await settle();
+  assert.deepEqual(f.names, [name, name]);
+  assert.doesNotMatch(page.text(), /Could not save/);
   page.close();
 });

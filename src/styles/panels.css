@@ -786,7 +786,6 @@
 }
 
 .panel__receiver-header {
-    cursor: pointer;
     overflow-wrap: anywhere;
 }
 
@@ -806,18 +805,18 @@
 
 .panel__remote-toolbar.panel__receiver-name {
     display: grid;
-    grid-template-columns: auto minmax(0, 1fr) auto;
+    grid-template-columns: fit-content(55%) minmax(0, 1fr);
     align-items: center;
-    gap: 10px;
-    font-size: 13px;
+    column-gap: 9px;
 }
 
 .panel__receiver-name .panel__input {
     min-width: 0;
-    min-height: 36px;
+    max-width: 220px;
+    font-size: 12px;
 }
 
-.panel__receiver-name :is(input, button):focus-visible {
+.panel__receiver-name .panel__input:focus-visible {
     outline: 2px solid #508bff;
     outline-offset: 2px;
 }
@@ -952,6 +951,7 @@
 .panel__remote-error {
     margin: 0;
     padding: 10px 20px;
+    overflow-wrap: anywhere;
     border-top: 1px solid rgba(180, 35, 24, 0.14);
     color: #b42318;
     background: rgba(180, 35, 24, 0.05);
@@ -1122,11 +1122,6 @@
 }
 
 @media (max-width: 720px) {
-    .panel__receiver-header {
-        padding: 14px 12px;
-        gap: 12px;
-    }
-
     .panel__remote-header,
     .panel__remote-toolbar {
         align-items: flex-start;
@@ -1136,16 +1131,7 @@
         flex-direction: column;
     }
 
-    .panel__remote-toolbar.panel__receiver-name {
-        padding: 12px;
-        grid-template-columns: minmax(0, 1fr) auto;
-    }
-
-    .panel__receiver-name label {
-        grid-column: 1 / -1;
-    }
-
-    .panel__receiver-name :is(input, button) {
+    .panel__receiver-name .panel__input {
         min-height: 44px;
     }
 
@@ -2362,6 +2348,11 @@
 :root:is([data-theme="dark"], [data-theme="graphite"]) .panel__remote-toolbar {
     border-top-color: rgba(255, 255, 255, 0.09);
     background: rgba(255, 255, 255, 0.025);
+}
+
+:root:not([data-theme]) .panel__remote-error,
+:root:is([data-theme="dark"], [data-theme="graphite"]) .panel__remote-error {
+    color: #ff9b9b;
 }
 
 :root:not([data-theme]) .panel__remote-device-count,
