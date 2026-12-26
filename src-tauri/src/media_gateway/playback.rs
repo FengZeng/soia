@@ -77,6 +77,13 @@ pub(crate) enum PlaybackEntryEnd {
 }
 
 impl PlaybackEntries {
+    pub(crate) fn hls_live_status(&self) -> Option<bool> {
+        let entry_id = self.current?;
+        let sources = ACTIVE_MEDIA_SOURCES.lock().ok()?;
+        let current = sources.as_ref().filter(|s| s.entry_id == entry_id)?;
+        current.active.iter().filter_map(|source| source.hls_live_status()).max()
+    }
+
     pub(crate) fn start(&mut self, id: Option<i64>) {
         if let Some(previous) = self.redirect_from.take() {
             // Use the actual START_FILE ID. A replacement load has already

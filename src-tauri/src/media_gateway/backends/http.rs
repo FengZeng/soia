@@ -15,7 +15,7 @@ use futures_util::future::BoxFuture;
 use log::{debug, warn};
 use reqwest::header::{ACCEPT_RANGES, CONTENT_RANGE, CONTENT_TYPE};
 use reqwest::{Client, Response, StatusCode};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tauri::AppHandle;
 use tokio::io::AsyncWriteExt;
@@ -32,6 +32,8 @@ pub(in crate::media_gateway) struct HttpMediaSourceBackend {
     download_speed_meter: DownloadSpeedMeterHandle,
     cast_endpoint: Option<CastMediaEndpoint>,
     loopback_playlist: OnceLock<hls::LoopbackPlaylist>,
+    // A master and all renditions fetched for this playback share the same evidence.
+    hls_live: Arc<Mutex<Option<bool>>>,
 }
 
 struct AudioChoices {
@@ -56,6 +58,7 @@ impl HttpMediaSourceBackend {
             download_speed_meter: new_download_speed_meter(),
             cast_endpoint: None,
             loopback_playlist: OnceLock::new(),
+            hls_live: Default::default(),
         }
     }
 
@@ -144,6 +147,10 @@ impl MediaSourceBackend for HttpMediaSourceBackend {
 
     fn playlist_children(&self) -> Vec<String> {
         self.loopback_playlist.get().map_or_else(Vec::new, hls::LoopbackPlaylist::children)
+    }
+
+    fn hls_live_status(&self) -> Option<bool> {
+        *self.hls_live.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     fn handle<'a>(

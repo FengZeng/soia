@@ -35,6 +35,29 @@ const deferred = () => {
   return { promise, resolve };
 };
 
+test("arrow keys respect the same seek capability as the timeline", async () => {
+  const canSeek = ref(false);
+  const seeks: number[] = [];
+  const player = {
+    canSeek,
+    state: {
+      media: { isFileLoaded: true, isLivePlayback: true },
+      playback: { duration: 900, volume: 100 },
+      window: { isFullscreen: false },
+    },
+    togglePlayPause: async () => {},
+    setVolume: async () => {},
+    seekRelative: async (seconds: number) => { seeks.push(seconds); },
+  };
+  const { onKeydown } = usePlaybackShortcuts(player, async () => {}, async () => {}, () => {});
+  const left = { code: "ArrowLeft", preventDefault() {} } as KeyboardEvent;
+  await onKeydown(left);
+  assert.deepEqual(seeks, []);
+  canSeek.value = true;
+  await onKeydown(left);
+  assert.deepEqual(seeks, [-5]);
+});
+
 test("Escape during a pending fullscreen exit does not reenter fullscreen", async () => {
   const state = {
     media: { url: "video.mp4", isFileLoaded: true, isLivePlayback: false },
@@ -58,7 +81,7 @@ test("Escape during a pending fullscreen exit does not reenter fullscreen", asyn
     },
   }, { execute: async () => assert.fail("Unexpected playback command") });
   const { onKeydown } = usePlaybackShortcuts(
-    { state, ...commands }, commands.toggleFullscreen, commands.exitFullscreen, () => {},
+    { state, canSeek: ref(true), ...commands }, commands.toggleFullscreen, commands.exitFullscreen, () => {},
   );
 
   const automaticExit = commands.exitFullscreen();

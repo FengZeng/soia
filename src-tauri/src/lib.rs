@@ -14,6 +14,7 @@ mod core;
 mod ffmpeg;
 mod check_update;
 mod commands;
+mod hls;
 mod logging;
 mod media_extensions;
 mod media_gateway;

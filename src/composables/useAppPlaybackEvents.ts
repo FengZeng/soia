@@ -17,7 +17,6 @@ type PlayerApi = {
             url: string;
             title: string;
             isFileLoaded: boolean;
-            isLivePlayback: boolean;
         };
         playback: {
             duration: number;
@@ -61,6 +60,7 @@ type UseAppPlaybackEventsOptions = {
     player: PlayerApi;
     tracks: TracksApi;
     history: HistoryApi;
+    historyLiveStatus: Readonly<Ref<boolean | undefined>>;
     nowPlaying: NowPlayingApi;
     pendingResume: Ref<PendingResume | null>;
     isLoopOne: Ref<boolean>;
@@ -71,6 +71,7 @@ export const useAppPlaybackEvents = ({
     player,
     tracks,
     history,
+    historyLiveStatus,
     nowPlaying,
     pendingResume,
     isLoopOne,
@@ -92,7 +93,7 @@ export const useAppPlaybackEvents = ({
             resumePosition,
             player.state.playback.duration,
             player.state.media.title,
-            player.state.media.isLivePlayback,
+            historyLiveStatus.value,
         );
         void player.setLoopFile(isLoopOne.value);
         finishLoading();
@@ -116,7 +117,7 @@ export const useAppPlaybackEvents = ({
             player.state.playback.duration,
             payload.is_playing,
             player.state.media.title,
-            player.state.media.isLivePlayback,
+            historyLiveStatus.value,
         );
     };
 

@@ -168,6 +168,9 @@ export const usePlaybackHistory = () => {
     const findEntry = (path: string): HistoryEntry | undefined =>
         history.value.find((item) => item.path === path);
 
+    const wasLivePlayback = (path: string) =>
+        findEntry(normalizePlaybackKey(path))?.isLivePlayback === true;
+
     const createEntry = (
         path: string,
         position: number,
@@ -196,7 +199,7 @@ export const usePlaybackHistory = () => {
         position: number,
         duration: number,
         title: string,
-        isLivePlayback: boolean,
+        isLivePlayback: boolean | undefined,
         existing?: HistoryEntry,
     ): HistoryEntry =>
         createEntry(
@@ -204,17 +207,13 @@ export const usePlaybackHistory = () => {
             position,
             duration,
             existing?.isPinned ?? false,
-            resolveIsLivePlayback(existing, isLivePlayback),
+            // An explicit VOD result supersedes an earlier live hint for the same URL.
+            isLivePlayback ?? existing?.isLivePlayback ?? false,
             normalizeTrackList(existing?.externalAudioTracks),
             normalizeTrackList(existing?.externalSubTracks),
             title.trim() || existing?.title || "",
             existing?.id,
         );
-
-    const resolveIsLivePlayback = (
-        existing: HistoryEntry | undefined,
-        isLivePlayback: boolean,
-    ) => isLivePlayback || existing?.isLivePlayback === true;
 
     const queueProgressForSave = (entry: HistoryEntry) => {
         pendingProgressEntry = entry;
@@ -225,7 +224,7 @@ export const usePlaybackHistory = () => {
         position: number,
         duration: number,
         title: string,
-        isLivePlayback: boolean,
+        isLivePlayback: boolean | undefined,
         allowZero = false,
     ): HistoryEntry | null => {
         const existing = findEntry(path);
@@ -251,7 +250,7 @@ export const usePlaybackHistory = () => {
         position: number,
         duration = 0,
         title = "",
-        isLivePlayback = false,
+        isLivePlayback?: boolean,
     ) => {
         if (!path) return;
         const normalizedPath = normalizePlaybackKey(path);
@@ -274,7 +273,7 @@ export const usePlaybackHistory = () => {
         duration: number,
         isPlaying: boolean,
         title = "",
-        isLivePlayback = false,
+        isLivePlayback?: boolean,
     ) => {
         const cast = isCastOutput.value;
         if (!path || (!isPlaying && !cast)) return;
@@ -305,7 +304,7 @@ export const usePlaybackHistory = () => {
         position: number,
         duration = 0,
         title = "",
-        isLivePlayback = false,
+        isLivePlayback?: boolean,
     ) => {
         if (!path) return;
         const normalizedPath = normalizePlaybackKey(path);
@@ -416,6 +415,7 @@ export const usePlaybackHistory = () => {
         history,
         isReady,
         isCastOutput,
+        wasLivePlayback,
         loadHistory,
         markPlaybackStarted,
         recordProgress,

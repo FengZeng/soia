@@ -28,6 +28,7 @@ type TracksApi = {
 
 type HistoryApi = {
     isCastOutput: Readonly<Ref<boolean>>;
+    wasLivePlayback: (path: string) => boolean;
     recordStop: (
         path: string,
         position: number,
@@ -194,6 +195,18 @@ export const usePlaybackFlow = ({
     const livePlaybackKeys = new Set<string>();
     const nonLivePlaybackKeys = new Set<string>();
     const livePlaybackPlaylistEntryCounts = new Map<string, number>();
+    const hlsTimeline = ref<PlaybackEventIdentity["hls"]>();
+    // Direct IPTV links lose the importing M3U's live hint when reopened.
+    // Only a confirmed HLS recording can clear an existing live history flag.
+    const historyLiveStatus = computed(() =>
+        hlsTimeline.value?.isLive ?? (player.state.media.isLivePlayback || undefined),
+    );
+    const canSeek = computed(() => {
+        const hls = hlsTimeline.value;
+        if (!hls || history.isCastOutput.value) return !player.state.media.isLivePlayback;
+        const duration = player.state.playback.duration;
+        return hls.seekable && Number.isFinite(duration) && duration > 0;
+    });
     const playlistSourceClientId = typeof crypto !== "undefined" && crypto.randomUUID
         ? `desktop-playlist-source-${crypto.randomUUID()}`
         : `desktop-playlist-source-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
@@ -221,6 +234,7 @@ export const usePlaybackFlow = ({
     };
 
     const resetPlaybackTimeline = () => {
+        hlsTimeline.value = undefined;
         player.state.media.isFileLoaded = false;
         player.state.playback.currentTime = 0;
         player.state.playback.duration = 0;
@@ -235,7 +249,8 @@ export const usePlaybackFlow = ({
     };
 
     const updateLivePlaybackForDuration = (duration: number) => {
-        if (!player.state.media.isLivePlayback) return;
+        // A live HLS rendition may have a long DVR window, even inside a one-entry M3U.
+        if (hlsTimeline.value || !player.state.media.isLivePlayback) return;
         if (
             !Number.isFinite(duration) ||
             duration <= SINGLE_ENTRY_PLAYLIST_VOD_DURATION_SECONDS
@@ -258,6 +273,7 @@ export const usePlaybackFlow = ({
         if (nonLivePlaybackKeys.has(playbackKey)) return false;
         return (
             livePlaybackKeys.has(playbackKey) ||
+            history.wasLivePlayback(playbackKey) ||
             isLikelyLivePlaybackSource(playbackKey)
         );
     };
@@ -483,6 +499,11 @@ export const usePlaybackFlow = ({
         player.state.media.url = playbackKey;
     };
 
+    const resetExternalTimeline = (playbackKey: string) => {
+        hlsTimeline.value = undefined;
+        player.state.media.isLivePlayback = shouldTreatAsLivePlayback(playbackKey);
+    };
+
     const onPlaybackLoadStarted = ({ generation, playbackKey, requestId, revision, continuationOf }: PlaybackLoadStartedPayload) => {
         if (isRetiredLoadGeneration(generation) || isUnrelatedContinuation(generation, continuationOf)) return;
         const isLocalRequest = requestId?.startsWith(`${playlistSourceClientId}-`);
@@ -490,6 +511,7 @@ export const usePlaybackFlow = ({
         const isCurrentGeneration = generation === currentLoadGeneration;
         if (isCurrentGeneration && minimumSourceRevision !== null && revision < minimumSourceRevision) return;
         if (!isCurrentGeneration) {
+            if (!isLocalRequest) resetExternalTimeline(playbackKey);
             if (!isLocalRequest && continuationOf === undefined) {
                 loadRequestId += 1;
                 pendingLoadRequest = null;
@@ -550,6 +572,7 @@ export const usePlaybackFlow = ({
             }
         }
         if (currentLoadGeneration !== generation) {
+            if (!isLocalRequest) resetExternalTimeline(playbackKey);
             minimumSourceRevision = null;
             completedLoadGeneration = null;
             if (continuationOf !== undefined) beginLoading(playbackKey);
@@ -577,6 +600,10 @@ export const usePlaybackFlow = ({
             identity.playbackKey !== currentPreparedKey
         ) return false;
         completedLoadGeneration = identity.generation;
+        if (identity.hls) {
+            hlsTimeline.value = identity.hls;
+            player.state.media.isLivePlayback = identity.hls.isLive;
+        }
         return true;
     };
 
@@ -626,7 +653,7 @@ export const usePlaybackFlow = ({
         if (isLoading.value) {
             loadingUrl.value = playbackKey;
         }
-        if (result.isLivePlayback) {
+        if (!hlsTimeline.value && result.isLivePlayback) {
             player.state.media.isLivePlayback = true;
         }
         applyResolvedMediaTitle(playbackKey, result.title, requestedKey, preferredTitle);
@@ -720,14 +747,15 @@ export const usePlaybackFlow = ({
         }
         pendingLoadRequest = null;
         const playbackKey = result.playbackKey?.trim() || requestedKey;
-        const isLivePlayback = prepared.type === "clientActionRequired"
+        const liveHint = prepared.type === "clientActionRequired"
             ? prepared.isLivePlayback ?? result.isLivePlayback
             : result.isLivePlayback;
-        const playlistEntryCount = prepared.type === "clientActionRequired"
-            ? prepared.playlistEntryCount
-            : prepared.playlistEntryCount;
-        if (playbackKey) {
-            setEventSource(playbackKey, true);
+        const playlistEntryCount = prepared.playlistEntryCount;
+        if (playbackKey) setEventSource(playbackKey, true);
+        // file_loaded can beat the command response. Its rendition takes precedence.
+        if (!hlsTimeline.value) {
+            const isLivePlayback = liveHint || history.wasLivePlayback(playbackKey);
+            player.state.media.isLivePlayback = isLivePlayback;
             if (isLivePlayback) {
                 livePlaybackKeys.add(playbackKey);
                 nonLivePlaybackKeys.delete(playbackKey);
@@ -743,7 +771,6 @@ export const usePlaybackFlow = ({
                 rememberNonLivePlaybackSource(playbackKey);
             }
         }
-        player.state.media.isLivePlayback = isLivePlayback;
         applyResolvedMediaTitle(playbackKey, result.title, requestedKey, preferredTitle);
         return result;
     };
@@ -825,6 +852,7 @@ export const usePlaybackFlow = ({
         clearLoadError();
         player.state.media.url = value;
         player.state.media.title = "";
+        hlsTimeline.value = undefined;
         player.state.media.isLivePlayback = false;
         finishLoading();
         player.state.playback.isBuffering = false;
@@ -848,7 +876,8 @@ export const usePlaybackFlow = ({
 
     const onStopPlayback = async () => {
         const wasCasting = history.isCastOutput.value;
-        const { url, title, isLivePlayback } = player.state.media;
+        const { url, title } = player.state.media;
+        const isLivePlayback = historyLiveStatus.value;
         const { currentTime, duration } = player.state.playback;
         rememberCancelledSources(url, currentLoadGeneration);
         const stopRequestId = ++loadRequestId;
@@ -885,15 +914,12 @@ export const usePlaybackFlow = ({
         }
 
         hideHistory.value = false;
-        player.state.media.isFileLoaded = false;
+        resetPlaybackTimeline();
         player.state.media.isLivePlayback = false;
         player.state.media.title = "";
         player.state.playback.isPlaying = false;
         player.state.playback.isBuffering = false;
         player.state.playback.downloadSpeedBps = 0;
-        player.state.playback.currentTime = 0;
-        player.state.playback.duration = 0;
-        player.state.playback.bufferedTime = 0;
         player.state.playback.videoBitrate = 0;
         player.state.playback.hwdecCurrent = "";
         tracks.resetTracks();
@@ -933,6 +959,8 @@ export const usePlaybackFlow = ({
         loadingUrl,
         pendingResume,
         castMirrorPending,
+        canSeek,
+        historyLiveStatus,
         hideHistory,
         isLoadingForCurrentUrl,
         playPath,

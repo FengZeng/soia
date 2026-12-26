@@ -13,6 +13,7 @@ const props = defineProps<{
     currentTime: number;
     duration: number;
     isLivePlayback: boolean;
+    canSeek: boolean;
     progressPercent: number;
     bufferedPercent: number;
     volume: number;
@@ -257,7 +258,7 @@ onUnmounted(() => {
     >
         <div class="player-controls-content">
             <SeekBar
-                v-if="!isLivePlayback"
+                v-if="canSeek"
                 :duration="duration"
                 :progress-percent="progressPercent"
                 :buffered-percent="bufferedPercent"

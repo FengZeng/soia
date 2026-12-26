@@ -5,6 +5,7 @@ use tauri::{Emitter, Manager};
 
 use crate::core::playback_loading::{DownloadedPlaybackFallback, PendingPlaybackLoad};
 use crate::core::playback_service::{PlaybackOutputTarget, PlaybackService};
+use crate::hls::ParsedPlaylistMetadata;
 use crate::playback_source::bilibili;
 use crate::playback_source::load::SourceLoadTarget;
 use crate::protocol::{
@@ -739,7 +740,8 @@ async fn prepare_playlist_source_operation_data(
         return Ok(direct_playlist_source_playback(
             source.clone(),
             preferred_title,
-            Some(is_live_hls_playlist(&parsed.metadata)),
+            // Keep controls conservative until file_loaded supplies the selected rendition.
+            Some(parsed.metadata.live_status().unwrap_or(true)),
             None,
         ));
     }
@@ -849,11 +851,6 @@ fn is_playlist_source(source: &str) -> bool {
     path.ends_with(".m3u") || path.ends_with(".m3u8")
 }
 
-fn is_live_hls_playlist(metadata: &ParsedPlaylistMetadata) -> bool {
-    !metadata.has_end_list
-        && !matches!(metadata.playlist_type.as_deref(), Some(value) if value.eq_ignore_ascii_case("VOD"))
-}
-
 fn playlist_name_from_source(source: &str) -> Option<String> {
     let path = url::Url::parse(source)
         .ok()
@@ -931,6 +928,7 @@ pub(crate) struct PreparedSourceLoad {
     requested_start: Option<f64>,
     auto_play: bool,
     prepared: crate::playback_source::load::PreparedPlaybackSource,
+    local_hls_live: Option<bool>,
     effective_title: Option<String>,
     playlist_id: Option<String>,
     continuation_of: Option<u64>,
@@ -1124,6 +1122,11 @@ async fn prepare_source_load_inner(
         state.playback_load_coordinator.record_resolution_error(generation, error.clone());
     }
     let effective_title = preferred_title.or(prepared.title.clone());
+    let local_hls_live = if publish_preparation && source_key == prepared.playback_url {
+        crate::playback_source::load::local_hls_live_status(&source_key).await
+    } else {
+        None
+    };
     Ok(Some(PreparedSourceLoad {
         generation,
         source_key,
@@ -1131,6 +1134,7 @@ async fn prepare_source_load_inner(
         requested_start: payload.resume_position,
         auto_play: payload.auto_play,
         prepared,
+        local_hls_live,
         effective_title,
         playlist_id: payload.playback_playlist_id,
         continuation_of: None,
@@ -1172,7 +1176,7 @@ pub(crate) fn commit_source_load_locked(
     });
     let PreparedSourceLoad {
         generation, source_key, request_id, auto_play, prepared, effective_title, playlist_id,
-        continuation_of, ..
+        continuation_of, local_hls_live, ..
     } = source;
     let download_fallback = (prepared.is_local_download && cast.is_none()).then(|| {
         DownloadedPlaybackFallback {
@@ -1225,7 +1229,7 @@ pub(crate) fn commit_source_load_locked(
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 pending_loads.push_back(PendingPlaybackLoad {
-                    generation, key: source_key.clone(), deferred_start,
+                    generation, key: source_key.clone(), deferred_start, local_hls_live,
                 });
             }
             let dispatch_started = Instant::now();
@@ -1397,6 +1401,7 @@ async fn retry_download_playback_online(
         requested_start: Some(resume_position),
         auto_play,
         prepared,
+        local_hls_live: None,
         effective_title,
         playlist_id: None,
         continuation_of: Some(failed_generation),
@@ -1480,6 +1485,7 @@ mod tests {
         let mut load = super::PreparedSourceLoad {
             generation: 2, source_key: "episode.mp4".into(), request_id: None,
             requested_start: None, auto_play: true, prepared: prepared_source(),
+            local_hls_live: None,
             effective_title: None, playlist_id: None, continuation_of: None,
         };
         assert_eq!(load.start_at_commit(read_history), (100.0, None));
@@ -1760,15 +1766,6 @@ pub(crate) struct ParsedPlaylistEntry {
     icon: Option<String>,
 }
 
-#[derive(Serialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct ParsedPlaylistMetadata {
-    has_end_list: bool,
-    playlist_type: Option<String>,
-    target_duration: Option<f64>,
-    has_hls_tags: bool,
-}
-
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ParsedPlaylistFile {
@@ -1863,19 +1860,6 @@ fn parse_extinf_icon(line: &str, base: &PlaylistBase<'_>) -> Option<String> {
         .and_then(|raw| resolve_playlist_entry_path(base, &raw))
 }
 
-fn parse_playlist_type(line: &str) -> Option<String> {
-    let value = line.split_once(':')?.1.trim();
-    if value.is_empty() {
-        None
-    } else {
-        Some(value.to_ascii_uppercase())
-    }
-}
-
-fn parse_target_duration(line: &str) -> Option<f64> {
-    line.split_once(':')?.1.trim().parse::<f64>().ok()
-}
-
 fn parse_m3u_playlist(content: &str, base: &PlaylistBase<'_>) -> ParsedPlaylistFile {
     let mut entries = Vec::new();
     let mut pending_title: Option<String> = None;
@@ -1892,23 +1876,8 @@ fn parse_m3u_playlist(content: &str, base: &PlaylistBase<'_>) -> ParsedPlaylistF
             pending_icon = parse_extinf_icon(stripped, base);
             continue;
         }
-        if trimmed.starts_with("#EXT-X-") {
-            metadata.has_hls_tags = true;
-            if trimmed.eq_ignore_ascii_case("#EXT-X-ENDLIST") {
-                metadata.has_end_list = true;
-            } else if trimmed
-                .to_ascii_uppercase()
-                .starts_with("#EXT-X-PLAYLIST-TYPE:")
-            {
-                metadata.playlist_type = parse_playlist_type(trimmed);
-            } else if trimmed
-                .to_ascii_uppercase()
-                .starts_with("#EXT-X-TARGETDURATION:")
-            {
-                metadata.target_duration = parse_target_duration(trimmed);
-            }
-        }
         if trimmed.starts_with('#') {
+            metadata.observe_tag(trimmed);
             continue;
         }
 
@@ -2021,10 +1990,7 @@ pub(crate) fn prepare_playlist_import(
 
 #[cfg(test)]
 mod playlist_source_tests {
-    use super::{
-        is_live_hls_playlist, is_playlist_source, parse_m3u_playlist, ParsedPlaylistMetadata,
-        PlaylistBase,
-    };
+    use super::{is_playlist_source, parse_m3u_playlist, PlaylistBase};
     use std::path::Path;
 
     #[test]
@@ -2107,24 +2073,30 @@ mod playlist_source_tests {
     }
 
     #[test]
+    fn master_defers_live_status_even_with_only_one_variant() {
+        let parsed = parse_m3u_playlist(
+            "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1920x1080\n2000kb/hls/index.m3u8\n",
+            &PlaylistBase::Remote(url::Url::parse("https://media.example/index.m3u8").unwrap()),
+        );
+        assert_eq!(parsed.entries.len(), 1);
+        assert!(parsed.metadata.is_master);
+        assert_eq!(parsed.metadata.live_status(), None);
+    }
+
+    #[test]
     fn classifies_hls_live_and_vod_from_core_metadata() {
-        assert!(is_live_hls_playlist(&ParsedPlaylistMetadata {
-            has_end_list: false,
-            playlist_type: None,
-            target_duration: Some(6.0),
-            has_hls_tags: true,
-        }));
-        assert!(!is_live_hls_playlist(&ParsedPlaylistMetadata {
-            has_end_list: true,
-            playlist_type: None,
-            target_duration: Some(6.0),
-            has_hls_tags: true,
-        }));
-        assert!(!is_live_hls_playlist(&ParsedPlaylistMetadata {
-            has_end_list: false,
-            playlist_type: Some("VOD".to_string()),
-            target_duration: Some(6.0),
-            has_hls_tags: true,
-        }));
+        for (tag, live) in [
+            ("", true),
+            ("#EXT-X-PLAYLIST-TYPE:EVENT", true),
+            ("#EXT-X-ENDLIST", false),
+            ("#EXT-X-PLAYLIST-TYPE:vod", false),
+            ("#EXT-X-PLAYLIST-TYPE:EVENT\n#EXT-X-ENDLIST", false),
+        ] {
+            let parsed = parse_m3u_playlist(
+                &format!("#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\nsegment.ts\n{tag}\n"),
+                &PlaylistBase::Local(Path::new("/media")),
+            );
+            assert_eq!(parsed.metadata.live_status(), Some(live), "{tag}");
+        }
     }
 }

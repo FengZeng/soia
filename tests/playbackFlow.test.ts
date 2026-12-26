@@ -42,6 +42,9 @@ const { usePlaybackLoadingState } = loadModule(fileURLToPath(
 const { useAppPlaybackEvents } = loadModule(fileURLToPath(
   new URL("../src/composables/useAppPlaybackEvents.ts", import.meta.url),
 )) as typeof import("../src/composables/useAppPlaybackEvents.ts");
+const { usePlaybackSeekActions } = loadModule(fileURLToPath(
+  new URL("../src/composables/usePlaybackSeekActions.ts", import.meta.url),
+)) as typeof import("../src/composables/usePlaybackSeekActions.ts");
 
 const deferred = <T>() => {
   let resolve!: (value: T) => void;
@@ -74,7 +77,8 @@ const fixture = (options: {
   onPlaybackIntent?: () => Promise<void>;
   confirmation?: ReturnType<typeof deferred<{ shouldCreate: boolean; name: string }>>;
   stopPlayback?: PlayerApi["stopPlayback"];
-  createHistory?: () => Parameters<typeof usePlaybackFlow>[0]["history"];
+  createHistory?: () => Parameters<typeof usePlaybackFlow>[0]["history"] &
+    Parameters<typeof useAppPlaybackEvents>[0]["history"];
   recordStop?: Parameters<typeof usePlaybackFlow>[0]["history"]["recordStop"];
   restoreWindowAfterStop?: (isCurrent: () => boolean) => Promise<void>;
 } = {}) => {
@@ -114,12 +118,15 @@ const fixture = (options: {
     },
   };
   let flow!: ReturnType<typeof usePlaybackFlow>;
+  let history: ReturnType<NonNullable<typeof options.createHistory>> | undefined;
   const app = renderer.createApp({ setup: () => {
+    history = options.createHistory?.();
     flow = usePlaybackFlow({
       isMacOS: false, player, playlistSourceClient, loadingState: loading,
       tracks: { resetTracks: () => {} },
-      history: options.createHistory?.() ?? {
-        isCastOutput: ref(false), updateTitle: () => {}, recordStop: options.recordStop ?? (async () => {}),
+      history: history ?? {
+        isCastOutput: ref(false), wasLivePlayback: () => false,
+        updateTitle: () => {}, recordStop: options.recordStop ?? (async () => {}),
       },
       nowPlaying: { clearArtwork: () => {}, clearNowPlaying: () => {} },
       hideAllMenus: () => {}, isInfoOpen: ref(false), onPlaybackIntent: options.onPlaybackIntent,
@@ -137,7 +144,8 @@ const fixture = (options: {
   const playbackEvents = useAppPlaybackEvents({
     player,
     tracks: { applyExternalTracksForUrl: async () => {} },
-    history: {
+    historyLiveStatus: flow.historyLiveStatus,
+    history: history ?? {
       markPlaybackStarted: (url, position) => { started.push({ url, position }); },
       recordProgress: () => {},
     },
@@ -166,6 +174,86 @@ const fixture = (options: {
 const sourceA = "https://media.example/previous.mp4";
 const sourceB = "/media/B.mp4";
 const sourceC = "/media/C.mp4";
+
+test("the HLS rendition overrides the master hint regardless of file_loaded and command order", async () => {
+  for (const loadedFirst of [false, true]) {
+    const f = fixture();
+    try {
+      const playbackKey = "https://media.example/index.m3u8";
+      const opening = f.flow.openSelectedPaths([playbackKey]);
+      await settle();
+      const prepare = f.preparations[0];
+      const identity = { generation: 1, playbackKey };
+      f.flow.onPlaybackLoadPrepared({ ...identity, resumePosition: 0, requestId: prepare.clientId });
+      const loaded = () => f.fileLoaded({ ...identity, hls: { isLive: false, seekable: true } });
+      if (loadedFirst) assert.ok(loaded());
+      prepare.resolve({
+        type: "completed", playlistEntryCount: null, result: { ...result(playbackKey), isLivePlayback: true },
+      });
+      await opening;
+      if (!loadedFirst) {
+        assert.equal(f.flow.canSeek.value, false);
+        assert.ok(loaded());
+      }
+      assert.equal(f.player.state.media.isLivePlayback, false);
+      assert.equal(f.flow.canSeek.value, false, "wait for the duration snapshot");
+      f.player.state.playback.duration = 15;
+      assert.equal(f.flow.canSeek.value, true, "short recordings are also VOD");
+      f.player.state.playback.duration = 5897.304;
+      assert.ok(f.playbackRestart(identity));
+      assert.equal(f.flow.canSeek.value, true);
+      const positions: number[] = [];
+      f.player.seek = async (position) => { positions.push(position); };
+      const actions = usePlaybackSeekActions({ player: f.player, ...f.flow });
+      await actions.onSeek(1800);
+      assert.deepEqual(positions, [1800]);
+    } finally { f.dispose(); }
+  }
+});
+
+test("live HLS keeps its badge and only a full finite DVR timeline permits seeking", async () => {
+  const f = fixture();
+  try {
+    const playbackKey = "https://media.example/channel.m3u8";
+    const identity = { generation: 1, playbackKey };
+    const opening = f.flow.openSelectedPaths(["/media/channels.m3u"]);
+    await settle();
+    const prepare = f.preparations[0];
+    f.flow.onPlaybackLoadPrepared({ ...identity, resumePosition: 0, requestId: prepare.clientId });
+    prepare.resolve({
+      type: "completed", playlistEntryCount: 1, result: { ...result(playbackKey), isLivePlayback: true },
+    });
+    await opening;
+    assert.ok(f.fileLoaded({ ...identity, hls: { isLive: true, seekable: false } }));
+    f.player.state.playback.duration = 3600;
+    f.flow.updateLivePlaybackForDuration(3600);
+    assert.equal(f.player.state.media.isLivePlayback, true);
+    assert.equal(f.flow.canSeek.value, false);
+    const actions = usePlaybackSeekActions({ player: f.player, ...f.flow });
+    f.player.seek = f.player.seekRelative = async () => assert.fail("cache-only seek");
+    await actions.onSeek(90);
+    await actions.onSeekRelative(-5);
+
+    const next = { generation: 2, playbackKey };
+    f.flow.onPlaybackLoadPrepared({ ...next, resumePosition: 0 });
+    assert.ok(f.fileLoaded({ ...next, hls: { isLive: true, seekable: true } }));
+    assert.equal(f.fileLoaded({ ...identity, hls: { isLive: false, seekable: true } }), false);
+    for (const duration of [0, -1, Number.NaN, Infinity]) {
+      f.player.state.playback.duration = duration;
+      assert.equal(f.flow.canSeek.value, false);
+    }
+    f.player.state.playback.duration = 1200;
+    f.flow.updateLivePlaybackForDuration(1200);
+    assert.equal(f.player.state.media.isLivePlayback, true);
+    assert.equal(f.flow.canSeek.value, true);
+
+    f.flow.onPlaybackLoadStarted({ generation: 3, playbackKey: sourceB, revision: 30, requestId: null });
+    assert.equal(f.player.state.media.isLivePlayback, false);
+    assert.equal(f.flow.historyLiveStatus.value, undefined, "a default false is not evidence of a recording");
+    f.player.state.playback.duration = 0;
+    assert.equal(f.flow.canSeek.value, true, "normal files retain their original controls");
+  } finally { f.dispose(); }
+});
 
 test("a receiver-accepted episode finishes loading without a local file_loaded event", () => {
   for (const preparedFirst of [false, true]) {
@@ -717,7 +805,7 @@ test("window restoration and stop finish before a delayed history write that fai
   }
 });
 
-test("cast progress stays in memory through pause, seek and stop without overwriting Core history", async () => {
+const historyFixture = () => {
   const initial: CastSnapshotDto = {
     revision: 0, phase: "idle", sessionId: null, mediaTitle: null, device: null, lastError: null,
     position: 0, duration: 0, volume: 100, muted: false, seekable: false,
@@ -727,9 +815,9 @@ test("cast progress stays in memory through pause, seek and stop without overwri
   const setPhase = (phase: CastSnapshotDto["phase"], sessionId: string | null = "cast") =>
     publish({ ...initial, phase, sessionId, revision: ++revision });
   const commands: string[] = [];
-  const { usePlaybackHistory } = loadModule(fileURLToPath(
-    new URL("../src/composables/usePlaybackHistory.ts", import.meta.url),
-  ), {
+  const historyPath = fileURLToPath(new URL("../src/composables/usePlaybackHistory.ts", import.meta.url));
+  moduleCache.delete(historyPath);
+  const { usePlaybackHistory } = loadModule(historyPath, {
     "../core-client/tauriCastingClient": { tauriCastingClient: {
       subscribe: (listener: typeof publish) => { publish = listener; return () => {}; },
       getSnapshot: async () => initial,
@@ -738,6 +826,64 @@ test("cast progress stays in memory through pause, seek and stop without overwri
     } },
     "@tauri-apps/api/core": { invoke: async (command: string) => { commands.push(command); return []; } },
   }) as typeof import("../src/composables/usePlaybackHistory.ts");
+  return { usePlaybackHistory, setPhase, commands };
+};
+
+test("a confirmed recording clears an old live badge while an omitted status preserves it", async () => {
+  const { usePlaybackHistory } = historyFixture();
+  let history!: ReturnType<typeof usePlaybackHistory>;
+  const f = fixture({ createHistory: () => history = usePlaybackHistory() });
+  try {
+    await settle();
+    const path = "https://media.example/index.m3u8";
+    history.markPlaybackStarted(path, 0, 0, "Channel", true);
+    history.markPlaybackStarted(path, 0);
+    assert.equal(history.history.value[0].isLivePlayback, true);
+    history.markPlaybackStarted(path, 0, 5897.304, "Recording", false);
+    assert.equal(history.history.value[0].isLivePlayback, false);
+  } finally { f.dispose(); }
+});
+
+test("IPTV history survives a direct load without HLS evidence, but confirmed recordings clear it", async () => {
+  for (const [playbackKey, fromHistory, recording] of [
+    ["https://media.example/channel.ts", true, false],
+    ["https://media.example/channel", false, false],
+    ["/media/master.m3u8", true, true],
+  ] as const) {
+    const { usePlaybackHistory, commands } = historyFixture();
+    let history!: ReturnType<typeof usePlaybackHistory>;
+    const f = fixture({ createHistory: () => history = usePlaybackHistory() });
+    try {
+      await settle();
+      history.markPlaybackStarted(playbackKey, 0, 0, "Channel", true);
+      const opening = fromHistory
+        ? f.flow.onPlayHistory(history.history.value[0])
+        : f.flow.openSelectedPaths([playbackKey]);
+      await settle();
+      const prepare = f.preparations[0];
+      const identity = { generation: 1, playbackKey };
+      f.flow.onPlaybackLoadPrepared({ ...identity, resumePosition: 0, requestId: prepare.clientId });
+      // The master is tentatively live. Bare IPTV links return the default false.
+      const hint = recording ? { ...result(playbackKey), isLivePlayback: true } : result(playbackKey);
+      prepare.resolve({ type: "completed", playlistEntryCount: null, result: hint });
+      await opening;
+      assert.ok(f.fileLoaded(recording ? { ...identity, hls: { isLive: false, seekable: true } } : identity));
+      assert.equal(history.history.value[0].isLivePlayback, !recording);
+      f.player.state.playback.duration = 12;
+      assert.equal(f.player.state.media.isLivePlayback, !recording);
+      assert.equal(f.flow.canSeek.value, recording);
+      f.playbackEvents.onProgress({ time_pos: 6, duration: 12, is_playing: true });
+      assert.equal(history.history.value[0].isLivePlayback, !recording);
+      await f.flow.onStopPlayback();
+      assert.equal(history.history.value[0].isLivePlayback, !recording);
+      assert.ok(commands.includes("stage_play_history_entry"));
+      assert.ok(commands.includes("save_play_history_progress_entry"));
+    } finally { f.dispose(); }
+  }
+});
+
+test("cast progress stays in memory through pause, seek and stop without overwriting Core history", async () => {
+  const { usePlaybackHistory, setPhase, commands } = historyFixture();
   let history!: ReturnType<typeof usePlaybackHistory>;
   const f = fixture({
     createHistory: () => history = usePlaybackHistory(),

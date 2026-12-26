@@ -31,6 +31,8 @@ pub(crate) trait MediaSourceBackend: Send + Sync {
     /// Loopback URLs published in the most recent successful playlist response.
     fn playlist_children(&self) -> Vec<String> { Vec::new() }
 
+    fn hls_live_status(&self) -> Option<bool> { None }
+
     fn local_file_tail_delivery(&self) -> Option<u64> { None }
 
     fn remux_tail_delivery(&self) -> Option<(u64, i64)> { None }

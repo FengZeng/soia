@@ -135,6 +135,28 @@ struct PlaybackEventIdentity {
     playback_key: String,
 }
 
+#[derive(Clone, Serialize)]
+struct FileLoadedPayload {
+    #[serde(flatten)]
+    identity: PlaybackEventIdentity,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hls: Option<HlsTimeline>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HlsTimeline {
+    is_live: bool,
+    seekable: bool,
+}
+
+impl HlsTimeline {
+    fn new(is_live: bool, seekable: Option<bool>, partially_seekable: Option<bool>) -> Self {
+        // A cache-only seek range cannot back the full duration slider.
+        Self { is_live, seekable: seekable == Some(true) && partially_seekable == Some(false) }
+    }
+}
+
 fn notify_current_playback(
     coordinator: &crate::core::playback_loading::PlaybackLoadCoordinator,
     playback: Option<&(u64, String)>,
@@ -929,6 +951,7 @@ pub(super) fn mpv_event_loop(
     let mut playback_entries = PlaybackEntries::default();
     let mut starting_playback: Option<(u64, String)> = None;
     let mut deferred_start = None;
+    let mut local_hls_live = None;
     let mut loaded_playback: Option<(u64, String)> = None;
     let mut redirected_playback: Option<(u64, String)> = None;
     let mut external_tracks = super::external_tracks::ExternalTrackLoader::default();
@@ -1164,6 +1187,7 @@ pub(super) fn mpv_event_loop(
                             .and_then(|mut pending| pending.pop_front())
                     };
                     deferred_start = pending_load.as_ref().and_then(|load| load.deferred_start);
+                    local_hls_live = pending_load.as_ref().and_then(|load| load.local_hls_live);
                     starting_playback = pending_load.map(|load| (load.generation, load.key));
                     if starting_playback.is_some() {
                         redirected_playback = None;
@@ -1267,6 +1291,15 @@ pub(super) fn mpv_event_loop(
                     is_playing.store(file_is_playing, Ordering::Relaxed);
                     let notify_file_loaded = notify_start;
                     notify_start = false;
+                    let hls = if notify_file_loaded {
+                        playback_entries.hls_live_status().or(local_hls_live).map(|live| HlsTimeline::new(
+                            live,
+                            read_flag(event_client, c"seekable"),
+                            read_flag(event_client, c"partially-seekable"),
+                        ))
+                    } else {
+                        None
+                    };
                     let ready = ready_ms.map(|elapsed_ms| {
                         let paused = read_flag(event_client, c"pause").unwrap_or(last_is_paused);
                         (elapsed_ms, paused)
@@ -1292,7 +1325,8 @@ pub(super) fn mpv_event_loop(
                                         info!("Playback ready elapsed_ms={elapsed_ms} paused={paused}");
                                     }
                                 }
-                                emit_event(&app_handle, "file_loaded", identity.clone());
+                                let payload = identity.clone().map(|identity| FileLoadedPayload { identity, hls });
+                                emit_event(&app_handle, "file_loaded", payload);
                             }
                             emit_event(&app_handle, "mpv-playback-restart", identity);
                         },
@@ -2187,6 +2221,23 @@ mod tests {
         }
         assert_eq!(super::android_video_layout(&serde_json::json!({"w": 640, "h": 360})), (0, 0, 0));
         assert_eq!(super::android_video_layout(&serde_json::json!({"dw": -1, "dh": 0})), (0, 0, 0));
+    }
+
+    #[test]
+    fn hls_seek_requires_full_demuxer_support_and_preserves_live_status() {
+        for live in [false, true] {
+            for (seekable, partial, expected) in [
+                (Some(true), Some(false), true),
+                (Some(true), Some(true), false),
+                (Some(false), Some(false), false),
+                (None, Some(false), false),
+                (Some(true), None, false),
+            ] {
+                let hls = super::HlsTimeline::new(live, seekable, partial);
+                assert_eq!(hls.is_live, live);
+                assert_eq!(hls.seekable, expected);
+            }
+        }
     }
 
     #[test]

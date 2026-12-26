@@ -1,4 +1,4 @@
-import { onMounted, onUnmounted, ref } from "vue";
+import { onMounted, onUnmounted, ref, type Ref } from "vue";
 import {
     SEEK_STEP_SETTING_LABEL,
     SETTINGS_UPDATED_EVENT,
@@ -6,10 +6,10 @@ import {
 import { loadUiState } from "./useUiStateStore";
 
 type PlaybackShortcutApi = {
+    canSeek: Readonly<Ref<boolean>>;
     state: {
         media: {
             isFileLoaded: boolean;
-            isLivePlayback: boolean;
         };
         playback: {
             duration: number;
@@ -143,7 +143,7 @@ export const usePlaybackShortcuts = (
         }
         if (
             !player.state.media.isFileLoaded ||
-            player.state.media.isLivePlayback ||
+            !player.canSeek.value ||
             player.state.playback.duration <= 0
         ) {
             return;

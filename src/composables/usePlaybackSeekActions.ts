@@ -3,17 +3,19 @@ import type { PlayerApi } from "./usePlaybackController";
 
 type PlaybackSeekActionsOptions = {
     player: PlayerApi;
+    canSeek: Readonly<Ref<boolean>>;
     isLoading: Ref<boolean>;
     loadingUrl: Ref<string>;
 };
 
 export const usePlaybackSeekActions = ({
     player,
+    canSeek,
     isLoading,
     loadingUrl,
 }: PlaybackSeekActionsOptions) => {
     const beginSeekLoading = () => {
-        if (player.state.media.isLivePlayback) return false;
+        if (!canSeek.value) return false;
         isLoading.value = true;
         loadingUrl.value = player.state.media.url;
         player.state.playback.downloadSpeedBps = 0;

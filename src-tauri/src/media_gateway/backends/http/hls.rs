@@ -1,4 +1,5 @@
 use super::{HttpMediaSourceBackend, MediaSourceBackend};
+use crate::hls::ParsedPlaylistMetadata;
 use crate::media_gateway::cast::cast_media_leases;
 use crate::media_gateway::http::request::CredentialsStripped;
 use crate::media_gateway::http::stream::read_http_chunk;
@@ -131,12 +132,21 @@ pub(super) fn rewrite_playlist_for_endpoint<'a>(
     text: &str,
 ) -> Result<PreparedPlaylist<'a>, String> {
     let mut pending = HashMap::new();
+    let mut metadata = ParsedPlaylistMetadata::default();
     let lines = text.lines()
-        .map(|line| rewrite_playlist_line(line, |uri| {
-            Ok(rewrite_playlist_url(backend, base, uri, &mut pending)?
-                .unwrap_or_else(|| uri.to_string()))
-        }))
+        .map(|line| {
+            metadata.observe_tag(line.trim().trim_start_matches('\u{feff}'));
+            rewrite_playlist_line(line, |uri| {
+                Ok(rewrite_playlist_url(backend, base, uri, &mut pending)?
+                    .unwrap_or_else(|| uri.to_string()))
+            })
+        })
         .collect::<Result<Vec<_>, _>>()?;
+    if let Some(live) = metadata.live_status() {
+        // A finished alternate track must not turn an ongoing stream into a recording.
+        let mut status = backend.hls_live.lock().unwrap_or_else(|p| p.into_inner());
+        *status = Some(live || *status == Some(true));
+    }
     Ok(PreparedPlaylist {
         body: lines.join("\n"),
         playlist: backend.loopback_playlist.get(),
@@ -201,6 +211,7 @@ fn rewrite_playlist_url(
         download_speed_meter: backend.download_speed_meter.clone(),
         cast_endpoint: backend.cast_endpoint.clone(),
         loopback_playlist: Default::default(),
+        hls_live: backend.hls_live.clone(),
     };
     if let Some(cast_endpoint) = &backend.cast_endpoint {
         if let Some(source_id) = cast_media_leases()

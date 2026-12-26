@@ -89,6 +89,7 @@ pub(crate) struct PendingPlaybackLoad {
     pub generation: u64,
     pub key: String,
     pub deferred_start: Option<f64>,
+    pub local_hls_live: Option<bool>,
 }
 
 pub(crate) struct DownloadedPlaybackFallback {

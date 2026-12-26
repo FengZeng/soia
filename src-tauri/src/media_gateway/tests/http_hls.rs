@@ -333,6 +333,49 @@ fn only_a_delivered_complete_get_replaces_the_active_playlist_window() {
 }
 
 #[test]
+fn playback_uses_the_loaded_hls_rendition_and_isolates_repeated_loads() {
+    let _serial = PLAYBACK_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        let origin = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let upstream = format!("http://{}/index.m3u8", origin.local_addr().unwrap());
+        let mut entries = PlaybackEntries::default();
+        for (entry, live, tags) in [
+            (10, false, "#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-ENDLIST"),
+            (11, true, "#EXT-X-MEDIA-SEQUENCE:128"),
+            (12, true, "#EXT-X-PLAYLIST-TYPE:EVENT"),
+            (13, false, "#EXT-X-ENDLIST"),
+        ] {
+            let master = loopback_fixture_url(&upstream, HttpSourceOptions::default());
+            let serve = async {
+                let media = format!("#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\nvideo.ts\n{tags}\n");
+                for (path, body) in [
+                    ("/index.m3u8", "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\n2000kb/hls/index.m3u8"),
+                    ("/2000kb/hls/index.m3u8", media.as_str()),
+                ] {
+                    let (mut socket, _) = origin.accept().await.unwrap();
+                    let request = read_origin_request_raw(&mut socket).await;
+                    assert_eq!(request.lines().next().unwrap(), format!("GET {path} HTTP/1.1"));
+                    reply(&mut socket, "200 OK", "", body).await;
+                }
+            };
+            let playback = async {
+                begin_download_speed_activation(master.as_str()).commit(Some(entry));
+                assert_eq!(entries.hls_live_status(), None);
+                entries.start(Some(entry));
+                let response = get_loopback_source(master.path()).await;
+                assert_eq!(entries.hls_live_status(), None);
+                let variant = Url::parse(response_body(&response).lines().last().unwrap()).unwrap();
+                get_loopback_source(variant.path()).await;
+                assert_eq!(entries.hls_live_status(), Some(live));
+            };
+            timeout(Duration::from_secs(5), async { tokio::join!(serve, playback) }).await.unwrap();
+        }
+        entries.idle();
+        assert_eq!(entries.hls_live_status(), None);
+    });
+}
+
+#[test]
 fn playing_hls_keeps_published_urls_but_releases_old_segments_and_finished_playlists() {
     let _serial = PLAYBACK_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {

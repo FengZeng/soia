@@ -41,6 +41,16 @@ fn local_file_path(source: &str) -> Option<PathBuf> {
     Some(PathBuf::from(source))
 }
 
+pub(crate) async fn local_hls_live_status(source: &str) -> Option<bool> {
+    let path = local_file_path(source)?;
+    let extension = path.extension()?;
+    if !extension.eq_ignore_ascii_case("m3u8") && !extension.eq_ignore_ascii_case("m3u") {
+        return None;
+    }
+    tauri::async_runtime::spawn_blocking(move || crate::hls::local_live_status(&path))
+        .await.ok().flatten()
+}
+
 fn local_iso_path(source: &str) -> Option<PathBuf> {
     let path = if let Some(relative) = source.trim().strip_prefix("~/") {
         // Match mpv's home-directory lookup for paths typed in the address bar.
@@ -335,7 +345,7 @@ pub(crate) async fn prepare(
 #[cfg(test)]
 mod tests {
     use super::{
-        check_local_file_presence, disc_image_playback_url, local_file_path, local_iso_path,
+        check_local_file_presence, disc_image_playback_url, local_file_path, local_hls_live_status, local_iso_path,
         network_iso_source, network_title, prepare_direct_source_result, source_failure_hint,
     };
     use std::path::PathBuf;
@@ -356,6 +366,54 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.path);
         }
+    }
+
+    #[tokio::test]
+    async fn local_hls_follows_nested_variants_and_requires_a_complete_recording() {
+        let dir = TempMediaDirectory::new();
+        let root = dir.path.join("master.m3u8");
+        let variants = dir.path.join("video");
+        std::fs::create_dir(&variants).unwrap();
+        let stream = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=128000\n";
+        std::fs::write(&root, format!("{stream}video/index.m3u8\n")).unwrap();
+        std::fs::write(variants.join("index.m3u8"), format!("{stream}../short%20film.m3u8\n")).unwrap();
+        let child = dir.path.join("short film.m3u8");
+        let media = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\n01.ts\n#EXTINF:6,\n02.ts\n";
+        let file_url = url::Url::from_file_path(&root).unwrap();
+        for (tags, live) in [
+            ("#EXT-X-ENDLIST", false),
+            ("#EXT-X-PLAYLIST-TYPE:VOD", false),
+            ("#EXT-X-PLAYLIST-TYPE:EVENT", true),
+            ("#EXT-X-MEDIA-SEQUENCE:900", true),
+        ] {
+            std::fs::write(&child, format!("{media}{tags}\n")).unwrap();
+            assert_eq!(local_hls_live_status(root.to_str().unwrap()).await, Some(live), "{tags}");
+            assert_eq!(local_hls_live_status(file_url.as_str()).await, Some(live), "{tags}");
+        }
+    }
+
+    #[tokio::test]
+    async fn local_hls_does_not_infer_vod_from_one_finished_variant() {
+        let dir = TempMediaDirectory::new();
+        let root = dir.path.join("master.m3u8");
+        let source = root.to_str().unwrap();
+        let media = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\n01.ts\n";
+        std::fs::write(dir.path.join("vod.m3u8"), format!("{media}#EXT-X-ENDLIST\n")).unwrap();
+        std::fs::write(dir.path.join("live.m3u8"), media).unwrap();
+        let stream = "#EXT-X-STREAM-INF:BANDWIDTH=128000\nvod.m3u8\n";
+        for (other, expected) in [
+            ("live.m3u8", Some(true)),
+            ("unavailable.m3u8", None),
+            ("https://media.example/channel.m3u8", None),
+            ("master.m3u8", None),
+        ] {
+            std::fs::write(&root, format!("#EXTM3U\n{stream}#EXT-X-STREAM-INF:BANDWIDTH=256000\n{other}\n")).unwrap();
+            assert_eq!(local_hls_live_status(source).await, expected, "{other}");
+        }
+        std::fs::write(&root, format!("#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,URI=\"live.m3u8\"\n{stream}")).unwrap();
+        assert_eq!(local_hls_live_status(source).await, Some(true));
+        std::fs::write(&root, "#EXTM3U\n#EXTINF:-1,TV\nhttps://media.example/channel.ts\n").unwrap();
+        assert_eq!(local_hls_live_status(source).await, None);
     }
 
     #[test]

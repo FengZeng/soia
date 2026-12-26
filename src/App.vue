@@ -130,6 +130,7 @@ const playbackFlow = usePlaybackFlow({
 const {
     pendingResume,
     castMirrorPending,
+    canSeek,
     hideHistory,
     isLoadingForCurrentUrl,
     playPath,
@@ -296,6 +297,7 @@ const {
     resetSeekLoading,
 } = usePlaybackSeekActions({
     player,
+    canSeek,
     isLoading,
     loadingUrl,
 });
@@ -318,6 +320,7 @@ const onSetAspectRatio = async (ratio: string) => {
 const { onKeydown, onDoubleClick: onPlaybackAreaDoubleClick } = usePlaybackShortcuts(
     {
         state: player.state,
+        canSeek,
         togglePlayPause: player.togglePlayPause,
         seekRelative: onSeekRelative,
         setVolume: setVolumeWhenAvailable,
@@ -507,6 +510,7 @@ const {
         player,
         tracks,
         history,
+        historyLiveStatus: playbackFlow.historyLiveStatus,
         nowPlaying,
         pendingResume,
         isLoopOne,
@@ -762,6 +766,7 @@ useAppStartupBindings({
             :current-time="player.state.playback.currentTime"
             :duration="player.state.playback.duration"
             :is-live-playback="player.state.media.isLivePlayback"
+            :can-seek="canSeek"
             :volume="player.state.playback.volume"
             :progress-percent="player.progressPercent.value"
             :buffered-percent="player.bufferedPercent.value"
