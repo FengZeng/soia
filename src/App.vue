@@ -158,10 +158,9 @@ const playbackNavigation = usePlaybackNavigation({
     coreClient: tauriCoreClient,
 });
 
-const isWindowsPlatform =
-    typeof navigator !== "undefined" && /\bwindows\b/i.test(navigator.userAgent);
-const isLinuxPlatform =
-    typeof navigator !== "undefined" && /\blinux\b/i.test(navigator.userAgent);
+const platform = document.documentElement.dataset.platform;
+const isWindowsPlatform = platform === "windows";
+const isLinuxPlatform = platform === "linux";
 const playerHeaderCompactModeEnabled = computed(
     () => compactModeEnabled.value || (isWindowsPlatform && isPipEnabled.value),
 );

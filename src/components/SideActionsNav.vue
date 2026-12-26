@@ -161,8 +161,10 @@ const onNavigate = (panel: SideActionId) => {
     border-top: 1px solid rgba(0, 0, 0, 0.12);
 }
 
-.side-actions__btn:hover {
-    background: rgba(0, 0, 0, 0.14);
+@media (hover: hover) and (pointer: fine) {
+    .side-actions__btn:hover {
+        background: rgba(0, 0, 0, 0.14);
+    }
 }
 
 .side-actions__btn--active {
@@ -192,8 +194,10 @@ const onNavigate = (panel: SideActionId) => {
         border-top-color: rgba(255, 255, 255, 0.12);
     }
 
-    :root:not([data-theme]) .side-actions__btn:hover {
-        background: rgba(255, 255, 255, 0.16);
+    @media (hover: hover) and (pointer: fine) {
+        :root:not([data-theme]) .side-actions__btn:hover {
+            background: rgba(255, 255, 255, 0.16);
+        }
     }
 
     :root:not([data-theme]) .side-actions__btn--active {
@@ -216,9 +220,11 @@ const onNavigate = (panel: SideActionId) => {
     border-top-color: rgba(255, 255, 255, 0.12);
 }
 
-:root[data-theme="dark"] .side-actions__btn:hover,
-:root[data-theme="graphite"] .side-actions__btn:hover {
-    background: rgba(255, 255, 255, 0.16);
+@media (hover: hover) and (pointer: fine) {
+    :root[data-theme="dark"] .side-actions__btn:hover,
+    :root[data-theme="graphite"] .side-actions__btn:hover {
+        background: rgba(255, 255, 255, 0.16);
+    }
 }
 
 :root[data-theme="dark"] .side-actions__btn--active,

@@ -22,6 +22,7 @@ const INTERACTIVE_TARGET_SELECTOR = [
 ].join(", ");
 
 export const useWindowDragRegion = () => {
+    const isAndroid = document.documentElement.dataset.platform === "android";
     let dragStartX = 0;
     let dragStartY = 0;
     let isDragPending = false;
@@ -62,7 +63,7 @@ export const useWindowDragRegion = () => {
     }
 
     function onDragRegionMouseDown(event: MouseEvent) {
-        if (event.button !== 0) return;
+        if (isAndroid || event.button !== 0) return;
         if (event.detail > 1) return;
 
         dragStartX = event.clientX;
@@ -73,7 +74,7 @@ export const useWindowDragRegion = () => {
     }
 
     function onDragRegionTouchStart(event: TouchEvent) {
-        if (event.touches.length !== 1) return;
+        if (isAndroid || event.touches.length !== 1) return;
         const touch = event.touches[0];
         dragStartX = touch.clientX;
         dragStartY = touch.clientY;

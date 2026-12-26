@@ -33,6 +33,8 @@ pub(crate) fn clear_now_playing(
     })?;
     crate::platform::clear_now_playing_cache(&app)?;
     crate::platform::clear_now_playing_info(&app)?;
+    #[cfg(target_os = "android")]
+    crate::android_surface::set_immersive_mode(false);
     Ok(())
 }
 

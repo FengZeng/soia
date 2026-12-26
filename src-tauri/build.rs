@@ -194,7 +194,6 @@ fn main() {
             }
             println!("cargo:rustc-link-search=native={}", mpv_lib_dir.display());
             println!("cargo:rustc-link-lib=dylib=soia_utils");
-            println!("cargo:rustc-link-lib=dylib=avutil");
         }
         "windows" => {
             for library in ["avformat", "avcodec", "avutil", "swscale"] {

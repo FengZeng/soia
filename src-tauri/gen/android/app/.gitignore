@@ -1,0 +1,7 @@
+/src/main/java/com/soia/player/generated
+/src/main/jniLibs/
+/src/main/assets/tauri.conf.json
+/src/main/assets/dist/
+/tauri.build.gradle.kts
+/proguard-tauri.pro
+/tauri.properties

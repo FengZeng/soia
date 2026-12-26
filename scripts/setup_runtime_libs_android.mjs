@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { copyFileSync, existsSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
+import { existsSync, readdirSync, statSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -7,7 +7,6 @@ const filename = fileURLToPath(import.meta.url);
 const scriptDir = dirname(filename);
 const projectRoot = dirname(scriptDir);
 const sourceRoot = resolve(projectRoot, "src-tauri", "libs", "mpv", "android");
-const jniLibsRoot = resolve(projectRoot, "src-tauri", "gen", "android", "app", "src", "main", "jniLibs");
 const supportedAbis = new Set(["arm64-v8a", "armeabi-v7a", "x86", "x86_64"]);
 
 function printUsage() {
@@ -17,20 +16,6 @@ function printUsage() {
 if (process.argv.includes("--help") || process.argv.includes("-h")) {
   printUsage();
   process.exit(0);
-}
-
-function copyDirectory(sourceDir, destinationDir) {
-  mkdirSync(destinationDir, { recursive: true });
-
-  for (const entry of readdirSync(sourceDir, { withFileTypes: true })) {
-    const sourcePath = resolve(sourceDir, entry.name);
-    const destinationPath = resolve(destinationDir, entry.name);
-    if (entry.isDirectory()) {
-      copyDirectory(sourcePath, destinationPath);
-    } else if (entry.isFile()) {
-      copyFileSync(sourcePath, destinationPath);
-    }
-  }
 }
 
 if (!existsSync(sourceRoot) || !statSync(sourceRoot).isDirectory()) {
@@ -48,26 +33,20 @@ if (abiDirs.length === 0) {
   process.exit(1);
 }
 
-for (const abi of supportedAbis) {
-  rmSync(resolve(jniLibsRoot, abi), { force: true, recursive: true });
-}
-
+// Gradle packages the same ABI directories that Cargo links against.
+// Leave app/src/main/jniLibs to Tauri, which writes libsoia_lib.so there.
 for (const abi of abiDirs) {
   const sourceDir = resolve(sourceRoot, abi);
-  const destinationDir = resolve(jniLibsRoot, abi);
-  const libmpvPath = resolve(sourceDir, "libmpv.so");
-  const soiaUtilsPath = resolve(sourceDir, "libsoia_utils.so");
-
-  if (!existsSync(libmpvPath)) {
-    console.error(`[ERROR] Missing Android libmpv runtime: ${libmpvPath}`);
+  for (const name of ["mpv", "soia_utils", "avcodec", "avformat", "avutil", "swscale"]) {
+    const path = resolve(sourceDir, `lib${name}.so`);
+    if (!statSync(path, { throwIfNoEntry: false })?.isFile()) {
+      console.error(`[ERROR] Missing Android runtime: ${path}`);
+      process.exit(1);
+    }
+  }
+  if (existsSync(resolve(sourceDir, "libsoia_lib.so"))) {
+    console.error(`[ERROR] Move the old app library out of ${sourceDir} before building.`);
     process.exit(1);
   }
-
-  if (!existsSync(soiaUtilsPath)) {
-    console.error(`[ERROR] Missing Android soia_utils runtime: ${soiaUtilsPath}`);
-    process.exit(1);
-  }
-
-  copyDirectory(sourceDir, destinationDir);
-  console.log(`[INFO] Synced Android runtime libs: ${abi}`);
+  console.log(`[INFO] Verified Android runtime libs: ${abi}`);
 }

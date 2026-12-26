@@ -349,9 +349,10 @@ pub(crate) unsafe fn soia_utils_register_stream_protocol(
 }
 
 #[cfg(target_os = "android")]
-#[link(name = "avutil")]
+#[link(name = "avcodec")]
 unsafe extern "C" {
     pub(crate) fn av_jni_set_java_vm(vm: *mut c_void, log_ctx: *mut c_void) -> c_int;
+    pub(crate) fn av_jni_set_android_app_ctx(app_ctx: *mut c_void, log_ctx: *mut c_void) -> c_int;
 }
 
 #[link(name = "soia_utils")]

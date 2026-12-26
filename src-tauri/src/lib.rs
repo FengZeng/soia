@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 mod app_bootstrap;
+#[cfg(target_os = "android")]
+mod android_surface;
 mod audio_output;
 mod casting;
 pub mod protocol;
@@ -237,7 +239,12 @@ fn mpv_command_checked(mpv: &MpvHandle, args: &[&str]) -> AppResult<()> {
 }
 
 fn mpv_command_direct_checked(mpv: &MpvHandle, args: &[&str]) -> AppResult<()> {
-    let download_speed_activation = if loadfile_replaces_current(args) {
+    let replaces_current = loadfile_replaces_current(args);
+    #[cfg(target_os = "android")]
+    if replaces_current {
+        android_surface::apply_current_surface_to_mpv(mpv)?;
+    }
+    let download_speed_activation = if replaces_current {
         args.get(1)
             .map(|url| crate::media_gateway::begin_download_speed_activation(url))
     } else {
@@ -250,6 +257,10 @@ fn mpv_command_direct_checked(mpv: &MpvHandle, args: &[&str]) -> AppResult<()> {
     };
     let (result_code, entry_id) = mpv.command_with_entry_id(args);
     if result_code == 0 {
+        #[cfg(target_os = "android")]
+        if replaces_current {
+            android_surface::set_immersive_mode(true);
+        }
         if let Some(activation) = download_speed_activation {
             // Older runtimes can accept loadfile without returning its entry map.
             activation.commit(entry_id.or_else(|| mpv.get_property_string("playlist/0/id").ok()?.parse().ok()));

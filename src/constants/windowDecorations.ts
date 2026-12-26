@@ -24,12 +24,12 @@ export const applyWindowDecorationsFromSettingGroups = async (
     groups?: StoredSettingGroupLike[],
 ) => {
     if (typeof window === "undefined") return;
+    const platform = document.documentElement.dataset.platform;
+    if (platform === "android") return;
     const compactModeEnabled = isCompactModeEnabled(groups);
     const theme = extractAppThemeFromSettingGroups(groups);
-    const isMacPlatform =
-        typeof navigator !== "undefined" && /mac|darwin/i.test(navigator.userAgent);
-    const isLinuxPlatform =
-        typeof navigator !== "undefined" && /\blinux\b/i.test(navigator.userAgent);
+    const isMacPlatform = platform === "macos";
+    const isLinuxPlatform = platform === "linux";
     const shouldEnableDecorations = compactModeEnabled
         ? WINDOW_DECORATIONS_DISABLED
         : WINDOW_DECORATIONS_ENABLED;

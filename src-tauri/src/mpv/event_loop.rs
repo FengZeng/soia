@@ -80,7 +80,35 @@ impl WakeLockManager {
         Self
     }
 
-    pub fn update(&mut self, _should_keep_awake: bool) {}
+    pub fn update(&mut self, _should_keep_awake: bool) {
+        #[cfg(target_os = "android")]
+        crate::android_surface::set_playing(_should_keep_awake);
+    }
+}
+
+#[cfg(target_os = "android")]
+impl Drop for WakeLockManager {
+    fn drop(&mut self) {
+        self.update(false);
+    }
+}
+
+#[cfg(any(target_os = "android", test))]
+fn android_video_layout(params: &serde_json::Value) -> (i32, i32, i32) {
+    // mpv's dw/dh include crop and pixel aspect ratio, before display rotation.
+    let dimension = |name: &str| {
+        params[name].as_i64().and_then(|v| i32::try_from(v).ok()).filter(|v| *v > 0)
+    };
+    // Before the first decoded frame mpv can return just the coded w/h.
+    // Those must not be applied to the previous file's last frame.
+    let (Some(width), Some(height)) = (dimension("dw"), dimension("dh")) else {
+        return (0, 0, 0);
+    };
+    let rotation = match params["rotate"].as_i64().unwrap_or(0).rem_euclid(360) {
+        degrees @ (90 | 180 | 270) => degrees as i32,
+        _ => 0,
+    };
+    (width, height, rotation)
 }
 
 #[derive(Serialize, Clone)]
@@ -846,6 +874,8 @@ pub(super) fn mpv_event_loop(
     const AUDIO_OUT_PARAMS_ID: u64 = 22;
     const AUDIO_CODEC_NAME_ID: u64 = 23;
     const AUDIO_DECODER_ID: u64 = 24;
+    #[cfg(target_os = "android")]
+    const VIDEO_PARAMS_ID: u64 = 25;
 
     let mut last_time_pos: f64 = 0.0;
     let mut has_observed_time_pos = false;
@@ -921,6 +951,8 @@ pub(super) fn mpv_event_loop(
             mpv_format::MPV_FORMAT_DOUBLE,
         );
         observe_property(event_client, PAUSE_ID, "pause", mpv_format::MPV_FORMAT_FLAG);
+        #[cfg(target_os = "android")]
+        observe_property(event_client, VIDEO_PARAMS_ID, "video-params", mpv_format::MPV_FORMAT_NODE);
         observe_property(
             event_client,
             WIDTH_ID,
@@ -1323,6 +1355,18 @@ pub(super) fn mpv_event_loop(
                         let mut snapshot_title = None;
 
                         match (*event).reply_usrdata {
+                            #[cfg(target_os = "android")]
+                            VIDEO_PARAMS_ID => {
+                                should_emit_progress = false;
+                                let layout = if (*prop_event).format == mpv_format::MPV_FORMAT_NODE
+                                    && !value_ptr.is_null()
+                                {
+                                    android_video_layout(&parse_node(value_ptr.cast()))
+                                } else {
+                                    (0, 0, 0)
+                                };
+                                crate::android_surface::set_video_layout(layout);
+                            }
                             TIME_POS_ID => {
                                 if (*prop_event).format == mpv_format::MPV_FORMAT_DOUBLE
                                     && !value_ptr.is_null()
@@ -2132,6 +2176,18 @@ mod tests {
     use super::{audio_output_unavailable, clear_source_load_error_for_playback, failed_playback_for_end_file, is_hdr_transfer, notify_current_playback, playback_error_message};
     use crate::core::playback_loading::PlaybackLoadCoordinator;
     use crate::core::state::PlaybackSnapshot;
+
+    #[test]
+    fn android_layout_uses_display_pixels_before_applying_rotation() {
+        let mut params = serde_json::json!({"w": 720, "h": 576, "dw": 1024, "dh": 576});
+        assert_eq!(super::android_video_layout(&params), (1024, 576, 0));
+        for (rotation, expected) in [(90, 90), (180, 180), (270, 270), (-90, 270), (45, 0)] {
+            params["rotate"] = rotation.into();
+            assert_eq!(super::android_video_layout(&params), (1024, 576, expected));
+        }
+        assert_eq!(super::android_video_layout(&serde_json::json!({"w": 640, "h": 360})), (0, 0, 0));
+        assert_eq!(super::android_video_layout(&serde_json::json!({"dw": -1, "dh": 0})), (0, 0, 0));
+    }
 
     #[test]
     fn cancel_automatic_resume_only_for_unseekable_or_cache_only_sources() {

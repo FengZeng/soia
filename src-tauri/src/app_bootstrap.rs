@@ -2,10 +2,10 @@ use crate::mpv::MpvHandle;
 use crate::store::ui_state_store;
 use crate::AppState;
 use log::warn;
-#[cfg(target_os = "android")]
-use log::{info, error};
+#[cfg(not(target_os = "android"))]
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
 use std::error::Error;
+#[cfg(not(target_os = "android"))]
 use std::ffi::c_void;
 use std::fs;
 use std::io;
@@ -50,19 +50,11 @@ pub(crate) fn setup(app: &mut tauri::App) -> Result<(), Box<dyn Error>> {
     });
 
     let initial_scale_factor = window.scale_factor()?;
+    #[cfg(not(target_os = "android"))]
     let (render_target, display) = resolve_render_target(&window)?;
-
+    // MediaCodec takes a Java Surface at load time, not the WebView's native window.
     #[cfg(target_os = "android")]
-    {
-        let ctx = ndk_context::android_context();
-        let vm = ctx.vm();
-        info!("register_java_vm: obtained JavaVM pointer: {:?}", vm);
-        if let Err(e) = crate::mpv::register_java_vm(vm as *mut c_void) {
-            error!("{e}");
-        } else {
-            info!("register_java_vm succeeded");
-        }
-    }
+    let (render_target, display) = (std::ptr::null(), None);
 
     let audio_settings = ui_state_store::load_ui_state(&app.handle())
         .ok()
@@ -81,6 +73,8 @@ pub(crate) fn setup(app: &mut tauri::App) -> Result<(), Box<dyn Error>> {
     .map_err(|e| Box::new(io::Error::other(e)) as Box<dyn Error>)?;
 
     app.manage(build_app_state(mpv_player_handle, audio_settings));
+    #[cfg(target_os = "android")]
+    crate::android_surface::set_player(&app.state::<AppState>().mpv_player);
     app.manage(crate::platform::new_platform_state());
 
     initialize_navigation_state_from_core(app);
@@ -365,6 +359,7 @@ fn configure_mpv_startup(app: &tauri::App) -> Result<(), Box<dyn Error>> {
     mpv_guard.set_option_string("demuxer-max-back-bytes", "20MiB");
     mpv_guard.set_option_string("demuxer-readahead-secs", "120");
 
+    #[cfg(not(target_os = "android"))]
     mpv_guard.set_option_string("hwdec", "auto");
 
     let default_speed = if state.audio_output.settings().passthrough_enabled() {
@@ -431,6 +426,7 @@ mod tests {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 fn resolve_render_target(
     window: &tauri::WebviewWindow,
 ) -> Result<(*const c_void, Option<*const c_void>), Box<dyn Error>> {
@@ -459,7 +455,6 @@ fn resolve_render_target(
         RawWindowHandle::Xcb(raw) => (raw.window.get() as usize as *const c_void, None),
         RawWindowHandle::AppKit(raw) => (raw.ns_view.as_ptr() as *const c_void, None),
         RawWindowHandle::UiKit(raw) => (raw.ui_view.as_ptr() as *const c_void, None),
-        RawWindowHandle::AndroidNdk(raw) => (raw.a_native_window.as_ptr() as *const c_void, None),
         unsupported => {
             return Err(Box::new(io::Error::other(format!(
                 "Unsupported raw window handle for mpv render target: {unsupported:?}"

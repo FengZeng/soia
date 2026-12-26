@@ -44,11 +44,28 @@ pub(crate) fn rewrite_https_callback_url(url: &str) -> Option<String> {
 }
 
 #[cfg(target_os = "android")]
-pub(crate) fn register_java_vm(vm: *mut std::ffi::c_void) -> Result<(), String> {
-    let ret = unsafe { ffi::av_jni_set_java_vm(vm, std::ptr::null_mut()) };
+pub(crate) fn register_android_context(
+    env: &jni::JNIEnv<'_>,
+    context: jni::objects::JObject<'_>,
+) -> Result<(), String> {
+    // FFmpeg borrows the reference for content:// access across Activity recreations.
+    static APP_CONTEXT: std::sync::OnceLock<jni::objects::GlobalRef> = std::sync::OnceLock::new();
+    let vm = env.get_java_vm().map_err(|e| e.to_string())?;
+    let ret = unsafe {
+        ffi::av_jni_set_java_vm(vm.get_java_vm_pointer().cast(), std::ptr::null_mut())
+    };
     if ret < 0 {
-        Err(format!("av_jni_set_java_vm failed with error code: {ret}"))
-    } else {
-        Ok(())
+        return Err(format!("av_jni_set_java_vm failed ({ret})"));
     }
+
+    let global = env.new_global_ref(context).map_err(|e| e.to_string())?;
+    if global.is_null() {
+        return Err("Failed to retain the Android application context".into());
+    }
+    let app = APP_CONTEXT.get_or_init(|| global);
+    let ret = unsafe { ffi::av_jni_set_android_app_ctx(app.as_raw().cast(), std::ptr::null_mut()) };
+    if ret < 0 {
+        return Err(format!("av_jni_set_android_app_ctx failed ({ret})"));
+    }
+    Ok(())
 }

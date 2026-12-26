@@ -1,3 +1,28 @@
+:root[data-platform="android"] .soia-container {
+    transition: none;
+    isolation: isolate;
+}
+
+:root[data-platform="android"] .main-panels__content {
+    contain: layout paint;
+    transform: translateZ(0);
+}
+
+:root[data-platform="android"] .top-bar__input {
+    min-width: 0;
+}
+
+@media (max-width: 560px) {
+    :root[data-platform="android"] .side-actions {
+        left: 8px;
+    }
+
+    :root[data-platform="android"] .main-panels {
+        left: 64px;
+        right: 8px;
+    }
+}
+
 :root[data-platform="android"] .playlist-drawer {
     width: min(280px, 72vw) !important;
     max-width: 72vw !important;
@@ -158,7 +183,8 @@
 }
 
 :root[data-platform="android"] .network-modal {
-    width: min(420px, 76vw);
+    box-sizing: border-box;
+    width: min(420px, 76vw, calc(100% - 8px));
     max-height: calc(100% - 28px);
     padding: 12px;
     border-radius: 11px;
