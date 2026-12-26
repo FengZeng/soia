@@ -14,6 +14,8 @@ type ReceiverStatus = {
 export const useCastReceiverSettings = () => {
   const status = shallowRef<ReceiverStatus | null>(null);
   const pending = ref<boolean | null>(null);
+  const nameDraft = ref<string | null>(null);
+  const renaming = ref(false);
   const error = ref("");
   let unlisten: UnlistenFn | undefined;
   let disposed = false;
@@ -21,7 +23,15 @@ export const useCastReceiverSettings = () => {
 
   // The preference stays on while sending, in the background or offline.
   const enabled = computed(() => pending.value ?? status.value?.enabled ?? false);
-  const saving = computed(() => pending.value !== null);
+  const saving = computed(() => pending.value !== null || renaming.value);
+  // Do not replace an in-progress edit when network or foreground status changes.
+  const deviceName = computed(() => nameDraft.value ?? status.value?.deviceName ?? "");
+  const nameInvalid = computed(() => {
+    const name = deviceName.value.trim();
+    return !name || Array.from(name).length > 64 || /[\p{Cc}\uFFFE\uFFFF]/u.test(name);
+  });
+  const canRename = computed(() => !!status.value && !saving.value && !nameInvalid.value &&
+    deviceName.value.trim() !== status.value.deviceName);
   const online = computed(() =>
     !saving.value && status.value?.phase === "listening" && status.value.running,
   );
@@ -89,11 +99,36 @@ export const useCastReceiverSettings = () => {
     }
   };
 
+  const editName = (value: string | null) => {
+    if (saving.value) return;
+    nameDraft.value = value === status.value?.deviceName ? null : value;
+    error.value = "";
+  };
+
+  const saveName = async () => {
+    if (!canRename.value) return;
+    const name = deviceName.value.trim();
+    const before = revision;
+    renaming.value = true;
+    error.value = "";
+    try {
+      const saved = await invoke<ReceiverStatus>("set_cast_receiver_name", { name });
+      if (disposed) return;
+      if (revision === before || status.value?.deviceName !== saved.deviceName) applyStatus(saved);
+      nameDraft.value = null;
+    } catch {
+      if (!disposed) error.value = "Could not save the receiver name. Try again.";
+    } finally {
+      renaming.value = false;
+    }
+  };
+
   onMounted(load);
   onBeforeUnmount(() => {
     disposed = true;
     unlisten?.();
   });
 
-  return { status, enabled, saving, online, hint, error, load, setEnabled };
+  return { status, enabled, saving, online, hint, error, load, setEnabled,
+    deviceName, nameInvalid, canRename, editName, saveName };
 };

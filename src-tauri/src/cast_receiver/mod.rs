@@ -1,6 +1,10 @@
 //! Local DLNA MediaRenderer. Only the receiver owns these sockets. Outbound
 //! casting, the media gateway and Web Remote have separate lifetimes.
+mod control;
 mod description;
+mod relay;
+mod soap;
+mod transport;
 mod server;
 mod ssdp;
 #[cfg(desktop)]
@@ -8,12 +12,13 @@ mod desktop;
 #[cfg(target_os = "android")]
 mod android;
 
+pub(crate) use control::{ended, ready};
 use crate::store::ui_state_store::{self, UiState};
 use crate::AppState;
 use server::{Network, Server};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter, Listener, Manager};
 use tokio::sync::Notify;
 use uuid::Uuid;
 
@@ -35,9 +40,12 @@ struct State {
     settings_error: Option<String>,
     network_error: Option<String>,
     platform: PlatformState,
+    playback_ready: bool,
     outbound: usize,
     exiting: bool,
     servers: Vec<Server>,
+    session: Option<transport::Session>,
+    retired: Option<String>,
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -95,6 +103,7 @@ impl State {
             return Some("background");
         }
         if self.platform.networks.is_empty() { return Some("noNetwork"); }
+        if !self.playback_ready { return Some("starting"); }
         None
     }
 
@@ -116,7 +125,26 @@ impl State {
         }
     }
 
+    fn apply_device(&mut self, device: Device) {
+        if self.device.as_ref() == Some(&device) { return; }
+        if self.device.as_ref().is_some_and(|d| d.udn == device.udn && d.enabled == device.enabled) {
+            for server in &self.servers {
+                server.rename(&device, self.session.is_some());
+            }
+        } else {
+            self.stop();
+        }
+        self.device = Some(device);
+    }
+
+    fn retire_session(&mut self) {
+        if let Some(session) = self.session.take().filter(|s| s.active()) {
+            self.retired = Some(session.key);
+        }
+    }
+
     fn stop(&mut self) {
+        self.retire_session();
         self.servers.clear();
         self.network_error = None;
     }
@@ -127,16 +155,19 @@ impl State {
             return;
         }
         self.servers.retain(|server| !server.stopped() && self.platform.networks.contains(&server.network));
+        if self.session.as_ref().is_some_and(|s| s.expired() || !self.servers.iter().any(|srv| srv.network == s.network)) {
+            self.retire_session();
+        }
     }
 
-    fn reconcile(&mut self) {
+    fn reconcile(&mut self, handler: &control::Handler) {
         self.retire_unavailable();
         if self.blocked().is_some() { return; }
         let device = self.device.as_ref().expect("configured receiver");
         let mut error = None;
         for network in &self.platform.networks {
             if self.servers.iter().any(|server| server.network == *network) { continue; }
-            match Server::start(*network, device) {
+            match Server::start(*network, device, handler.clone()) {
                 Ok(server) => self.servers.push(server),
                 Err(e) => error = Some(e),
             }
@@ -160,6 +191,18 @@ impl Drop for Outbound {
 }
 
 impl Receiver {
+    // Android can resume the Activity before the webview is listening to
+    // playback events. Register before mpv initialization so either can finish first.
+    pub(crate) fn for_app(app: &AppHandle) -> Self {
+        let receiver = Self::default();
+        let ready = receiver.clone();
+        app.once("soia-playback-listeners-ready", move |_| {
+            ready.state().playback_ready = true;
+            ready.refresh();
+        });
+        receiver
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         self.0.state.lock().unwrap_or_else(|p| p.into_inner())
     }
@@ -172,8 +215,17 @@ impl Receiver {
         self.state().device.as_ref().is_some_and(|d| d.udn.eq_ignore_ascii_case(udn))
     }
 
-    pub(crate) fn outbound(&self) -> Outbound {
+    pub(crate) fn try_outbound(&self) -> Option<Outbound> {
         let mut state = self.state();
+        if state.session.as_ref().is_some_and(transport::Session::active) { return None; }
+        Some(self.claim_outbound(&mut state))
+    }
+
+    pub(crate) fn outbound(&self) -> Outbound {
+        self.claim_outbound(&mut self.state())
+    }
+
+    fn claim_outbound(&self, state: &mut State) -> Outbound {
         state.outbound += 1;
         state.stop();
         self.refresh();
@@ -211,10 +263,7 @@ impl Receiver {
             })?;
         }
         let mut state = self.state();
-        if state.device.as_ref() != Some(&device) {
-            state.stop();
-            state.device = Some(device);
-        }
+        state.apply_device(device);
         state.settings_error = None;
         self.refresh();
         Ok(state.status())
@@ -232,6 +281,7 @@ impl Receiver {
     }
 
     async fn run(&self, app: AppHandle) {
+        let handler = control::handler(app.clone());
         let mut previous = None;
         loop {
             let monitor = {
@@ -247,7 +297,7 @@ impl Receiver {
                 let mut state = self.state();
                 // A concurrent change may have just enabled the receiver. Its
                 // notification will trigger a fresh foreground/network check.
-                if monitor { state.reconcile(); }
+                if monitor { state.reconcile(&handler); }
                 state.status()
             };
             #[cfg(target_os = "android")]
@@ -256,6 +306,8 @@ impl Receiver {
                 let _ = app.emit("cast-receiver-status", &status);
                 previous = Some(status);
             }
+            let retired = self.state().retired.take();
+            if let Some(key) = retired { control::stop_retired(&app, &key).await; }
             if self.state().exiting { break; }
             // Window and connectivity events wake us immediately. Also cover
             // platforms that don't report hide/minimize or an interface loss.
@@ -302,6 +354,28 @@ pub(crate) fn set_cast_receiver_name(
     if !valid_name(name) { return Err("Expected a device name of 1–64 printable characters".into()); }
     state.cast_receiver.configure(&app, None, Some(name.to_owned()))
 }
+
+pub(crate) fn is_receiver_key(key: &str) -> bool {
+    key.starts_with("soia-receiver://")
+}
+
+pub(crate) fn load_options(local_url: &str) -> Vec<String> {
+    // Only the receiver's rewritten HLS manifest needs nested HTTP reads.
+    let mut options = vec![
+        "demuxer=lavf", "ytdl=no", "load-unsafe-playlists=no", "resume-playback=no",
+        "save-position-on-quit=no", "loop-file=no", "keep-open=no", "sub-auto=no",
+        "audio-file-auto=no", "http-header-fields=", "http-proxy=", "cookies=no",
+    ];
+    if local_url.ends_with(".m3u8") {
+        options.extend(["demuxer-lavf-format=hls", "access-references=yes"]);
+    } else {
+        options.push("access-references=no");
+    }
+    options.into_iter().map(str::to_owned).collect()
+}
+
+#[cfg(test)]
+pub(crate) use relay::fixture_relay;
 
 #[cfg(test)]
 mod tests;

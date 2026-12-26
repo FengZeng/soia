@@ -10,6 +10,7 @@ import {
     type SourceLoadState,
 } from "./usePlaybackLoadingState";
 import { loadUiState } from "./useUiStateStore";
+import { isReceiverKey } from "../utils/playbackDisplay";
 import { bilibiliPartKey } from "../utils/bilibili";
 import { isLikelyLivePlaybackSource } from "../utils/livePlayback";
 import {
@@ -415,6 +416,16 @@ export const usePlaybackFlow = ({
 
     const resetCancelledLoad = (key: string | null, generation: number | null) => {
         rememberCancelledSources(key, generation);
+        const media = player.state.media;
+        if (key && isReceiverKey(key)) {
+            if (media.lastLoadedUrl === key) media.lastLoadedUrl = "";
+            if (media.url === key) {
+                media.url = "";
+                media.title = "";
+                media.isLivePlayback = false;
+                resetPlaybackTimeline();
+            }
+        }
         loadRequestId += 1;
         pendingLoadRequest = null;
         currentLoadContextId = null;
@@ -494,7 +505,7 @@ export const usePlaybackFlow = ({
         // Core-driven navigation can reach file_loaded before mpv reports the new title.
         // A local Bilibili import can also resolve a collection link to a different video.
         if (player.state.media.url !== playbackKey && (!isLocalRequest || bilibiliPartKey(playbackKey))) {
-            player.state.media.title = resolveMediaTitle("", playbackKey);
+            player.state.media.title = isReceiverKey(playbackKey) ? "DLNA" : resolveMediaTitle("", playbackKey);
         }
         player.state.media.url = playbackKey;
     };
@@ -600,7 +611,9 @@ export const usePlaybackFlow = ({
             identity.playbackKey !== currentPreparedKey
         ) return false;
         completedLoadGeneration = identity.generation;
-        if (identity.hls) {
+        if (identity.receiverLive !== undefined && isReceiverKey(identity.playbackKey)) {
+            player.state.media.isLivePlayback = identity.receiverLive;
+        } else if (identity.hls) {
             hlsTimeline.value = identity.hls;
             player.state.media.isLivePlayback = identity.hls.isLive;
         }

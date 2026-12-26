@@ -571,6 +571,11 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init());
 
+    #[cfg(target_os = "android")]
+    {
+        builder = builder.manage(app_bootstrap::AndroidPlayerReady(tokio::sync::watch::channel(false).0));
+    }
+
     #[cfg(desktop)]
     {
         builder = builder.plugin(tauri_plugin_process::init());
@@ -646,6 +651,8 @@ pub fn run() {
             remote_control::get_remote_control_status,
             remote_control::set_remote_control_enabled,
             remote_control::disconnect_remote_control_devices,
+            #[cfg(target_os = "android")]
+            app_bootstrap::wait_for_android_player,
             cast_receiver::get_cast_receiver_status,
             cast_receiver::set_cast_receiver_enabled,
             cast_receiver::set_cast_receiver_name,

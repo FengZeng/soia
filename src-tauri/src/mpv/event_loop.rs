@@ -136,11 +136,20 @@ struct PlaybackEventIdentity {
 }
 
 #[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct FileLoadedPayload {
     #[serde(flatten)]
     identity: PlaybackEventIdentity,
     #[serde(skip_serializing_if = "Option::is_none")]
     hls: Option<HlsTimeline>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    receiver_live: Option<bool>,
+}
+
+impl FileLoadedPayload {
+    fn new(identity: PlaybackEventIdentity, hls: Option<HlsTimeline>, receiver_live: Option<&AtomicBool>) -> Self {
+        Self { identity, hls, receiver_live: receiver_live.map(|live| live.load(Ordering::Relaxed)) }
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -570,6 +579,11 @@ fn emit_end_file_and_progress(
         None,
     );
 
+    if let Some((_, key)) = loaded_playback.filter(|(_, key)| crate::cast_receiver::is_receiver_key(key)) {
+        crate::cast_receiver::ended(app_handle.clone(), key.clone(), reason, last_duration);
+        return;
+    }
+
     // Trigger Core auto-play-next on natural EOF
     if reason == 0 {
         let handle = app_handle.clone();
@@ -952,6 +966,7 @@ pub(super) fn mpv_event_loop(
     let mut starting_playback: Option<(u64, String)> = None;
     let mut deferred_start = None;
     let mut local_hls_live = None;
+    let mut receiver_live = None;
     let mut loaded_playback: Option<(u64, String)> = None;
     let mut redirected_playback: Option<(u64, String)> = None;
     let mut external_tracks = super::external_tracks::ExternalTrackLoader::default();
@@ -1178,7 +1193,7 @@ pub(super) fn mpv_event_loop(
                     );
                     apply_audio_route(event_client, &signature, "file-start route");
                     last_audio_route_signature = Some(signature);
-                    let pending_load = {
+                    let mut pending_load = {
                         let state: tauri::State<'_, AppState> = app_handle.state();
                         state
                             .pending_playback_loads
@@ -1188,6 +1203,7 @@ pub(super) fn mpv_event_loop(
                     };
                     deferred_start = pending_load.as_ref().and_then(|load| load.deferred_start);
                     local_hls_live = pending_load.as_ref().and_then(|load| load.local_hls_live);
+                    receiver_live = pending_load.as_mut().and_then(|load| load.receiver_live.take());
                     starting_playback = pending_load.map(|load| (load.generation, load.key));
                     if starting_playback.is_some() {
                         redirected_playback = None;
@@ -1243,6 +1259,11 @@ pub(super) fn mpv_event_loop(
                     eof_reached.store(false, Ordering::SeqCst);
                     is_current_file_loaded = true;
                     loaded_playback = starting_playback.take();
+                    if let Some((_, key)) = loaded_playback.as_ref().filter(|(_, key)| crate::cast_receiver::is_receiver_key(key)) {
+                        let seekable = read_flag(event_client, c"seekable") == Some(true)
+                            && read_flag(event_client, c"partially-seekable") != Some(true);
+                        crate::cast_receiver::ready(app_handle.clone(), key.clone(), seekable);
+                    }
                     if let Some((generation, key)) = loaded_playback.as_ref().or(redirected_playback.as_ref()) {
                         let state: tauri::State<'_, AppState> = app_handle.state();
                         state.playback_load_coordinator.clear_resolution_error(*generation);
@@ -1325,7 +1346,9 @@ pub(super) fn mpv_event_loop(
                                         info!("Playback ready elapsed_ms={elapsed_ms} paused={paused}");
                                     }
                                 }
-                                let payload = identity.clone().map(|identity| FileLoadedPayload { identity, hls });
+                                let payload = identity.clone().map(|identity| {
+                                    FileLoadedPayload::new(identity, hls, receiver_live.as_deref())
+                                });
                                 emit_event(&app_handle, "file_loaded", payload);
                             }
                             emit_event(&app_handle, "mpv-playback-restart", identity);
@@ -2077,6 +2100,9 @@ pub(super) fn mpv_event_loop(
                     } else {
                         (-1, 0)
                     };
+                    if let Some((_, key)) = starting_playback.as_ref().filter(|(_, key)| crate::cast_receiver::is_receiver_key(key)) {
+                        crate::cast_receiver::ended(app_handle.clone(), key.clone(), reason, 0.0);
+                    }
                     let failed_playback = failed_playback_for_end_file(
                         reason,
                         starting_playback.as_ref(),
@@ -2221,6 +2247,20 @@ mod tests {
         }
         assert_eq!(super::android_video_layout(&serde_json::json!({"w": 640, "h": 360})), (0, 0, 0));
         assert_eq!(super::android_video_layout(&serde_json::json!({"dw": -1, "dh": 0})), (0, 0, 0));
+    }
+
+    #[test]
+    fn cast_receiver_live_status_is_sampled_when_the_file_loads() {
+        use super::{AtomicBool, FileLoadedPayload, Ordering, PlaybackEventIdentity};
+        let live = AtomicBool::new(false);
+        let identity = PlaybackEventIdentity { generation: 7, playback_key: "soia-receiver://item".into() };
+        let payload = |flag| serde_json::to_value(FileLoadedPayload::new(identity.clone(), None, flag)).unwrap();
+        assert!(payload(None).get("receiverLive").is_none());
+        assert_eq!(payload(Some(&live))["receiverLive"], false);
+        live.store(true, Ordering::Relaxed);
+        assert_eq!(payload(Some(&live)), serde_json::json!({
+            "generation": 7, "playbackKey": "soia-receiver://item", "receiverLive": true
+        }));
     }
 
     #[test]

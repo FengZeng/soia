@@ -518,6 +518,39 @@ onBeforeUnmount(() => {
                         <span class="panel__toggle-track"><span class="panel__toggle-thumb"></span></span>
                     </span>
                 </label>
+                <form
+                    v-if="receiver.status && receiver.enabled"
+                    class="panel__remote-toolbar panel__receiver-name"
+                    data-window-no-drag
+                    @submit.prevent="receiver.saveName"
+                    @keydown.stop
+                >
+                    <label for="receiver-name">{{ tr("Receiver name") }}</label>
+                    <input
+                        id="receiver-name"
+                        type="text"
+                        class="panel__input"
+                        :class="{ 'panel__input--invalid': receiver.nameInvalid }"
+                        :value="receiver.deviceName"
+                        :disabled="receiver.saving"
+                        :aria-invalid="receiver.nameInvalid"
+                        :aria-describedby="receiver.nameInvalid ? 'receiver-name-error' : undefined"
+                        autocomplete="off"
+                        spellcheck="false"
+                        enterkeyhint="done"
+                        dir="auto"
+                        @input="receiver.editName(($event.target as HTMLInputElement).value)"
+                        @keydown.esc="receiver.editName(null)"
+                    />
+                    <button
+                        class="panel__action panel__action--accent"
+                        type="submit"
+                        :disabled="!receiver.canRename"
+                    >{{ tr("Save") }}</button>
+                    <span v-if="receiver.nameInvalid" id="receiver-name-error" role="alert">
+                        {{ tr("Enter a name with 1–64 printable characters.") }}
+                    </span>
+                </form>
                 <div v-if="receiver.error" class="panel__remote-error" role="alert">
                     {{ tr(receiver.error) }}
                     <button

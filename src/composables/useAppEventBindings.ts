@@ -1,5 +1,5 @@
 import { onMounted, onUnmounted } from "vue";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { emit, listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
     Window,
     LogicalSize,
@@ -252,6 +252,9 @@ export const useAppEventBindings = ({
             player.state.media.title = title;
         });
 
+        // Advertise only after a controller's first load can reach the player UI.
+        void emit("soia-playback-listeners-ready");
+
         unlistenHwdecCurrent = await listen<string>(
             "mpv-hwdec-current",
             (event) => {
@@ -267,6 +270,7 @@ export const useAppEventBindings = ({
         unlistenResize = await listen<[number, number]>(
             "resize_window",
             async ({ payload }) => {
+                if (document.documentElement.dataset.platform === "android") return;
                 const [width, height] = payload;
                 if (width <= 0 || height <= 0) return;
                 if (player.state.window.isFullscreen) return;

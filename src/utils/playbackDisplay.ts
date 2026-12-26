@@ -135,6 +135,8 @@ const parsePlaybackDisplaySource = (key: string): PlaybackDisplaySource => {
     };
 };
 
+export const isReceiverKey = (key: string) => key.startsWith("soia-receiver://");
+
 export const normalizePlaybackKey = (key: string): string => bilibiliPartKey(key) ?? key;
 
 const formatWebdavDisplayHost = (connectionId: string): string => {

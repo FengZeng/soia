@@ -19,7 +19,21 @@ const NETWORK_PARALLEL_DOWNLOAD_SETTING_LABEL: &str = "NETWORK_PARALLEL_DOWNLOAD
 const DEFAULT_SPEED_SETTING_LABEL: &str = "Default Speed";
 const UPDATE_POLL_INTERVAL_SECS: u64 = 60 * 60;
 
+// Android starts the WebView concurrently with mpv. Hold the first UI
+// requests until AppState and the playback event loop are both available.
+#[cfg(target_os = "android")]
+pub(crate) struct AndroidPlayerReady(pub tokio::sync::watch::Sender<bool>);
+
+#[cfg(target_os = "android")]
+#[tauri::command]
+pub(crate) async fn wait_for_android_player(ready: tauri::State<'_, AndroidPlayerReady>) -> Result<(), String> {
+    let mut rx = ready.0.subscribe();
+    rx.wait_for(|ready| *ready).await.map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 pub(crate) fn setup(app: &mut tauri::App) -> Result<(), Box<dyn Error>> {
+    let cast_receiver = crate::cast_receiver::Receiver::for_app(app.handle());
     let window = app
         .get_webview_window("main")
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Failed to get main window"))?;
@@ -72,7 +86,7 @@ pub(crate) fn setup(app: &mut tauri::App) -> Result<(), Box<dyn Error>> {
     )
     .map_err(|e| Box::new(io::Error::other(e)) as Box<dyn Error>)?;
 
-    app.manage(build_app_state(mpv_player_handle, audio_settings));
+    app.manage(build_app_state(mpv_player_handle, audio_settings, cast_receiver));
     #[cfg(target_os = "android")]
     crate::android_surface::set_player(&app.state::<AppState>().mpv_player);
     app.manage(crate::platform::new_platform_state());
@@ -88,6 +102,8 @@ pub(crate) fn setup(app: &mut tauri::App) -> Result<(), Box<dyn Error>> {
 
     crate::platform::setup(app)?;
     crate::cast_receiver::setup(app.handle());
+    #[cfg(target_os = "android")]
+    app.state::<AndroidPlayerReady>().0.send_replace(true);
     Ok(())
 }
 
@@ -120,9 +136,9 @@ fn resolve_mpv_config_path(app: &tauri::AppHandle) -> Option<PathBuf> {
 fn build_app_state(
     mpv_player_handle: MpvHandle,
     audio_settings: crate::audio_output::AudioSettings,
+    cast_receiver: crate::cast_receiver::Receiver,
 ) -> AppState {
     let mpv_player = Arc::new(Mutex::new(mpv_player_handle));
-    let cast_receiver = crate::cast_receiver::Receiver::default();
     AppState {
         playback_service: crate::core::playback_service::PlaybackService::new(mpv_player.clone()),
         casting_service: crate::casting::CastingService::new(vec![

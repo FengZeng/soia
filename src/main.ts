@@ -1,3 +1,4 @@
+import { invoke, isTauri } from "@tauri-apps/api/core";
 import { createApp } from "vue";
 import App from "./App.vue";
 import "./styles/android.css";
@@ -21,4 +22,9 @@ if (!import.meta.env.DEV) {
     });
 }
 
-createApp(App).mount("#app");
+const mount = () => createApp(App).mount("#app");
+if (document.documentElement.dataset.platform === "android" && isTauri()) {
+    void invoke("wait_for_android_player").then(mount, mount);
+} else {
+    mount();
+}

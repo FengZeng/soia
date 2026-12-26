@@ -21,16 +21,25 @@ type Status = ReturnType<typeof snapshot>;
 
 const fixture = (initial: Status, language = "English") => {
   const writes: boolean[] = [];
+  const names: string[] = [];
   const listeners = new Set<(event: { payload: Status }) => void>();
   const backend = {
     current: initial,
     subscribe: Promise.resolve(),
     read: async () => backend.current,
-    save: async (enabled: boolean) => snapshot(enabled ? "listening" : "disabled"),
+    save: async (enabled: boolean): Promise<Status> => ({
+      ...snapshot(enabled ? "listening" : "disabled"), deviceName: backend.current.deviceName,
+    }),
+    rename: async (name: string): Promise<Status> => ({ ...backend.current, deviceName: name }),
   };
-  const invoke = async (command: string, payload?: { enabled: boolean }) => {
+  const invoke = async (command: string, payload?: { enabled: boolean; name: string }) => {
     if (command === "get_remote_control_status") return { enabled: true, connectedDevices: 0 };
     if (command === "get_cast_receiver_status") return backend.read();
+    if (command === "set_cast_receiver_name") {
+      names.push(payload!.name);
+      backend.current = await backend.rename(payload!.name);
+      return backend.current;
+    }
     assert.equal(command, "set_cast_receiver_enabled");
     writes.push(payload!.enabled);
     backend.current = await backend.save(payload!.enabled);
@@ -65,8 +74,12 @@ const fixture = (initial: Status, language = "English") => {
       assert.ok(input);
       return input.props;
     };
+    const nameField = () => nodes().find(node => node.props.id === "receiver-name")?.props;
     return {
-      control,
+      control, nameField,
+      edit: (value: string) => (nameField()!.onInput as (event: unknown) => void)({ target: { value } }),
+      saveDisabled: () => nodes().find(node => node.props.type === "submit")!.props.disabled,
+      submit: () => (nodes().find(node => node.tag === "form")!.props.onSubmit as (event: unknown) => void)({ preventDefault() {} }),
       toggle: (checked: boolean) => (control().onChange as (event: unknown) => void)({ target: { checked } }),
       enter: () => (control().onKeydown as (event: unknown) => void)({ key: "Enter", preventDefault() {} }),
       text: () => nodes().map(node => node.text).join(" "),
@@ -75,10 +88,41 @@ const fixture = (initial: Status, language = "English") => {
     };
   };
   const emit = (phase: string) => listeners.forEach(handler => handler({ payload: snapshot(phase) }));
-  return { open, backend, writes, listeners, emit };
+  return { open, backend, writes, names, listeners, emit };
 };
 
 for (const android of [false, true]) {
+  test((android ? "Android" : "desktop") + " edits the receiver name without changing the switch", async t => {
+    t.mock.getter(navigator, "userAgent", () => android ? "Android" : "Macintosh");
+    const f = fixture(snapshot(android ? "listening" : "disabled"), android ? "简体中文" : "English");
+    const page = f.open();
+    await settle();
+    if (!android) {
+      assert.equal(page.nameField(), undefined);
+      page.toggle(true);
+      await settle();
+    }
+    assert.ok(page.text().includes(android ? "接收端名称" : "Receiver name"));
+    assert.equal(page.nameField()?.value, "Living room");
+    assert.equal(page.saveDisabled(), true);
+    page.edit("  客厅 & 电视  ");
+    f.emit("sending");
+    await vue.nextTick();
+    assert.equal(page.nameField()?.value, "  客厅 & 电视  ");
+    assert.equal(page.saveDisabled(), false);
+    page.submit();
+    await settle();
+    assert.equal(page.nameField()?.value, "客厅 & 电视");
+    assert.deepEqual(f.names, ["客厅 & 电视"]);
+    assert.deepEqual(f.writes, android ? [] : [true]);
+    page.close();
+    const reopened = f.open();
+    await settle();
+    assert.equal(reopened.nameField()?.value, "客厅 & 电视");
+    assert.match(reopened.text(), /客厅 & 电视/);
+    reopened.close();
+  });
+
   test((android ? "Android" : "desktop") + " shows the saved preference and persists a toggle on its own", async t => {
     t.mock.getter(navigator, "userAgent", () => android ? "Linux Android" : "Macintosh");
     const f = fixture(snapshot(android ? "listening" : "disabled"), android ? "简体中文" : "English");
@@ -175,4 +219,35 @@ test("leaving settings while subscription is pending releases the late listener"
   await settle();
   assert.equal(f.listeners.size, 0);
   assert.deepEqual(f.writes, []);
+});
+
+test("receiver names are validated by code point and failed saves preserve the draft", async () => {
+  const f = fixture(snapshot("listening"));
+  const page = f.open();
+  await settle();
+  for (const invalid of ["  ", "A\u0000B", "电视".repeat(33), "A\ufffeB"]) {
+    page.edit(invalid);
+    await vue.nextTick();
+    assert.equal(page.saveDisabled(), true);
+    assert.match(page.text(), /1–64/);
+    page.submit();
+  }
+  assert.deepEqual(f.names, []);
+  const name = "📺".repeat(64);
+  page.edit(name);
+  const save = Promise.withResolvers<Status>();
+  f.backend.rename = () => save.promise;
+  page.submit();
+  page.submit();
+  await vue.nextTick();
+  assert.equal(page.control().disabled, true);
+  assert.deepEqual(f.names, [name]);
+  save.reject(Error("private data"));
+  await settle();
+  assert.match(page.text(), /Could not save the receiver name/);
+  assert.doesNotMatch(page.text(), /private data/);
+  assert.equal(page.nameField()?.value, name);
+  assert.equal(page.control().disabled, false);
+  assert.equal(page.saveDisabled(), false);
+  page.close();
 });

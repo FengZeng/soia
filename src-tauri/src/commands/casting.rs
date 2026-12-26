@@ -67,7 +67,11 @@ pub(crate) async fn connect_cast_device(
     let output = PlaybackService::current_output_target(&state);
     let playback_key = playback.playback_key.clone().ok_or_else(|| media_error("no current playback source"))?;
     // Cover async source preparation as well as rollback before the session takes ownership.
-    let _preparing = state.cast_receiver.outbound();
+    if crate::cast_receiver::is_receiver_key(&playback_key) {
+        return Err(media_error("stop receiving before casting to another device"));
+    }
+    let _preparing = state.cast_receiver.try_outbound()
+        .ok_or_else(|| media_error("stop receiving before casting to another device"))?;
     let source = state.playback_load_coordinator.run_until_current(generation, async {
         let download = if download_failed { None } else {
             crate::casting::source::verified_download(&app, &playback_key).await

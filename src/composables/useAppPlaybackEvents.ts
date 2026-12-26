@@ -1,3 +1,4 @@
+import { isReceiverKey } from "../utils/playbackDisplay";
 import type { Ref } from "vue";
 import type { ProgressPayload } from "../types/media";
 import type { PlaybackLoadingState } from "./usePlaybackLoadingState";
@@ -95,15 +96,18 @@ export const useAppPlaybackEvents = ({
             player.state.media.title,
             historyLiveStatus.value,
         );
-        void player.setLoopFile(isLoopOne.value);
+        const receiving = isReceiverKey(player.state.media.url);
+        void player.setLoopFile(!receiving && isLoopOne.value);
         finishLoading();
         clearLoadError();
         nowPlaying.updateNowPlayingMetadata();
         void nowPlaying.captureNowPlayingArtwork();
-        void tracks.applyExternalTracksForUrl(
-            player.state.media.url,
-            player.state.media.title,
-        );
+        if (!receiving) {
+            void tracks.applyExternalTracksForUrl(
+                player.state.media.url,
+                player.state.media.title,
+            );
+        }
         if (player.state.window.isFullscreen) {
             void player.syncMpvRenderTarget();
         }

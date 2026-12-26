@@ -804,6 +804,30 @@
     background: rgba(255, 255, 255, 0.34);
 }
 
+.panel__remote-toolbar.panel__receiver-name {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 10px;
+    font-size: 13px;
+}
+
+.panel__receiver-name .panel__input {
+    min-width: 0;
+    min-height: 36px;
+}
+
+.panel__receiver-name :is(input, button):focus-visible {
+    outline: 2px solid #508bff;
+    outline-offset: 2px;
+}
+
+.panel__receiver-name [role="alert"] {
+    grid-column: 1 / -1;
+    color: var(--error-color, #d75248);
+    font-size: 12px;
+}
+
 .panel__remote-state,
 .panel__remote-actions {
     display: flex;
@@ -1110,6 +1134,19 @@
 
     .panel__remote-toolbar {
         flex-direction: column;
+    }
+
+    .panel__remote-toolbar.panel__receiver-name {
+        padding: 12px;
+        grid-template-columns: minmax(0, 1fr) auto;
+    }
+
+    .panel__receiver-name label {
+        grid-column: 1 / -1;
+    }
+
+    .panel__receiver-name :is(input, button) {
+        min-height: 44px;
     }
 
     .panel__remote-actions {

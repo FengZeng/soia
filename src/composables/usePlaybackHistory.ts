@@ -2,7 +2,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { tauriCastingClient } from "../core-client/tauriCastingClient";
 import type { HistoryEntry } from "../types/history";
-import { normalizePlaybackKey } from "../utils/playbackDisplay";
+import { isReceiverKey, normalizePlaybackKey } from "../utils/playbackDisplay";
 import { useCasting } from "./useCasting";
 
 const MAX_HISTORY = 100;
@@ -252,7 +252,7 @@ export const usePlaybackHistory = () => {
         title = "",
         isLivePlayback?: boolean,
     ) => {
-        if (!path) return;
+        if (!path || isReceiverKey(path)) return;
         const normalizedPath = normalizePlaybackKey(path);
         const existing = findEntry(normalizedPath);
         const entry = createPlaybackEntry(
@@ -276,7 +276,7 @@ export const usePlaybackHistory = () => {
         isLivePlayback?: boolean,
     ) => {
         const cast = isCastOutput.value;
-        if (!path || (!isPlaying && !cast)) return;
+        if (!path || isReceiverKey(path) || (!isPlaying && !cast)) return;
         if (!Number.isFinite(position) || position < 0) return;
         const normalizedPath = normalizePlaybackKey(path);
         if (!normalizedPath) return;
@@ -306,7 +306,7 @@ export const usePlaybackHistory = () => {
         title = "",
         isLivePlayback?: boolean,
     ) => {
-        if (!path) return;
+        if (!path || isReceiverKey(path)) return;
         const normalizedPath = normalizePlaybackKey(path);
         if (!normalizedPath) return;
         const pendingEntry =
@@ -374,7 +374,7 @@ export const usePlaybackHistory = () => {
     ) => {
         const normalizedPath = normalizePlaybackKey(path);
         const trimmed = trackPath.trim();
-        if (!normalizedPath || !trimmed) return;
+        if (!normalizedPath || !trimmed || isReceiverKey(path)) return;
         const existing = findEntry(normalizedPath);
         const audio = normalizeTrackList(existing?.externalAudioTracks);
         const sub = normalizeTrackList(existing?.externalSubTracks);

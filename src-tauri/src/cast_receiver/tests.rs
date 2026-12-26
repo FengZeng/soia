@@ -62,7 +62,9 @@ fn all_outbound_guards_must_end_before_rechecking_the_latest_preference() {
     receiver.update_platform(|p| p.visible = true);
     assert_eq!(phase(), "noNetwork");
     receiver.update_platform(|p| p.networks.push(Network::lan(Ipv4Addr::new(192, 168, 1, 5), 24).unwrap()));
-    assert_eq!(phase(), "starting");
+    assert_eq!(receiver.state().blocked(), Some("starting"));
+    receiver.state().playback_ready = true;
+    assert_eq!(receiver.state().blocked(), None);
     receiver.update_platform(|p| p.locked = true);
     assert_eq!(phase(), "background");
     receiver.update_platform(|p| p.sleeping = true);
@@ -137,10 +139,19 @@ async fn loopback_discovery_and_shutdown() {
         p.visible = true;
         p.networks.push(network);
     });
+    let player = Arc::new(TestPlayer::default());
+    let incoming = player.clone();
+    let handler: control::Handler = Arc::new(move |network, peer, call| {
+        let player = incoming.clone();
+        Box::pin(async move { player.execute(network, peer, call) })
+    });
+    receiver.state().reconcile(&handler);
+    assert!(receiver.state().servers.is_empty());
+    receiver.state().playback_ready = true;
     let start = || {
         let mut state = receiver.state();
-        state.reconcile();
-        state.reconcile();
+        state.reconcile(&handler);
+        state.reconcile(&handler);
         assert_eq!(state.servers.len(), 1, "{:?}", state.network_error);
     };
     start();
@@ -150,10 +161,11 @@ async fn loopback_discovery_and_shutdown() {
     for _ in 0..2 {
         assert_eq!(search(&client, &device.udn).await, found);
     }
-    let peer = crate::casting::DlnaRendererAdapter::discover_test_response(&http, found[0].clone()).await.unwrap();
+    let adapter = crate::casting::DlnaRendererAdapter::new();
+    let peer = adapter.discover_test_response(&http, found[0].clone()).await.unwrap();
     assert_eq!(peer.id, device.udn);
     assert_eq!(peer.name, device.name);
-    assert!(!peer.capabilities.play);
+    assert!(peer.capabilities.play && peer.capabilities.seek && peer.capabilities.volume);
     let url = reqwest::Url::parse(found[0].location.as_ref().unwrap()).unwrap();
     let xml = http.get(url.clone()).send().await.unwrap().error_for_status().unwrap().text().await.unwrap();
     let doc = roxmltree::Document::parse(&xml).unwrap();
@@ -165,6 +177,33 @@ async fn loopback_discovery_and_shutdown() {
         let xml = http.get(path).send().await.unwrap().error_for_status().unwrap().text().await.unwrap();
         assert!(roxmltree::Document::parse(&xml).unwrap().root_element().has_tag_name("scpd"));
     }
+    use crate::casting::{CastProtocolAdapter, CastLoadGuard, CastMediaDescriptor, CastProtocolCommand as Cmd};
+    use crate::protocol::CastPhaseDto;
+    let session = adapter.connect(&peer).await.unwrap();
+    let media = CastMediaDescriptor {
+        url: "http://192.0.2.2/video.mp4?a=1&b=2".into(), title: Some("测试 & <1>".into()),
+        mime_type: Some("video/mp4".into()), position: 12.0, duration: Some(90.0),
+    };
+    let result = adapter.load(&session, &media, CastLoadGuard::UNGUARDED).await.unwrap().unwrap();
+    assert_eq!(result.phase, CastPhaseDto::Buffering);
+    player.ready(true);
+    let status = adapter.status(&session).await.unwrap();
+    assert_eq!(status.position, Some(12.0));
+    assert!(!status.media_replaced);
+    assert_eq!(status.phase, CastPhaseDto::Playing);
+    let mut renamed = device.clone();
+    renamed.name = "客厅 & <TV>".into();
+    receiver.state().apply_device(renamed.clone());
+    let xml = http.get(url.clone()).send().await.unwrap().error_for_status().unwrap().text().await.unwrap();
+    let updated = roxmltree::Document::parse(&xml).unwrap();
+    for (tag, value) in [("friendlyName", &renamed.name), ("UDN", &device.udn)] {
+        assert!(updated.descendants().any(|n| n.has_tag_name(tag) && n.text() == Some(value)));
+    }
+    assert_eq!(adapter.command(&session, Cmd::Pause).await.unwrap().phase, CastPhaseDto::Paused);
+    assert_eq!(adapter.command(&session, Cmd::Play).await.unwrap().phase, CastPhaseDto::Playing);
+    assert_eq!(adapter.command(&session, Cmd::SeekAbsolute { position: 33.0 }).await.unwrap().position, Some(33.0));
+    assert_eq!(adapter.command(&session, Cmd::SetVolume { volume: 38.0 }).await.unwrap().volume, Some(38.0));
+    assert_eq!(adapter.command(&session, Cmd::Stop).await.unwrap().phase, CastPhaseDto::Stopped);
     let sending = receiver.outbound();
     expect_notification(&observer, &device.udn, "byebye").await;
     drop(observer);
@@ -184,7 +223,7 @@ async fn loopback_discovery_and_shutdown() {
     // is never selected by the production LAN filter.
     let stale = Network { ip: Ipv4Addr::new(192, 0, 2, 253), prefix: 24 };
     receiver.update_platform(|p| p.networks.push(stale));
-    receiver.state().reconcile();
+    receiver.state().reconcile(&handler);
     let failed = receiver.state().status();
     assert_eq!(failed.phase, "error");
     assert!(failed.error.unwrap().contains("HTTP bind"));
@@ -196,4 +235,227 @@ async fn loopback_discovery_and_shutdown() {
     receiver.shutdown();
     tokio::task::yield_now().await;
     assert!(http.get(restored[0].location.as_deref().unwrap()).send().await.is_err());
+}
+
+use crate::protocol::{PlaybackCommandDto as Command, PlaybackSnapshotDto};
+use transport::Player;
+
+#[derive(Default)]
+struct TestPlayer {
+    session: Mutex<Option<transport::Session>>,
+    state: Mutex<PlaybackSnapshotDto>,
+}
+
+impl TestPlayer {
+    fn execute(&self, network: Network, peer: Ipv4Addr, call: soap::Call) -> soap::Reply {
+        let media = (call.action() == soap::Action::SetAVTransportURI)
+            .then(|| transport::Media::parse(&call)).transpose()?;
+        transport::execute(&mut self.session.lock().unwrap(), self, network, peer, call, media)
+    }
+
+    fn ready(&self, seekable: bool) {
+        self.session.lock().unwrap().as_mut().unwrap().ready(self, seekable);
+    }
+}
+
+impl Player for TestPlayer {
+    fn snapshot(&self) -> PlaybackSnapshotDto { self.state.lock().unwrap().clone() }
+    fn busy(&self) -> bool { self.snapshot().playback_key.is_some() }
+
+    fn load(&self, key: &str, media: &transport::Media) -> Result<relay::Relay, soap::Fault> {
+        let mut state = self.state.lock().unwrap();
+        state.playback_key = Some(key.into());
+        state.title = Some(media.title.clone());
+        state.is_playing = true;
+        relay::Relay::start(media.url.clone(), media.hls())
+    }
+
+    fn command(&self, command: Command) -> Result<(), soap::Fault> {
+        let mut state = self.state.lock().unwrap();
+        match command {
+            Command::SetPaused { paused } => state.is_playing = !paused,
+            Command::SeekAbsolute { position } => state.position = position,
+            Command::SetVolume { volume } => state.volume = volume,
+            Command::SetMuted { muted } => state.muted = muted,
+            Command::Stop => *state = Default::default(),
+            _ => panic!("unexpected command"),
+        }
+        Ok(())
+    }
+}
+
+const OWNER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 2);
+const OTHER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 3);
+const AV: &str = "AVTransport";
+const RC: &str = "RenderingControl";
+const CM: &str = "ConnectionManager";
+const ID: &str = "<InstanceID>0</InstanceID>";
+
+impl TestPlayer {
+    async fn soap(&self, peer: Ipv4Addr, service: &str, action: &str, args: &str) -> Result<String, u16> {
+        use axum::{body::{to_bytes, Body}, http::Request};
+        let namespace = description::service_type(service);
+        let xml = format!(r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:{action} xmlns:u="{namespace}">{args}</u:{action}></s:Body></s:Envelope>"#);
+        let request = Request::post("/").header("SOAPAction", format!("\"{namespace}#{action}\""))
+            .body(Body::from(xml)).unwrap();
+        let network = Network { ip: Ipv4Addr::new(192, 0, 2, 1), prefix: 24 };
+        let response = soap::respond(service, request, async |call| self.execute(network, peer, call)).await;
+        let status = response.status();
+        let body = to_bytes(response.into_body(), 256 * 1024).await.unwrap();
+        let xml = String::from_utf8(body.to_vec()).unwrap();
+        let doc = roxmltree::Document::parse(&xml).unwrap();
+        if status == 500 {
+            assert!(!xml.contains("secret"));
+            return Err(doc.descendants().find(|n| n.has_tag_name("errorCode")).unwrap().text().unwrap().parse().unwrap());
+        }
+        assert_eq!(status, 200);
+        assert!(doc.descendants().any(|n| n.tag_name().name() == format!("{action}Response")));
+        Ok(xml)
+    }
+
+    async fn av(&self, name: &str, extra: &str) -> Result<String, u16> {
+        self.soap(OWNER, AV, name, &format!("{ID}{extra}")).await
+    }
+
+    async fn render(&self, name: &str, extra: &str) -> Result<String, u16> {
+        self.soap(OWNER, RC, name, &format!("{ID}<Channel>Master</Channel>{extra}")).await
+    }
+}
+
+const ITEM: &str = "<CurrentURI>http://192.0.2.9/v.mp4?a=1&amp;b=secret</CurrentURI>";
+const SPEED: &str = "<Speed>1</Speed>";
+const SEEK: &str = "<Unit>REL_TIME</Unit><Target>0:00:12.50</Target>";
+
+#[tokio::test]
+async fn soap_round_trips_didl_and_tracks_the_local_player() {
+    let player = TestPlayer::default();
+    let didl = r#"<DIDL-Lite xmlns:dc="urn:dc"><item><dc:title>电影 &amp; 音乐</dc:title><res duration="0:01:07.500" protocolInfo="http-get:*:video/mp4:*">http://192.0.2.9/v.mp4?a=1&amp;b=secret</res></item></DIDL-Lite>"#;
+    let args = format!("{ITEM}<CurrentURIMetaData>{}</CurrentURIMetaData>", soap::escape(didl));
+    player.av("SetAVTransportURI", &args).await.unwrap();
+    assert!(!player.busy());
+    assert!(player.av("GetTransportInfo", "").await.unwrap().contains(">STOPPED<"));
+    let info = player.av("GetMediaInfo", "").await.unwrap();
+    assert!(info.contains(ITEM) && info.contains(&soap::escape(didl)) && info.contains(">0:01:07<"));
+    player.av("Play", SPEED).await.unwrap();
+    assert_eq!(player.snapshot().title.as_deref(), Some("电影 & 音乐"));
+    assert!(player.av("GetTransportInfo", "").await.unwrap().contains(">TRANSITIONING<"));
+    player.av("Seek", SEEK).await.unwrap();
+    player.av("Pause", "").await.unwrap();
+    assert_eq!(player.snapshot().position, 0.0);
+    player.ready(true);
+    assert_eq!(player.snapshot().position, 12.5);
+    assert!(player.av("GetTransportInfo", "").await.unwrap().contains(">PAUSED_PLAYBACK<"));
+    assert!(player.av("GetCurrentTransportActions", "").await.unwrap().contains("Seek"));
+    player.render("SetVolume", "<DesiredVolume>43</DesiredVolume>").await.unwrap();
+    for (value, expected) in [("true", "1"), ("0", "0")] {
+        player.render("SetMute", &format!("<DesiredMute>{value}</DesiredMute>")).await.unwrap();
+        assert!(player.render("GetMute", "").await.unwrap().contains(&format!(">{expected}<")));
+        assert!(player.render("GetVolume", "").await.unwrap().contains(">43<"));
+    }
+    {
+        let mut state = player.state.lock().unwrap();
+        state.volume = 57.0;
+        state.position = 42.5;
+        state.duration = 72.0;
+        state.is_playing = true;
+    }
+    let position = player.av("GetPositionInfo", "").await.unwrap();
+    assert!(position.contains(">0:00:42<") && position.contains(">0:01:12<"));
+    assert!(player.av("GetTransportInfo", "").await.unwrap().contains(">PLAYING<"));
+    assert!(player.render("GetVolume", "").await.unwrap().contains(">57<"));
+    assert!(player.av("GetTransportSettings", "").await.unwrap().contains("NORMAL"));
+    assert!(player.av("GetDeviceCapabilities", "").await.unwrap().contains("NETWORK"));
+    let protocols = player.soap(OWNER, CM, "GetProtocolInfo", "").await.unwrap();
+    for mime in ["audio/mpeg", "video/x-flv", "video/flv"] {
+        assert!(protocols.contains(&format!("http-get:*:{mime}:*")));
+    }
+    player.soap(OWNER, CM, "GetCurrentConnectionIDs", "").await.unwrap();
+    assert!(player.soap(OWNER, CM, "GetCurrentConnectionInfo", "<ConnectionID>0</ConnectionID>").await.unwrap().contains("video/mp4"));
+    player.av("Stop", "").await.unwrap();
+    assert!(!player.busy());
+}
+
+#[tokio::test]
+async fn rejects_invalid_soap_without_mutation_and_keeps_uri_private() {
+    let player = TestPlayer::default();
+    player.av("SetAVTransportURI", ITEM).await.unwrap();
+    player.av("Play", SPEED).await.unwrap();
+    player.ready(false);
+    let key = player.snapshot().playback_key;
+    for (action, extra, code) in [
+        ("Play", "<Speed>2</Speed>", 717), ("NoSuchAction", "", 401),
+        ("Stop", ID, 402), ("Seek", "<Unit>REL_TIME</Unit><Target>0:60:00</Target>", 711),
+        ("Seek", SEEK, 710), ("Seek", "<Unit>TRACK_NR</Unit><Target>1</Target>", 710),
+        ("SetAVTransportURI", "<CurrentURI>file:///tmp/secret</CurrentURI>", 716),
+        ("SetAVTransportURI", "<CurrentURI>http://127.0.0.1/secret</CurrentURI>", 716),
+        ("SetAVTransportURI", "<CurrentURI>http://192.0.2.9/</CurrentURI><CurrentURIMetaData>bad</CurrentURIMetaData>", 402),
+    ] {
+        assert_eq!(player.av(action, extra).await, Err(code));
+    }
+    assert_eq!(player.av("Stop", &" ".repeat(65536)).await, Err(402));
+    assert_eq!(player.soap(OWNER, AV, "Stop", "<InstanceID>3</InstanceID>").await, Err(718));
+    assert_eq!(player.render("SetVolume", "<DesiredVolume>101</DesiredVolume>").await, Err(402));
+    assert_eq!(player.render("SetMute", "<DesiredMute>secret</DesiredMute>").await, Err(402));
+    assert_eq!(player.soap(OTHER, AV, "Stop", ID).await, Err(701));
+    assert_eq!(player.soap(OTHER, AV, "SetAVTransportURI", &format!("{ID}{ITEM}")).await, Err(701));
+    assert_eq!(player.soap(OTHER, RC, "SetMute", &format!("{ID}<Channel>Master</Channel><DesiredMute>1</DesiredMute>")).await, Err(701));
+    for query in ["GetPositionInfo", "GetMediaInfo"] {
+        assert!(!player.soap(OTHER, AV, query, ID).await.unwrap().contains("secret"));
+        assert!(player.av(query, "").await.unwrap().contains("secret"));
+    }
+    assert!(player.snapshot().is_playing && !player.snapshot().muted);
+    assert_eq!(player.snapshot().playback_key, key);
+    assert!(!player.av("GetCurrentTransportActions", "").await.unwrap().contains("Seek"));
+    assert!(player.av("GetPositionInfo", "").await.unwrap().contains("<TrackDuration>0:00:00</TrackDuration>"));
+    player.state.lock().unwrap().playback_key = Some("local.mp4".into());
+    assert_eq!(player.av("Stop", "").await, Err(701));
+    assert_eq!(player.av("SetAVTransportURI", ITEM).await, Err(701));
+    assert_eq!(player.snapshot().playback_key.as_deref(), Some("local.mp4"));
+}
+
+#[test]
+fn rejects_dtd_and_spoofed_actions() {
+    assert!(soap::document(r#"<!DOCTYPE a [<!ENTITY test "bad">]><a>&test;</a>"#).is_err());
+    let header = "urn:schemas-upnp-org:service:AVTransport:1#Stop";
+    assert!(matches!(soap::Call::parse(RC, header, ""), Err(401)));
+    let xml = r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:Play xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"/></s:Body></s:Envelope>"#;
+    assert!(matches!(soap::Call::parse(AV, header, xml), Err(401)));
+}
+
+#[tokio::test]
+async fn end_reason_and_last_duration_survive_mpv_becoming_idle() {
+    for (reason, status, position) in [(0, "OK", "0:00:50"), (4, "ERROR_OCCURRED", "0:00:00")] {
+        let player = TestPlayer::default();
+        player.av("SetAVTransportURI", ITEM).await.unwrap();
+        player.av("Play", SPEED).await.unwrap();
+        player.ready(true);
+        player.session.lock().unwrap().as_mut().unwrap().finish(reason, 50.0);
+        *player.state.lock().unwrap() = Default::default();
+        let transport = player.av("GetTransportInfo", "").await.unwrap();
+        assert!(transport.contains(">STOPPED<") && transport.contains(&format!(">{status}<")));
+        let info = player.av("GetPositionInfo", "").await.unwrap();
+        assert!(info.contains("<TrackDuration>0:00:50</TrackDuration>"));
+        assert!(info.contains(&format!("<RelTime>{position}</RelTime>")));
+    }
+}
+
+#[tokio::test]
+async fn bilibili_set_uri_ignores_vendor_fields_without_relaxing_other_actions() {
+    let player = TestPlayer::default();
+    let didl = r#"<DIDL-Lite><item><title>测试视频</title><res protocolInfo="http-get:*:video/mp4:*">http://192.0.2.9/v.mp4?a=1&amp;b=secret</res></item></DIDL-Lite>"#;
+    let item = format!("{ITEM}<CurrentURIMetaData>{}</CurrentURIMetaData>", soap::escape(didl));
+    let extra = "<SourceId></SourceId><ExtendData/>";
+    player.av("SetAVTransportURI", &format!("{item}{extra}")).await.unwrap();
+    player.av("Play", SPEED).await.unwrap();
+    player.ready(true);
+    assert_eq!(player.snapshot().title.as_deref(), Some("测试视频"));
+    assert!(player.av("GetTransportInfo", "").await.unwrap().contains(">PLAYING<"));
+    assert!(player.av("GetMediaInfo", "").await.unwrap().contains(ITEM));
+    let key = player.snapshot().playback_key;
+    for bad in ["<SourceId/><SourceId/>", "<ExtendData><option/></ExtendData>", "<Unexpected/>"] {
+        assert_eq!(player.av("SetAVTransportURI", &format!("{item}{bad}")).await, Err(402));
+    }
+    assert_eq!(player.av("SetAVTransportURI", &format!("<CurrentURI>file:///test</CurrentURI>{extra}")).await, Err(716));
+    assert_eq!(player.av("Stop", extra).await, Err(402));
+    assert_eq!(player.snapshot().playback_key, key);
 }

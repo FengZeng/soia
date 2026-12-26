@@ -261,7 +261,7 @@ impl PlaybackService {
         }
     }
 
-    fn execute_local_queued(&self, command: PlaybackCommandDto) -> Result<(), CoreErrorDto> {
+    pub(crate) fn execute_local_queued(&self, command: PlaybackCommandDto) -> Result<(), CoreErrorDto> {
         let (response_sender, response_receiver) = mpsc::sync_channel(1);
         self.sender
             .send(QueuedCommand {

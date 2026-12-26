@@ -13,7 +13,7 @@ import {
 import type { MediaTrack } from "../types/media";
 import { applyRenderingSettings, loadUiState } from "../composables/useUiStateStore";
 import { getPathDisplayName } from "../utils/getPathDisplayName";
-import { getPlaybackDisplayPathWithHomePrefix } from "../utils/playbackDisplay";
+import { getPlaybackDisplayPathWithHomePrefix, isReceiverKey } from "../utils/playbackDisplay";
 
 const props = defineProps<{
     isMacOs: boolean;
@@ -192,6 +192,9 @@ const appendUrlExtensionToTitle = (title: string, url: string) => {
 const isNetworkLikeUrl = (value: string) => /^[a-z][a-z0-9+.-]*:\/\//i.test(value.trim());
 
 const displayUrlInputValue = computed(() => {
+    if (isReceiverKey(props.url)) {
+        return props.isFileLoaded && !isUrlInputFocused.value ? props.mediaTitle?.trim() || "DLNA" : "";
+    }
     if (isUrlInputFocused.value) return props.url;
 
     const title = props.mediaTitle?.trim();

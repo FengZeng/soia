@@ -1,4 +1,5 @@
-use super::{description, ssdp, Device};
+use super::{control, description, soap, ssdp, Device};
+use axum::{body::Body, http::Method};
 use crate::network::local_address::is_usable_private_ipv4;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use hyper::server::conn::http1;
@@ -6,7 +7,7 @@ use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::time::{interval_at, sleep, timeout, Instant};
@@ -50,11 +51,12 @@ impl Publisher {
 pub(super) struct Server {
     pub network: Network,
     publisher: Arc<Publisher>,
+    description: Arc<RwLock<String>>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl Server {
-    pub fn start(network: Network, device: &Device) -> Result<Self, String> {
+    pub fn start(network: Network, device: &Device, handler: control::Handler) -> Result<Self, String> {
         let ip = network.ip;
         let http = std::net::TcpListener::bind((ip, 0)).map_err(|e| format!("HTTP bind: {e}"))?;
         http.set_nonblocking(true).map_err(|e| e.to_string())?;
@@ -65,18 +67,29 @@ impl Server {
             socket: ssdp::sender(ip).map_err(|e| format!("SSDP interface: {e}"))?,
             ads: ssdp::advertisements(&device.udn, &format!("http://{addr}{}", description::DESCRIPTION)),
         });
-        let xml = description::device_xml(&device.udn, &device.name);
+        let description = Arc::new(RwLock::new(description::device_xml(&device.udn, &device.name)));
+        let xml = description.clone();
         if let Err(error) = publisher.announce(true) {
             let _ = publisher.announce(false);
             return Err(format!("SSDP announce: {error}"));
         }
         let outgoing = publisher.clone();
         let task = tokio::spawn(async move {
-            if let Err(error) = serve(network, udp, http, &outgoing, &xml).await {
+            if let Err(error) = serve(network, udp, http, &outgoing, &xml, &handler).await {
                 log::warn!("DLNA listener stopped: {error}");
             }
         });
-        Ok(Self { network, publisher, task })
+        Ok(Self { network, publisher, description, task })
+    }
+
+    pub fn rename(&self, device: &Device, in_use: bool) {
+        // Reuse the control URL and keep in-flight SOAP requests alive.
+        if !in_use { let _ = self.publisher.announce(false); }
+        *self.description.write().unwrap_or_else(|p| p.into_inner()) =
+            description::device_xml(&device.udn, &device.name);
+        if let Err(error) = self.publisher.announce(true) {
+            log::warn!("DLNA receiver name announcement failed: {error}");
+        }
     }
 
     pub fn stopped(&self) -> bool {
@@ -97,7 +110,8 @@ async fn serve(
     udp: tokio::net::UdpSocket,
     http: TcpListener,
     publisher: &Publisher,
-    xml: &str,
+    xml: &RwLock<String>,
+    handler: &control::Handler,
 ) -> io::Result<()> {
     let mut renew = interval_at(Instant::now() + ssdp::REFRESH, ssdp::REFRESH);
     renew.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -133,7 +147,19 @@ async fn serve(
             incoming = http.accept(), if connections.len() < 32 => {
                 let (stream, source) = incoming?;
                 if !network.contains(source) { continue; }
-                let service = service_fn(move |request| description::respond(request, xml));
+                let std::net::IpAddr::V4(peer) = source.ip() else { continue; };
+                let service = service_fn(move |request: hyper::Request<hyper::body::Incoming>| async move {
+                    let path = request.uri().path();
+                    if request.method() == Method::POST {
+                        if let Some(id) = description::SERVICES.iter().find(|id| path == format!("/{id}/control")) {
+                            let response = soap::respond(id, request.map(Body::new), async |call| {
+                                handler(network, peer, call).await
+                            }).await;
+                            return Ok(response);
+                        }
+                    }
+                    description::respond(request, &xml.read().unwrap_or_else(|p| p.into_inner()))
+                });
                 let connection = http1::Builder::new().keep_alive(false).max_buf_size(16 * 1024)
                     .serve_connection(TokioIo::new(stream), service);
                 connections.push(timeout(Duration::from_secs(5), connection));

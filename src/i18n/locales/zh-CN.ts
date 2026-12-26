@@ -161,6 +161,9 @@ export const messages: Record<string, string> = {
         "通过同一局域网中的浏览器控制播放",
     "Enable Remote Controller": "启用远程控制",
     "DLNA Receiver": "投屏接收（DLNA）",
+    "Receiver name": "接收端名称",
+    "Enter a name with 1–64 printable characters.": "请输入 1 至 64 个可显示的字符。",
+    "Could not save the receiver name. Try again.": "无法保存接收端名称，请重试。",
     "Let devices on the same network discover Soia while it is in the foreground":
         "仅在 Soia 处于前台时，允许同一局域网内的设备发现本机",
     "Discoverable as": "正在广播",

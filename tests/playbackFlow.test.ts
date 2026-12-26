@@ -829,6 +829,64 @@ const historyFixture = () => {
   return { usePlaybackHistory, setPhase, commands };
 };
 
+test("receiving playback leaves no history or reusable address after Stop", async () => {
+  const { usePlaybackHistory, commands } = historyFixture();
+  let history!: ReturnType<typeof usePlaybackHistory>;
+  const f = fixture({ createHistory: () => history = usePlaybackHistory() });
+  try {
+    await settle();
+    commands.length = 0;
+    const playbackKey = "soia-receiver://session";
+    const identity = { generation: 100, playbackKey, requestId: null };
+    f.flow.onPlaybackLoadStarted({ ...identity, revision: 200 });
+    f.flow.onPlaybackLoadPrepared({ ...identity, resumePosition: 0 });
+    assert.equal(f.fileLoaded(identity), true);
+    history.recordProgress(playbackKey, 15, 80, true);
+    history.updateTitle(playbackKey, "接收测试");
+    await history.recordExternalTrack(playbackKey, "sub", "clip.srt");
+    await history.recordStop(playbackKey, 16, 80);
+    f.flow.onPlaybackLoadCancelled(identity);
+    assert.equal(f.player.state.media.url, "");
+    assert.equal(f.player.state.media.lastLoadedUrl, "");
+    assert.deepEqual(history.history.value, []);
+    assert.deepEqual(commands, []);
+    await history.recordStop("local.mp4", 16, 80);
+    assert.equal(history.history.value[0]?.path, "local.mp4");
+    assert.deepEqual(commands, ["save_play_history_progress_entry"]);
+  } finally { f.dispose(); }
+});
+
+test("received live streams keep the Live badge until Stop or a different item takes over", () => {
+  const f = fixture();
+  try {
+    const receive = (generation: number, receiverLive: boolean) => {
+      const identity = { generation, playbackKey: `soia-receiver://${generation}`, requestId: null };
+      f.flow.onPlaybackLoadStarted({ ...identity, revision: generation });
+      f.flow.onPlaybackLoadPrepared({ ...identity, resumePosition: 0 });
+      assert.ok(f.fileLoaded({ ...identity, receiverLive }));
+      return identity;
+    };
+    const live = receive(1, true);
+    assert.ok(f.playbackRestart(live));
+    f.player.state.playback.duration = 3600;
+    f.flow.updateLivePlaybackForDuration(3600);
+    assert.equal(f.player.state.media.isLivePlayback, true);
+    assert.equal(f.flow.canSeek.value, false);
+
+    receive(2, false);
+    assert.equal(f.fileLoaded({ ...live, receiverLive: true }), false);
+    assert.equal(f.player.state.media.isLivePlayback, false);
+    assert.equal(f.flow.canSeek.value, true);
+
+    const next = receive(3, true);
+    assert.equal(f.player.state.media.isLivePlayback, true);
+    f.flow.onPlaybackLoadCancelled(next);
+    assert.equal(f.player.state.media.isLivePlayback, false);
+    assert.equal(f.player.state.playback.duration, 0);
+    assert.equal(f.fileLoaded({ ...next, receiverLive: true }), false);
+  } finally { f.dispose(); }
+});
+
 test("a confirmed recording clears an old live badge while an omitted status preserves it", async () => {
   const { usePlaybackHistory } = historyFixture();
   let history!: ReturnType<typeof usePlaybackHistory>;

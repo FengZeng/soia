@@ -2,6 +2,7 @@ export type PlaybackEventIdentity = {
   generation: number;
   playbackKey: string;
   hls?: { isLive: boolean; seekable: boolean };
+  receiverLive?: boolean;
 };
 
 export type PlaybackLoadPreparedPayload = PlaybackEventIdentity & {

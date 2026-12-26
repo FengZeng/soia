@@ -65,10 +65,13 @@ impl DlnaMediaSession {
 impl DlnaRendererAdapter {
     #[cfg(test)]
     pub(crate) async fn discover_test_response(
+        &self,
         client: &reqwest::Client,
         response: ssdp::SsdpResponse,
     ) -> Result<CastDeviceDto, String> {
-        discover_renderer(client, response).await.map(|renderer| renderer.device)
+        let renderer = discover_renderer(client, response).await?;
+        self.descriptions.lock().unwrap().insert(renderer.device.id.clone(), renderer.description);
+        Ok(renderer.device)
     }
 
     pub(crate) fn new() -> Self {

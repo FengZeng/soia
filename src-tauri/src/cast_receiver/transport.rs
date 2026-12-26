@@ -1,0 +1,284 @@
+use super::{Network, relay::{self, Relay}, soap::{self, Action, Call, Fault, Reply}};
+use crate::protocol::{PlaybackCommandDto as Command, PlaybackSnapshotDto};
+use std::net::Ipv4Addr;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+use url::Url;
+
+const SINK: &str = "http-get:*:video/mp4:*,http-get:*:video/x-flv:*,http-get:*:video/flv:*,http-get:*:audio/mp4:*,http-get:*:audio/mpeg:*,http-get:*:audio/aac:*,http-get:*:audio/flac:*,http-get:*:audio/wav:*,http-get:*:audio/ogg:*,http-get:*:video/mp2t:*,http-get:*:application/vnd.apple.mpegurl:*,http-get:*:application/x-mpegurl:*";
+const NOT_IMPLEMENTED: &str = "NOT_IMPLEMENTED";
+
+pub(super) struct Media {
+    pub original: String,
+    pub url: Url,
+    pub title: String,
+    pub mime: String,
+    duration: Option<f64>,
+    metadata: String,
+}
+
+pub(super) fn parse_time(text: &str) -> Result<f64, Fault> {
+    let (whole, fraction) = match text.split_once('.') {
+        Some((whole, sub)) if !sub.is_empty() && sub.len() <= 9 && sub.bytes().all(|b| b.is_ascii_digit()) =>
+            (whole, sub.parse::<u32>().map_err(|_| 711u16)? as f64 / 10f64.powi(sub.len() as i32)),
+        Some(_) => return Err(711),
+        None => (text, 0.0),
+    };
+    let mut fields = whole.split(':');
+    let mut number = |hour: bool| {
+        let value = fields.next().ok_or(711u16)?;
+        if (!hour && value.len() != 2) || value.len() > 6 || !value.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(711);
+        }
+        value.parse::<u32>().map_err(|_| 711u16)
+    };
+    let (hours, minutes, seconds) = (number(true)?, number(false)?, number(false)?);
+    if fields.next().is_some() || minutes >= 60 || seconds >= 60 { return Err(711); }
+    Ok((hours * 3600 + minutes * 60 + seconds) as f64 + fraction)
+}
+
+fn time(seconds: f64) -> String {
+    let n = seconds.max(0.0) as u64;
+    format!("{}:{:02}:{:02}", n / 3600, n / 60 % 60, n % 60)
+}
+
+impl Media {
+    pub fn parse(call: &Call) -> Result<Self, Fault> {
+        let original = call.args["CurrentURI"].clone();
+        let url = relay::parse_uri(&original)?;
+        let metadata = call.args.get("CurrentURIMetaData").cloned().unwrap_or_default();
+        let mut title = "DLNA".to_owned();
+        let mut mime = String::new();
+        let mut duration = None;
+        if !metadata.is_empty() && metadata != NOT_IMPLEMENTED {
+            let doc = soap::document(&metadata)?;
+            if !doc.root_element().has_tag_name("DIDL-Lite") { return Err(402); }
+            if let Some(value) = doc.descendants().find(|n| n.has_tag_name("title")).and_then(|n| n.text()) {
+                let value = value.trim();
+                if !value.is_empty() && !value.contains("://") && !value.contains('?')
+                    && !value.contains("${") && !value.chars().any(char::is_control) {
+                    title = value.chars().take(180).collect();
+                }
+            }
+            let mut resources = doc.descendants().filter(|n| n.has_tag_name("res"));
+            let matched = resources.clone().find(|n| n.text().map(str::trim) == Some(original.as_str()));
+            if let Some(resource) = matched.or_else(|| resources.next()) {
+                duration = resource.attribute("duration").and_then(|s| parse_time(s).ok()).filter(|v| *v > 0.0);
+                if let Some(value) = resource.attribute("protocolInfo").and_then(|s| s.split(':').nth(2)) {
+                    let value = value.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+                    if value == "application/vnd.soia.streams+json" { return Err(714); }
+                    if value.len() < 100 && value.bytes().all(|b| b.is_ascii_alphanumeric() || b"/.+-".contains(&b)) {
+                        mime = value;
+                    }
+                }
+            }
+        }
+        Ok(Self { original, url, title, mime, duration, metadata })
+    }
+
+    pub fn hls(&self) -> bool {
+        self.mime.contains("mpegurl") || self.url.path().to_ascii_lowercase().ends_with(".m3u8")
+    }
+}
+
+// All operations run under Core playback admission. Only this interface may
+// hand a validated item to the player, never arbitrary mpv arguments.
+pub(super) trait Player {
+    fn snapshot(&self) -> PlaybackSnapshotDto;
+    fn busy(&self) -> bool;
+    fn load(&self, key: &str, media: &Media) -> Result<Relay, Fault>;
+    fn command(&self, command: Command) -> Result<(), Fault>;
+}
+
+pub(super) struct Session {
+    pub network: Network,
+    owner: Ipv4Addr,
+    media: Media,
+    pub key: String,
+    relay: Option<Relay>,
+    ready: bool,
+    seekable: bool,
+    seek: Option<f64>,
+    paused: Option<bool>,
+    failed: bool,
+    ended: bool,
+    since: Instant,
+}
+
+impl Session {
+    pub fn active(&self) -> bool { self.relay.is_some() }
+
+    pub fn expired(&self) -> bool {
+        !self.active() && self.since.elapsed() > Duration::from_secs(60)
+    }
+
+    pub fn finish(&mut self, reason: i32, duration: f64) {
+        if self.live() {
+            self.media.duration = None;
+        } else if self.ready && duration.is_finite() && duration > 0.0 {
+            self.media.duration = Some(duration);
+        }
+        self.relay = None;
+        self.ready = false;
+        self.seek = None;
+        self.paused = None;
+        self.failed = reason == 4;
+        self.ended = reason == 0;
+        self.since = Instant::now();
+    }
+
+    fn live(&self) -> bool {
+        self.relay.as_ref().is_some_and(|r| r.live.load(Ordering::Relaxed))
+    }
+
+    pub fn ready(&mut self, player: &impl Player, seekable: bool) {
+        if !self.active() || self.ready { return; }
+        self.ready = true;
+        self.seekable = seekable && !self.live();
+        if let Some(position) = self.seek.take().filter(|_| self.seekable) {
+            self.failed |= player.command(Command::SeekAbsolute { position }).is_err();
+        }
+        if let Some(paused) = self.paused.take() {
+            self.failed |= player.command(Command::SetPaused { paused }).is_err();
+        }
+    }
+
+    fn phase(&self, snapshot: &PlaybackSnapshotDto) -> &'static str {
+        if !self.active() { "STOPPED" }
+        else if !self.ready || snapshot.is_buffering { "TRANSITIONING" }
+        else if snapshot.is_playing { "PLAYING" }
+        else { "PAUSED_PLAYBACK" }
+    }
+
+    fn transport(&mut self, player: &impl Player, call: &Call, snapshot: &PlaybackSnapshotDto) -> Reply {
+        use Action::*;
+        let duration = if self.live() { None }
+            else if self.ready && snapshot.duration > 0.0 { Some(snapshot.duration) }
+            else { self.media.duration };
+        let total = duration.map(time).unwrap_or_else(|| time(0.0));
+        match call.action() {
+            Play if !self.active() => {
+                self.key = format!("soia-receiver://{}", uuid::Uuid::new_v4());
+                self.failed = false;
+                self.ended = false;
+                self.relay = Some(player.load(&self.key, &self.media).inspect_err(|_| self.failed = true)?);
+                self.since = Instant::now();
+            }
+            Play | Pause => {
+                if !self.active() { return Err(701); }
+                let paused = call.action() == Pause;
+                if self.ready { player.command(Command::SetPaused { paused })?; }
+                else { self.paused = Some(paused); }
+            }
+            Stop => {
+                if self.active() { player.command(Command::Stop)?; }
+                self.finish(2, snapshot.duration);
+            }
+            Seek => {
+                let position = parse_time(&call.args["Target"])?;
+                if self.live() || (self.ready && !self.seekable) { return Err(710); }
+                if duration.is_some_and(|d| position > d + 0.5) { return Err(711); }
+                if self.ready { player.command(Command::SeekAbsolute { position })?; }
+                else { self.seek = Some(position); }
+            }
+            GetTransportInfo => return Ok(vec![self.phase(snapshot).into(),
+                if self.failed { "ERROR_OCCURRED" } else { "OK" }.into(), "1".into()]),
+            GetPositionInfo => {
+                let position = if self.ended { total.clone() } else if self.ready { time(snapshot.position) }
+                    else { time(self.seek.unwrap_or(0.0)) };
+                return Ok(vec!["1".into(), total, self.media.metadata.clone(), self.media.original.clone(),
+                    position.clone(), position, "2147483647".into(), "2147483647".into()]);
+            }
+            GetMediaInfo => return Ok(media_info(Some(&self.media), total)),
+            GetCurrentTransportActions => {
+                let mut actions = if self.active() {
+                    if self.phase(snapshot) == "PLAYING" { "Pause,Stop" } else { "Play,Stop" }
+                } else { "Play" }.to_owned();
+                if self.ready && self.seekable && !self.live() { actions.push_str(",Seek"); }
+                return Ok(vec![actions]);
+            }
+            _ => return Err(401),
+        }
+        Ok(vec![])
+    }
+}
+
+fn media_info(media: Option<&Media>, duration: String) -> Vec<String> {
+    vec![if media.is_some() { "1" } else { "0" }.into(), duration,
+        media.map(|m| m.original.clone()).unwrap_or_default(),
+        media.map(|m| m.metadata.clone()).unwrap_or_default(), String::new(), String::new(),
+        if media.is_some() { "NETWORK" } else { "NONE" }.into(), NOT_IMPLEMENTED.into(), NOT_IMPLEMENTED.into()]
+}
+
+pub(super) fn execute(
+    session: &mut Option<Session>, player: &impl Player, network: Network, peer: Ipv4Addr,
+    call: Call, media: Option<Media>,
+) -> Reply {
+    use Action::*;
+    let snapshot = player.snapshot();
+    if session.as_ref().is_some_and(|s| s.expired() || (s.active()
+        && snapshot.playback_key.as_deref() != Some(&s.key))) {
+        *session = None;
+    }
+    let owned = session.as_mut().filter(|s| s.owner == peer && s.network == network);
+    match call.action() {
+        GetProtocolInfo => Ok(vec![String::new(), SINK.into()]),
+        GetCurrentConnectionIDs => Ok(vec!["0".into()]),
+        GetCurrentConnectionInfo => {
+            let mime = owned.map(|s| s.media.mime.as_str()).filter(|m| !m.is_empty()).unwrap_or("*");
+            Ok(vec!["0".into(), "0".into(), format!("http-get:*:{mime}:*"), "".into(),
+                "-1".into(), "Input".into(), "OK".into()])
+        }
+        GetDeviceCapabilities => Ok(vec!["NETWORK".into(), NOT_IMPLEMENTED.into(), NOT_IMPLEMENTED.into()]),
+        GetTransportSettings => Ok(vec!["NORMAL".into(), NOT_IMPLEMENTED.into()]),
+        GetVolume => Ok(vec![snapshot.volume.clamp(0.0, 100.0).round().to_string()]),
+        GetMute => Ok(vec![u8::from(snapshot.muted).to_string()]),
+        GetTransportInfo if owned.is_none() => Ok(vec!["NO_MEDIA_PRESENT".into(), "OK".into(), "1".into()]),
+        GetCurrentTransportActions if owned.is_none() => Ok(vec![String::new()]),
+        GetMediaInfo if owned.is_none() => Ok(media_info(None, time(0.0))),
+        GetPositionInfo if owned.is_none() => Ok(vec!["0".into(), time(0.0), "".into(), "".into(),
+            time(0.0), time(0.0), "2147483647".into(), "2147483647".into()]),
+        SetAVTransportURI => {
+            let media = media.ok_or(402u16)?;
+            let other_controller = session.as_ref().is_some_and(|s| {
+                (s.owner != peer || s.network != network) && (s.active() || s.key.is_empty())
+            });
+            if snapshot.source_loading || other_controller { return Err(701); }
+            if session.as_ref().is_some_and(Session::active) {
+                player.command(Command::Stop)?;
+            } else if player.busy() { return Err(701); }
+            *session = Some(Session {
+                owner: peer, network, media, key: String::new(), relay: None,
+                ready: false, seekable: false, seek: None, paused: None,
+                failed: false, ended: false, since: Instant::now(),
+            });
+            Ok(vec![])
+        }
+        action => {
+            let current = owned.ok_or(701u16)?;
+            let query = matches!(action, GetTransportInfo | GetPositionInfo | GetMediaInfo | GetCurrentTransportActions);
+            if !query && (snapshot.source_loading || (!current.active() && player.busy())) {
+                return Err(701);
+            }
+            match action {
+                SetVolume | SetMute => {
+                    if !current.active() { return Err(701); }
+                    let command = if action == SetVolume {
+                        let volume = call.args["DesiredVolume"].parse::<u8>().ok().filter(|v| *v <= 100).ok_or(402u16)?;
+                        Command::SetVolume { volume: f64::from(volume) }
+                    } else {
+                        let muted = match call.args["DesiredMute"].to_ascii_lowercase().as_str() {
+                            "1" | "true" | "yes" => true,
+                            "0" | "false" | "no" => false,
+                            _ => return Err(402),
+                        };
+                        Command::SetMuted { muted }
+                    };
+                    player.command(command)?;
+                    Ok(vec![])
+                }
+                _ => current.transport(player, &call, &snapshot),
+            }
+        }
+    }
+}

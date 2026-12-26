@@ -90,6 +90,8 @@ pub(crate) struct PendingPlaybackLoad {
     pub key: String,
     pub deferred_start: Option<f64>,
     pub local_hls_live: Option<bool>,
+    // The relay learns the live status only after mpv requests the stream.
+    pub receiver_live: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 pub(crate) struct DownloadedPlaybackFallback {

@@ -69,3 +69,6 @@ pub(crate) fn register_android_context(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod receiver_test;
