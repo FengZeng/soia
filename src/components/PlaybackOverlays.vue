@@ -37,11 +37,10 @@ const isInvalidAddress = computed(() =>
 );
 const loadErrorTitle = computed(() => {
     if (localRecovery.value) return tr("Local playback unavailable");
-    return isInvalidAddress.value ? "Invalid address" : "Unable to open media";
+    return tr(isInvalidAddress.value ? "Invalid address" : "Unable to open media");
 });
 const loadErrorDescription = computed(() => {
-    if (localRecovery.value) return tr(loadErrorText.value);
-    return isInvalidAddress.value ? loadErrorText.value.slice(invalidAddressPrefix.length).trim() : loadErrorText.value;
+    return isInvalidAddress.value ? loadErrorText.value.slice(invalidAddressPrefix.length).trim() : tr(loadErrorText.value);
 });
 
 const loadingSpeedText = computed(() => {
@@ -100,7 +99,7 @@ const seekOverlayRightDisplay = computed(() =>
                     type="button"
                     @click="emit('retry-load')"
                 >
-                    {{ localRecovery ? tr("Retry") : "Retry" }}
+                    {{ tr("Retry") }}
                 </button>
                 <button
                     class="load-error-button"
@@ -108,7 +107,7 @@ const seekOverlayRightDisplay = computed(() =>
                     type="button"
                     @click="emit('dismiss-load-error')"
                 >
-                    {{ localRecovery ? tr("Close") : "Close" }}
+                    {{ tr("Close") }}
                 </button>
             </div>
         </div>

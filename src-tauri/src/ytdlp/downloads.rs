@@ -136,7 +136,6 @@ mod desktop {
     use std::fs::{self, File, OpenOptions, TryLockError};
     use std::io::{self, ErrorKind};
     use std::path::{Path, PathBuf};
-    use std::process::Command;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -144,8 +143,8 @@ mod desktop {
     use tokio::sync::watch;
 
     use super::super::{
-        configured_binary, format_failure_message, hide_windows_console, redact_error_for_log,
-        run_with_cookie_retry, settings, YoutubePage,
+        configured_binary, executable, format_failure_message, redact_error_for_log,
+        run_with_cookie_retry, settings, ytdlp_command, YoutubePage,
     };
 
     use super::process::{download_file, DOWNLOAD_CANCELLED};
@@ -625,8 +624,7 @@ mod desktop {
         let format = job.format.download_selector(ffmpeg.is_some());
         let output_template = format!("%(title).120B [{id}].%(ext)s");
         run_with_cookie_retry(settings.cookies.browser, |browser| {
-            let mut command = Command::new(&binary);
-            hide_windows_console(&mut command);
+            let mut command = ytdlp_command(&binary);
             command.current_dir(&workspace).args([
                 "--ignore-config", "--no-playlist", "--windows-filenames",
                 "--match-filters", "!is_live", "--socket-timeout", "30", "--retries", "3",
@@ -666,12 +664,6 @@ mod desktop {
             if *active.cancelled.borrow() || error == DOWNLOAD_CANCELLED {
                 return DOWNLOAD_CANCELLED.to_string();
             }
-            // A cookie retry can prepend the first attempt's error.
-            if is_bilibili {
-                if let Some(reason @ (BILIBILI_MULTI_VIDEO | BILIBILI_PREVIEW)) = error.lines().last() {
-                    return reason.to_owned();
-                }
-            }
             log::warn!("{site} video download failed: {}", redact_error_for_log(&error));
             download_error(&error, is_bilibili, ffmpeg.is_some())
         })?;
@@ -694,7 +686,7 @@ mod desktop {
     fn ffmpeg_path(ytdlp: &Path) -> Option<PathBuf> {
         let binary = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
         let adjacent = ytdlp.parent().map(|directory| directory.join(binary));
-        let path = std::env::var_os("PATH").unwrap_or_default();
+        let path = executable::dependency_path();
         adjacent.into_iter()
             .chain(std::env::split_paths(&path).map(|directory| directory.join(binary)))
             .filter_map(|path| std::path::absolute(path).ok())
@@ -715,7 +707,18 @@ mod desktop {
         if text.contains("no space left on device") || text.contains("not enough space on the disk") {
             return "There is not enough disk space to download this video.".to_string();
         }
-        if text.contains("requested format is not available") || text.contains("no video formats found") {
+        // An anonymous retry can return a preview, a format error or a timeout.
+        // Keep the actionable permissions error from the first attempt.
+        let (reason, message) = super::super::error::failure_diagnosis(detail);
+        if reason == "cookie_permission_denied" {
+            return message.to_owned();
+        }
+        if is_bilibili {
+            if let Some(reason @ (BILIBILI_MULTI_VIDEO | BILIBILI_PREVIEW)) = detail.lines().last() {
+                return reason.to_owned();
+            }
+        }
+        if reason == "format_unavailable" {
             if !is_bilibili {
                 return "YouTube did not provide a downloadable format with both video and audio.".to_string();
             }
@@ -726,14 +729,35 @@ mod desktop {
         if text.contains("yt-dlp download timed out") {
             return "The download took too long. Check your connection and try again.".to_string();
         }
-        format_failure_message(detail)
+        message.to_owned()
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[cfg(unix)]
+        use std::process::Command;
 
         const VIDEO_ID: &str = "X0-3a2B_yZ1";
+
+        #[test]
+        fn youtube_downloads_only_suggest_a_combined_format_for_a_real_format_error() {
+            let format_error = "ERROR: [youtube] Requested format is not available";
+            let challenge = format!("WARNING: [youtube] n challenge solving failed\n{format_error}");
+            assert!(download_error(&challenge, false, false).contains("Deno"));
+            assert!(download_error(format_error, false, false).contains("both video and audio"));
+        }
+
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn anonymous_download_errors_preserve_cookie_permission_guidance() {
+            let cookies = "ERROR: Could not read browser cookies: Permission denied";
+            for retry in [BILIBILI_PREVIEW, "ERROR: Requested format is not available", "yt-dlp download timed out"] {
+                let detail = format!("{cookies}\n{retry}");
+                assert_eq!(download_error(&detail, retry == BILIBILI_PREVIEW, false), format_failure_message(cookies));
+            }
+            assert_eq!(download_error(BILIBILI_PREVIEW, true, false), BILIBILI_PREVIEW);
+        }
 
         #[test]
         fn youtube_url_variants_share_one_download_identity() {

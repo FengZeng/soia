@@ -37,6 +37,8 @@ export const messages: Record<string, string> = {
     "Casting stopped because the media stream was interrupted. Select the device to cast again.":
         "媒体流中断，投屏已停止。请重新选择设备继续投屏。",
     "Local playback unavailable": "本机暂时无法播放",
+    "Unable to open media": "无法打开媒体",
+    "Invalid address": "地址无效",
     "The cast stream was interrupted and local playback is unavailable. Retry to play on this device.":
         "投屏媒体流中断，本机也未能打开视频。点按“重试”在本机重新播放。",
     "Casting ended and local playback is unavailable. Retry to play on this device.":
@@ -167,6 +169,12 @@ export const messages: Record<string, string> = {
     "Could not open the folder picker. Try again.": "无法打开目录选择器，请重试。",
     "Could not save download settings. Try again.": "无法保存下载设置，请重试。",
     "Browser Cookies": "浏览器 Cookies",
+    "macOS blocked access to browser cookies. In System Settings > Privacy & Security > Files & Folders, expand Soia and turn on the switch for your browser.":
+        "macOS 已阻止读取浏览器 Cookies。请前往“系统设置 > 隐私与安全 > 文件和文件夹”，展开 Soia，打开对应浏览器的开关。",
+    "Browser cookies could not be read. Check Browser Cookies in Settings, then try again.":
+        "无法读取浏览器 Cookies。请检查设置中的“浏览器 Cookies”选项后重试。",
+    "YouTube's JavaScript challenge failed. Check that yt-dlp can run Deno and that yt-dlp and yt-dlp-ejs are up to date.":
+        "YouTube 的 JavaScript 验证失败。请确认 yt-dlp 能运行 Deno，并检查 yt-dlp 和 yt-dlp-ejs 是否为最新版本。",
     "Max Stream Resolution": "最高流媒体分辨率",
     "Preferred Video Codec": "首选视频编码",
     "Proxy Type": "代理类型",

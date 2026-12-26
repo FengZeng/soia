@@ -33,13 +33,11 @@ const offerRecast = computed(() => !props.receiving && interruptedPlayback.value
 const hasError = computed(() => Boolean(casting.error.value || (
     streamInterrupted.value ? offerRecast.value : casting.snapshot.value.lastError
 )));
-const interruptionMessage = computed(() => translateSettingsText(
-    settingsLocale.value,
-    "Casting stopped because the media stream was interrupted. Select the device to cast again.",
-));
+const interruptionMessage = "Casting stopped because the media stream was interrupted. Select the device to cast again.";
 // A new connection can fail before Core replaces the previous session snapshot.
-const errorMessage = computed(() => casting.error.value || (
-    streamInterrupted.value ? interruptionMessage.value : casting.snapshot.value.lastError?.message
+const errorMessage = computed(() => translateSettingsText(
+    settingsLocale.value,
+    casting.error.value || (streamInterrupted.value ? interruptionMessage : casting.snapshot.value.lastError?.message),
 ));
 const showInterruption = ref(false);
 // Repeated snapshots during discovery must not restart the notice.
@@ -217,7 +215,7 @@ onUnmounted(() => {
         <Teleport to="body">
             <transition name="fade-up">
                 <div v-if="showInterruption" class="cast-stream-notice" role="status">
-                    {{ interruptionMessage }}
+                    {{ translateSettingsText(settingsLocale, interruptionMessage) }}
                 </div>
             </transition>
         </Teleport>

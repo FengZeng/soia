@@ -124,6 +124,39 @@ const interruptedClient = () => ({
     discover: async () => [],
 });
 
+test("playback and casting localize the macOS browser permission instructions", async () => {
+  const message = "macOS blocked access to browser cookies. In System Settings > Privacy & Security > Files & Folders, expand Soia and turn on the switch for your browser.";
+  const { app, root, click, setLocale } = mountPopover({
+    ...interruptedClient(),
+    getSnapshot: async () => ({ revision: 1, phase: "error", lastError: { code: "commandFailed", message } }),
+  }, { pending: vue.ref(false), error: vue.ref(message), retry: () => {} });
+  const messages = () => descendants(root).map((node) => node.text).join(" ");
+  try {
+    click("Cast");
+    await settle();
+    assert.equal(messages().split(message).length - 1, 2);
+    setLocale("zh-CN");
+    await vue.nextTick();
+    assert.equal(messages().split("系统设置 > 隐私与安全 > 文件和文件夹").length - 1, 2);
+    assert.match(messages(), /展开 Soia，打开对应浏览器的开关/);
+    assert.doesNotMatch(messages(), /终端|macOS blocked|Unable to open media/);
+  } finally { app.unmount(); }
+});
+
+test("the playback card explains a YouTube JavaScript failure in Chinese", async () => {
+  const error = vue.ref("YouTube's JavaScript challenge failed. Check that yt-dlp can run Deno and that yt-dlp and yt-dlp-ejs are up to date.");
+  const { app, root, setLocale } = mountPopover(interruptedClient(), {
+    pending: vue.ref(false), error, retry: () => {},
+  });
+  try {
+    setLocale("zh-CN");
+    await settle();
+    const text = descendants(root).map((node) => node.text).join(" ");
+    assert.match(text, /YouTube 的 JavaScript 验证失败.*Deno.*yt-dlp-ejs/);
+    assert.doesNotMatch(text, /分辨率|编码|challenge failed/);
+  } finally { app.unmount(); }
+});
+
 test("an interruption waits for confirmed local playback before offering recast", async () => {
   const pending = vue.ref(true);
   const calls: string[] = [];

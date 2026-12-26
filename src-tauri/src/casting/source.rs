@@ -448,10 +448,12 @@ mod tests {
             cast_resolution_error(error),
             "YouTube requires sign-in verification. Configure Browser Cookies in Settings, then try again.",
         );
-        assert_eq!(
-            cast_resolution_error("ERROR: Could not read browser cookies: Permission denied"),
-            "Browser cookies could not be read. Check Browser Cookies in Settings, then try again.",
-        );
+        let cookies = cast_resolution_error("ERROR: Could not read browser cookies: Permission denied");
+        if cfg!(target_os = "macos") {
+            assert!(cookies.contains("Privacy & Security > Files & Folders"));
+        } else {
+            assert_eq!(cookies, "Browser cookies could not be read. Check Browser Cookies in Settings, then try again.");
+        }
         assert!(cast_resolution_error("yt-dlp is not configured for webpage casting")
             .contains("Settings > Video Download Tool (yt-dlp)"));
         assert_eq!(

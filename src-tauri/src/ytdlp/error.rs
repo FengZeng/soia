@@ -10,21 +10,66 @@ fn terminal_error_text(detail: &str) -> String {
     if errors.is_empty() { detail.to_string() } else { errors.join("\n") }
 }
 
-pub(super) fn is_cookie_read_error(detail: &str) -> bool {
-    let text = terminal_error_text(detail).to_ascii_lowercase();
-    text.lines().any(|line| {
-        let cookie_read_failed = line.contains("cookie") && [
+fn youtube_js_failure(text: &str) -> bool {
+    text.lines().any(|line| line.contains("[youtube]") && [
+        "n challenge solving failed", "signature solving failed",
+        "no supported javascript runtime could be found",
+    ].iter().any(|message| line.contains(message)))
+}
+
+fn mentions_cookie_database(line: &str) -> bool {
+    line.contains("cookie database") || line.contains("cookies database")
+        || (!line.contains("://") && ["cookies.sqlite", "/cookies", "\\cookies"]
+            .iter().any(|target| line.contains(target)))
+}
+
+fn cookie_access_denied(line: &str) -> bool {
+    !line.contains("http error")
+        && (mentions_cookie_database(line) || (line.contains("could not read") && line.contains(" cookies")))
+        && ["permission denied", "operation not permitted", "access denied"]
+            .iter().any(|message| line.contains(message))
+}
+
+fn cookie_read_failed(line: &str) -> bool {
+    cookie_access_denied(line)
+        || (line.contains("cannot access") && mentions_cookie_database(line))
+        || (line.contains("cookie") && [
             "could not copy", "could not read", "could not find", "unable to get",
             "failed to decrypt", "database is locked",
-        ].iter().any(|message| line.contains(message));
-        let cookie_access_denied = [
-            "cookie database", "cookies database", "cookies.sqlite", "/cookies", "\\cookies",
-        ].iter().any(|path| line.contains(path)) && [
-            "permission denied", "operation not permitted", "access denied", "cannot access",
-        ].iter().any(|message| line.contains(message));
-        cookie_read_failed || cookie_access_denied
-            || (line.contains("failed to decrypt") && line.contains("dpapi"))
-    })
+        ].iter().any(|message| line.contains(message)))
+        || (line.contains("failed to decrypt") && line.contains("dpapi"))
+}
+
+pub(super) fn is_cookie_read_error(detail: &str) -> bool {
+    terminal_error_text(detail).to_ascii_lowercase().lines().any(cookie_read_failed)
+}
+
+#[cfg(target_os = "macos")]
+const COOKIE_PERMISSION_DENIED: &str = "cookie_permission_denied";
+
+// yt-dlp's directory walk can silently skip a protected browser folder and
+// report a missing database. Only open the selected browser's known directory.
+#[cfg(target_os = "macos")]
+pub(super) fn diagnose_cookie_directory(
+    browser: &str, detail: String, open_dir: impl FnOnce(&std::path::Path) -> std::io::Result<()>,
+) -> String {
+    let directory = match browser {
+        "chrome" => "Google/Chrome",
+        "firefox" => "Firefox/Profiles",
+        "edge" => "Microsoft Edge",
+        "opera" => "com.operasoftware.Opera",
+        _ => return detail,
+    };
+    let missing = format!("could not find {browser} cookies database in ");
+    if !terminal_error_text(&detail).to_ascii_lowercase().lines().any(|line| line.starts_with(&missing)) {
+        return detail;
+    }
+    let Some(home) = std::env::home_dir() else { return detail };
+    let path = home.join("Library/Application Support").join(directory);
+    if open_dir(&path).is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied) {
+        return format!("{COOKIE_PERMISSION_DENIED}\n{detail}");
+    }
+    detail
 }
 
 pub(crate) fn format_failure_message(detail: &str) -> String {
@@ -56,7 +101,18 @@ pub(super) fn failure_diagnosis(detail: &str) -> (&'static str, &'static str) {
         };
     }
     let text = terminal_error_text(detail).to_ascii_lowercase();
-    if is_cookie_read_error(detail) {
+    let format_unavailable = text.contains("requested format is not available")
+        || text.contains("no video formats found")
+        || text.contains("no suitable formats");
+    // yt-dlp can report the challenge failure only as a warning before a
+    // generic format error. Other terminal errors keep their diagnosis.
+    let js_failure = youtube_js_failure(&text)
+        || (format_unavailable && youtube_js_failure(&detail.to_ascii_lowercase()));
+    #[cfg(target_os = "macos")]
+    if detail.lines().next() == Some(COOKIE_PERMISSION_DENIED) || text.lines().any(cookie_access_denied) {
+        return (COOKIE_PERMISSION_DENIED, "macOS blocked access to browser cookies. In System Settings > Privacy & Security > Files & Folders, expand Soia and turn on the switch for your browser.");
+    }
+    if text.lines().any(cookie_read_failed) {
         ("cookie_read_failed", "Browser cookies could not be read. Check Browser Cookies in Settings, then try again.")
     } else if text.contains("not a bot") || text.contains("sign in to confirm") {
         if text.contains("youtube") {
@@ -75,10 +131,9 @@ pub(super) fn failure_diagnosis(detail: &str) -> (&'static str, &'static str) {
         "http error 401",
     ].iter().any(|message| text.contains(message)) {
         ("login_required", "This page requires you to sign in. Configure Browser Cookies in Settings, then try again.")
-    } else if text.contains("requested format is not available")
-        || text.contains("no video formats found")
-        || text.contains("no suitable formats")
-    {
+    } else if js_failure {
+        ("js_challenge_failed", "YouTube's JavaScript challenge failed. Check that yt-dlp can run Deno and that yt-dlp and yt-dlp-ejs are up to date.")
+    } else if format_unavailable {
         ("format_unavailable", "The requested stream format is unavailable. Try Auto for Preferred Video Codec or a different Max Stream Resolution in Settings.")
     } else if text.contains("timed out") || text.contains("timeout") {
         ("timeout", "The webpage took too long to respond. Check your connection or proxy settings and try again.")
@@ -127,7 +182,6 @@ mod tests {
         for detail in [
             "ERROR: Could not copy Chrome cookie database. See the FAQ.",
             "ERROR: Could not find chromium cookies database in /Users/test/profile",
-            "ERROR: Could not read cookies: Permission denied",
             "ERROR: Failed to decrypt with DPAPI",
         ] {
             assert!(is_cookie_read_error(detail), "{detail}");
@@ -135,7 +189,81 @@ mod tests {
         }
         assert!(!is_cookie_read_error("ERROR: [youtube] HTTP Error 403: Forbidden. Use --cookies-from-browser for authentication"));
         assert!(!is_cookie_read_error("ERROR: [youtube] HTTP Error 403: Permission denied. Use --cookies-from-browser for authentication"));
+        assert!(!is_cookie_read_error("ERROR: HTTP Error 403: Access denied. See https://example.invalid/cookies"));
+        assert!(!is_cookie_read_error("ERROR: Access denied: https://example.invalid/cookies"));
         assert!(!is_cookie_read_error("ERROR: Unable to download webpage: Permission denied"));
+    }
+
+    #[test]
+    fn only_cookie_access_denials_get_macos_permission_guidance() {
+        for detail in [
+            "ERROR: Could not read browser cookies: Permission denied",
+            "ERROR: Could not read cookies: Permission denied",
+            "ERROR: [Errno 1] Operation not permitted: '/Users/private/Profile 1/Cookies'",
+            "ERROR: Access denied: /Users/private/firefox/cookies.sqlite",
+        ] {
+            assert!(is_cookie_read_error(detail));
+            let (reason, message) = super::failure_diagnosis(detail);
+            if cfg!(target_os = "macos") {
+                assert_eq!(reason, "cookie_permission_denied");
+                assert!(message.contains("System Settings > Privacy & Security > Files & Folders"));
+                assert!(message.contains("expand Soia and turn on the switch for your browser"));
+                assert!(!message.contains("terminal"));
+            } else {
+                assert_eq!(reason, "cookie_read_failed");
+                assert!(!message.contains("macOS"));
+            }
+            assert!(!message.contains("/Users/"));
+        }
+        for detail in [
+            "ERROR: Could not copy Chrome cookie database",
+            "ERROR: Could not read cookies: database is locked",
+            "ERROR: Failed to decrypt cookies",
+            "ERROR: Could not read cookies\nERROR: Unable to download webpage: Permission denied",
+        ] {
+            assert_eq!(super::failure_diagnosis(detail).0, "cookie_read_failed");
+        }
+        let warning = format!("WARNING: Permission denied: /private/Cookies\n{BOT_CHALLENGE}");
+        assert_eq!(super::failure_diagnosis(&warning).0, "verification_required");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn missing_database_needs_a_denied_browser_directory_before_suggesting_permissions() {
+        use std::io::ErrorKind;
+        for (browser, directory) in [
+            ("chrome", "Google/Chrome"), ("firefox", "Firefox/Profiles"),
+            ("edge", "Microsoft Edge"), ("opera", "com.operasoftware.Opera"),
+        ] {
+            let detail = format!("yt-dlp exited with status exit status: 1: ERROR: could not find {browser} cookies database in \"/private/untrusted\"");
+            let denied = super::diagnose_cookie_directory(browser, detail.clone(), |path| {
+                assert_eq!(path, std::env::home_dir().unwrap().join("Library/Application Support").join(directory));
+                Err(ErrorKind::PermissionDenied.into())
+            });
+            let combined = format!("{denied}\n{BOT_CHALLENGE}");
+            let (reason, message) = super::failure_diagnosis(&combined);
+            assert_eq!(reason, "cookie_permission_denied");
+            assert!(!message.contains("untrusted"));
+            assert!(combined.contains(&detail));
+            for result in [Ok(()), Err(ErrorKind::NotFound.into()), Err(ErrorKind::Other.into())] {
+                let error = super::diagnose_cookie_directory(browser, detail.clone(), |_| result);
+                assert_eq!(super::failure_diagnosis(&error).0, "cookie_read_failed");
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_checks_the_selected_browser_on_a_matching_missing_database_error() {
+        for (browser, detail) in [
+            ("chrome", "ERROR: Failed to decrypt cookies"),
+            ("chrome", "ERROR: could not find firefox cookies database in /private"),
+            ("chrome:other", "ERROR: could not find chrome cookies database in /private"),
+            ("chrome", BOT_CHALLENGE),
+        ] {
+            let error = super::diagnose_cookie_directory(browser, detail.to_owned(), |_| panic!("unexpected probe"));
+            assert_eq!(error, detail);
+        }
     }
 
     #[test]
@@ -149,6 +277,43 @@ mod tests {
         assert!(format_failure_message("yt-dlp timed out after 60s").contains("took too long"));
         assert!(format_failure_message("ERROR: Unable to download webpage: The read operation timed out")
             .contains("took too long"));
+    }
+
+    #[test]
+    fn youtube_js_warnings_explain_missing_formats_without_exposing_extractor_details() {
+        let detail = "yt-dlp exited with status exit status: 1: WARNING: [youtube] private-id: n challenge solving failed: Some (or all) formats may be missing. See https://example.invalid/private\n\
+            WARNING: Only images are available for download. use --list-formats to see them\n\
+            ERROR: [youtube] private-id: Requested format is not available. Use --list-formats for a list of available formats";
+        let (reason, message) = super::failure_diagnosis(detail);
+        assert_eq!(reason, "js_challenge_failed");
+        assert!(message.contains("Deno") && message.contains("yt-dlp-ejs"));
+        for unwanted in ["Preferred Video Codec", "Max Stream Resolution", "private-id", "https://"] {
+            assert!(!message.contains(unwanted));
+        }
+        for detail in [
+            "WARNING: [youtube] Signature solving failed\nERROR: No video formats found",
+            "WARNING: [youtube] No supported JavaScript runtime could be found\nERROR: No suitable formats",
+            "ERROR: [youtube] n challenge solving failed",
+        ] {
+            assert_eq!(super::failure_diagnosis(detail).0, reason);
+        }
+    }
+
+    #[test]
+    fn youtube_js_warnings_do_not_override_unrelated_errors() {
+        for (detail, expected) in [
+            (BOT_CHALLENGE, "verification_required"),
+            ("ERROR: Could not read cookies: database is locked", "cookie_read_failed"),
+            ("ERROR: [youtube] Private video", "video_unavailable"),
+            ("ERROR: Unable to download webpage: timed out", "timeout"),
+        ] {
+            let combined = format!("WARNING: [youtube] n challenge solving failed\n{detail}");
+            assert_eq!(super::failure_diagnosis(&combined).0, expected);
+        }
+        for warning in ["Only images are available for download", "[generic] Signature solving failed"] {
+            let detail = format!("WARNING: {warning}\nERROR: Requested format is not available");
+            assert_eq!(super::failure_diagnosis(&detail).0, "format_unavailable");
+        }
     }
 
     #[test]

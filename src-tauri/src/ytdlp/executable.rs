@@ -10,6 +10,33 @@ const FALLBACK_DIRS: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin"];
 #[cfg(not(target_os = "macos"))]
 const FALLBACK_DIRS: &[&str] = &[];
 
+// yt-dlp also looks up helpers such as Deno and FFmpeg after it starts.
+// Use the same search path for the download format decision and the child.
+#[cfg(desktop)]
+pub(super) fn dependency_path() -> std::ffi::OsString {
+    let path = env::var_os("PATH").unwrap_or_default();
+    #[cfg(target_os = "macos")]
+    let path = macos_dependency_path(&path, env::home_dir().as_deref());
+    path
+}
+
+#[cfg(target_os = "macos")]
+fn macos_dependency_path(inherited: &OsStr, home: Option<&Path>) -> std::ffi::OsString {
+    // The download working directory must not participate in tool lookup.
+    let mut dirs: Vec<_> = env::split_paths(inherited).filter(|dir| dir.is_absolute()).collect();
+    if dirs.is_empty() {
+        dirs.extend(env::split_paths("/usr/bin:/bin:/usr/sbin:/sbin"));
+    }
+    let deno = home.filter(|dir| dir.is_absolute() && !dir.as_os_str().as_encoded_bytes().contains(&b':'))
+        .map(|dir| dir.join(".deno/bin"));
+    for dir in FALLBACK_DIRS.iter().map(std::path::PathBuf::from).chain(deno) {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    env::join_paths(dirs).unwrap_or_else(|_| inherited.to_owned())
+}
+
 pub(super) fn resolve(configured: Option<&str>) -> Option<String> {
     find(
         configured,
@@ -101,6 +128,26 @@ mod tests {
             fs::set_permissions(&file, fs::Permissions::from_mode(0o700)).unwrap();
         }
         file
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn finder_path_gets_homebrew_and_standalone_deno_after_system_tools() {
+        let finder = OsStr::new("/usr/bin:/bin:/usr/sbin:/sbin");
+        let home = Some(Path::new("/Users/Test User"));
+        let expected = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin:/Users/Test User/.deno/bin";
+        assert_eq!(macos_dependency_path(finder, home), expected);
+        assert_eq!(macos_dependency_path(OsStr::new(""), home), expected);
+        assert_eq!(macos_dependency_path(OsStr::new(expected), home), expected);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn helper_lookup_preserves_custom_priority_and_excludes_working_directory() {
+        let path = OsStr::new("/custom/bin::.:tools:/usr/local/bin:/usr/bin");
+        for home in [None, Some(Path::new("relative")), Some(Path::new("/Users/a:b"))] {
+            assert_eq!(macos_dependency_path(path, home), "/custom/bin:/usr/local/bin:/usr/bin:/opt/homebrew/bin");
+        }
     }
 
     #[test]

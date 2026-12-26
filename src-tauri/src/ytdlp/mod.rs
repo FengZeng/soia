@@ -124,21 +124,21 @@ where
     F: FnMut(Option<String>) -> Fut,
     Fut: std::future::Future<Output = Result<std::process::Output, String>>,
 {
-    let first = run(browser.clone()).await;
-    let cookie_read_failed = first.as_ref().ok().is_some_and(|output| {
-        !output.status.success() && is_cookie_permission_error(&output.stderr)
-    });
-    let first = first.and_then(checked_output);
-    let first_error = match first {
+    let first = run(browser.clone()).await?;
+    let first_error = match checked_output(first) {
         Ok(output) => return Ok(output),
         Err(error) => error,
     };
-    if browser.is_none() || !cookie_read_failed {
+    if browser.is_none() || !error::is_cookie_read_error(&first_error) {
         return Err(first_error);
     }
     warn!("Browser cookies unavailable, retrying without cookies");
     run(None).await.and_then(checked_output).map_err(|error| {
         warn!("Anonymous retry failed reason={}", error::failure_diagnosis(&error).0);
+        #[cfg(target_os = "macos")]
+        let first_error = error::diagnose_cookie_directory(
+            browser.as_deref().unwrap_or_default(), first_error, |path| std::fs::read_dir(path).map(drop),
+        );
         format!("{first_error}\n{error}")
     })
 }
@@ -248,8 +248,7 @@ fn run_ytdlp_playlist_command(
     cookies_from_browser: Option<&str>,
     raw_url: &str,
 ) -> Result<std::process::Output, String> {
-    let mut command = Command::new(ytdl_path);
-    hide_windows_console(&mut command);
+    let mut command = ytdlp_command(ytdl_path);
     let args = extraction_args(proxy_url, cookies_from_browser, None, raw_url);
     command.args(&args)
         .stdin(Stdio::null())
@@ -841,8 +840,7 @@ fn run_ytdlp_command(
     format_selector: &str,
     raw_url: &str,
 ) -> Result<std::process::Output, String> {
-    let mut command = Command::new(ytdl_path);
-    hide_windows_console(&mut command);
+    let mut command = ytdlp_command(ytdl_path);
     let args = extraction_args(proxy_url, cookies_from_browser, Some(format_selector), raw_url);
     command.args(&args)
         .stdin(Stdio::null())
@@ -911,6 +909,14 @@ fn run_ytdlp_command(
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+fn ytdlp_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut command = Command::new(program);
+    hide_windows_console(&mut command);
+    #[cfg(target_os = "macos")]
+    command.env("PATH", executable::dependency_path());
+    command
 }
 
 #[cfg(target_os = "windows")]
@@ -1255,10 +1261,6 @@ pub(crate) fn is_likely_direct_stream_url(raw: &str) -> bool {
             "x-amz-signature" | "x-goog-signature" | "access_token" | "auth_key" | "signature"))
 }
 
-fn is_cookie_permission_error(stderr: &[u8]) -> bool {
-    error::is_cookie_read_error(&String::from_utf8_lossy(stderr))
-}
-
 pub(crate) fn redact_error_for_log(detail: &str) -> std::borrow::Cow<'_, str> {
     crate::logging::sanitize(detail)
 }
@@ -1353,7 +1355,8 @@ mod tests {
             }).now_or_never().unwrap().unwrap_err();
             assert!(error.contains(cookie_error));
             assert!(error.contains("Sign in") || error.contains("timed out") || error.contains("failed to start"));
-            assert!(super::format_failure_message(&error).starts_with("Browser cookies could not be read."));
+            let expected = if cfg!(target_os = "macos") { "cookie_permission_denied" } else { "cookie_read_failed" };
+            assert_eq!(super::error::failure_diagnosis(&error).0, expected);
             assert_eq!(browsers, [Some("firefox".to_string()), None]);
         }
     }
@@ -1392,6 +1395,17 @@ mod tests {
             assert!(!args.iter().any(|arg| arg == "--cookies-from-browser" || arg == "--proxy"));
             assert_eq!(&args[args.len() - 2..], ["--", url]);
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn ytdlp_child_gets_the_download_helper_path_without_changing_the_parent() {
+        use std::os::unix::ffi::OsStrExt;
+        let original = std::env::var_os("PATH");
+        let output = super::ytdlp_command("/usr/bin/printenv").arg("PATH").output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout.strip_suffix(b"\n").unwrap(), super::executable::dependency_path().as_bytes());
+        assert_eq!(std::env::var_os("PATH"), original);
     }
 
     #[cfg(unix)]
