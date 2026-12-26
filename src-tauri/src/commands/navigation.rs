@@ -219,6 +219,7 @@ fn publish_navigation_failure(app: &tauri::AppHandle, state: &AppState, generati
 }
 
 fn reserve_user_navigation(app: &tauri::AppHandle, state: &AppState, generation: u64, key: &str, casting: bool) {
+    if !casting { crate::cast_receiver::take_over(app, state); }
     state.playback_load_coordinator.execute_if_current(generation, || {
         if casting {
             // Hold the Core loading flag without replacing the still-loaded desktop source.

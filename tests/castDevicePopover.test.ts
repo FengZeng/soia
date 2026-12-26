@@ -7,7 +7,7 @@ import { compileScript, parse } from "vue/compiler-sfc";
 import type { CastDeviceDto } from "../src/core-client/generated/CastDeviceDto.ts";
 import type { CastSnapshotDto } from "../src/core-client/generated/CastSnapshotDto.ts";
 
-const mountPopover = (client: object, recovery?: { error: vue.Ref<string>; pending: vue.Ref<boolean>; retry: () => void }) => {
+const mountPopover = (client: object, recovery?: { error: vue.Ref<string>; pending: vue.Ref<boolean>; retry: () => void }, receiving = vue.ref(false)) => {
   const settings = load(source("mock/settings.ts"), { "../constants/theme": load(source("constants/theme.ts"), {}) });
   const i18n = load(source("i18n/index.ts"), {
     vue, "../mock/settings": settings,
@@ -29,7 +29,7 @@ const mountPopover = (client: object, recovery?: { error: vue.Ref<string>; pendi
   const popover = component("CastDevicePopover.vue");
   const overlays = recovery && component("PlaybackOverlays.vue");
   const app = createRenderer(body).createApp(() => [
-    vue.h(popover, { isFileLoaded: !recovery?.error.value, castMirrorPending: recovery?.pending.value }),
+    vue.h(popover, { receiving: receiving.value, isFileLoaded: !recovery?.error.value, castMirrorPending: recovery?.pending.value }),
     overlays && vue.h(overlays, {
       isLoading: false, loadError: recovery!.error.value, showStatusOverlay: false, statusOverlayMode: "pause",
       onRetryLoad: recovery!.retry,
@@ -225,6 +225,36 @@ test("opening the cast menu preserves a control failure and Retry supersedes the
     backgroundScan.reject(new Error("Stale scan failed"));
     await settle();
     assert.doesNotMatch(messages(), /Pause failed|Stale scan failed/);
+  } finally { app.unmount(); }
+});
+
+test("incoming casts allow discovery but block sending until the receiver is stopped", async () => {
+  const receiving = vue.ref(true);
+  const calls: string[] = [];
+  const snapshot = {
+    revision: 1, device: null, sessionId: null, phase: "idle", mediaTitle: null,
+    position: 0, duration: 0, volume: 100, muted: false, seekable: false, lastError: null,
+  };
+  const { app, root, click, button } = mountPopover({
+    subscribe: () => () => {},
+    getSnapshot: async () => snapshot,
+    getDevices: async () => [],
+    discover: async () => [{ id: "tv", name: "TV", protocol: "dlna", capabilities: { play: true } }],
+    connect: async (id: string) => { calls.push(id); return snapshot; },
+  }, undefined, receiving);
+  try {
+    click("Cast");
+    await settle();
+    assert.ok(descendants(root).some((node) => node.text.includes("Stop receiving")));
+    assert.equal(button("TV").disabled, true);
+    click("TV");
+    assert.deepEqual(calls, []);
+    receiving.value = false;
+    await vue.nextTick();
+    assert.equal(button("TV").disabled, false);
+    click("TV");
+    await settle();
+    assert.deepEqual(calls, ["tv"]);
   } finally { app.unmount(); }
 });
 

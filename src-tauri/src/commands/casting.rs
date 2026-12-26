@@ -1,4 +1,6 @@
 mod autoplay;
+#[cfg(test)]
+pub(crate) use autoplay::tests::assert_receiver_autoplay;
 mod dlna_end;
 mod dlna_remux;
 mod dlna_tail;
@@ -62,6 +64,10 @@ pub(crate) async fn connect_cast_device(
     if cast.session_id.is_some() && cast.device.as_ref().is_some_and(|device| device.id == device_id) {
         return Ok(cast);
     }
+    state.casting_service.validate_target(&device_id)?;
+    let disconnect_revision = state.casting_service.disconnect_request_revision()
+        .ok_or_else(|| media_error("disconnect in progress"))?;
+    let admission = state.playback_command_lock.lock().await;
     let generation = state.playback_load_coordinator.current();
     let (playback, download_failed) = state.playback_state.current_for_cast();
     let output = PlaybackService::current_output_target(&state);
@@ -70,19 +76,28 @@ pub(crate) async fn connect_cast_device(
     if crate::cast_receiver::is_receiver_key(&playback_key) {
         return Err(media_error("stop receiving before casting to another device"));
     }
+    if playback.source_loading || state.casting_service.disconnect_request_revision() != Some(disconnect_revision) {
+        return Err(media_error("playback changed before casting"));
+    }
     let _preparing = state.cast_receiver.try_outbound()
         .ok_or_else(|| media_error("stop receiving before casting to another device"))?;
-    let source = state.playback_load_coordinator.run_until_current(generation, async {
+    drop(admission);
+    let prepare = state.playback_load_coordinator.run_until_current(generation, async {
         let download = if download_failed { None } else {
             crate::casting::source::verified_download(&app, &playback_key).await
         };
         crate::casting::source::resolve(&app, &playback_key, download).await
-    }).await.ok_or_else(|| media_error("playback source changed while preparing casting"))?
-        .map_err(|error| media_error(&error))?;
+    });
+    let source = tokio::select! {
+        _ = state.casting_service.disconnected_since(disconnect_revision) => return Err(media_error("casting cancelled")),
+        prepared = prepare => prepared.ok_or_else(|| media_error("playback source changed while preparing casting"))?
+            .map_err(|error| media_error(&error))?,
+    };
     let _playback_command_lock = state.playback_command_lock.lock().await;
     let cancellation_revision = state.playback_load_coordinator.cancellation_revision();
     let (current, current_download_failed) = state.playback_state.current_for_cast();
     if state.playback_load_coordinator.current() != generation
+        || state.casting_service.disconnect_request_revision() != Some(disconnect_revision)
         || current.playback_session_id != playback.playback_session_id
         || current_download_failed != download_failed
         || current.source_loading
@@ -117,7 +132,9 @@ pub(crate) async fn connect_cast_device(
             )
         })
         .await;
-    let result = if result.is_ok() && state.playback_load_coordinator.current() != generation {
+    let still_current = || state.playback_load_coordinator.current() == generation
+        && state.casting_service.disconnect_request_revision() == Some(disconnect_revision);
+    let result = if result.is_ok() && !still_current() {
         let _ = state.casting_service.command(CastProtocolCommand::Stop).await;
         let _ = state.casting_service.disconnect().await;
         Err(media_error("playback source changed while connecting the receiver"))
@@ -131,7 +148,7 @@ pub(crate) async fn connect_cast_device(
                 state.casting_service.command(CastProtocolCommand::SetVolume { volume: current.volume }).await.map(|_| ())
             } else { controls };
             match controls {
-                Ok(()) if state.playback_load_coordinator.current() == generation => {
+                Ok(()) if still_current() => {
                     Ok(state.casting_service.current_snapshot())
                 }
                 result => {

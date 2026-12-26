@@ -74,12 +74,12 @@ fn all_outbound_guards_must_end_before_rechecking_the_latest_preference() {
     receiver.update_platform(|p| p.hidden = true);
     assert_eq!(phase(), "background");
     receiver.update_platform(|p| p.hidden = false);
-    let preparing = receiver.outbound();
-    let session = receiver.outbound();
+    let preparing = receiver.try_outbound().unwrap();
+    let session = receiver.try_outbound().unwrap();
     drop(preparing);
     assert_eq!(phase(), "sending");
     assert!(receiver.state().status().enabled);
-    let switching = receiver.outbound();
+    let switching = receiver.try_outbound().unwrap();
     drop(session);
     assert_eq!(phase(), "sending");
     receiver.state().device.as_mut().unwrap().enabled = false;
@@ -204,7 +204,17 @@ async fn loopback_discovery_and_shutdown() {
     assert_eq!(adapter.command(&session, Cmd::SeekAbsolute { position: 33.0 }).await.unwrap().position, Some(33.0));
     assert_eq!(adapter.command(&session, Cmd::SetVolume { volume: 38.0 }).await.unwrap().volume, Some(38.0));
     assert_eq!(adapter.command(&session, Cmd::Stop).await.unwrap().phase, CastPhaseDto::Stopped);
-    let sending = receiver.outbound();
+    crate::commands::casting::assert_receiver_autoplay(&adapter.status(&session).await.unwrap(), false);
+    for reason in [0, 4] {
+        adapter.load(&session, &media, CastLoadGuard::UNGUARDED).await.unwrap().unwrap();
+        player.ready(true);
+        player.session.lock().unwrap().as_mut().unwrap().finish(reason, 90.0);
+        *player.state.lock().unwrap() = Default::default();
+        let sample = adapter.status(&session).await.unwrap();
+        assert_eq!(sample.ended_naturally, reason == 0);
+        crate::commands::casting::assert_receiver_autoplay(&sample, reason == 0);
+    }
+    let sending = receiver.try_outbound().unwrap();
     expect_notification(&observer, &device.udn, "byebye").await;
     drop(observer);
     assert!(search(&client, &device.udn).await.is_empty());
@@ -244,6 +254,7 @@ use transport::Player;
 struct TestPlayer {
     session: Mutex<Option<transport::Session>>,
     state: Mutex<PlaybackSnapshotDto>,
+    generation: std::sync::atomic::AtomicU64,
 }
 
 impl TestPlayer {
@@ -254,7 +265,7 @@ impl TestPlayer {
     }
 
     fn ready(&self, seekable: bool) {
-        self.session.lock().unwrap().as_mut().unwrap().ready(self, seekable);
+        self.session.lock().unwrap().as_mut().unwrap().ready(self, seekable).unwrap();
     }
 }
 
@@ -262,12 +273,13 @@ impl Player for TestPlayer {
     fn snapshot(&self) -> PlaybackSnapshotDto { self.state.lock().unwrap().clone() }
     fn busy(&self) -> bool { self.snapshot().playback_key.is_some() }
 
-    fn load(&self, key: &str, media: &transport::Media) -> Result<relay::Relay, soap::Fault> {
+    fn load(&self, key: &str, media: &transport::Media) -> Result<(relay::Relay, u64), soap::Fault> {
         let mut state = self.state.lock().unwrap();
         state.playback_key = Some(key.into());
         state.title = Some(media.title.clone());
         state.is_playing = true;
-        relay::Relay::start(media.url.clone(), media.hls())
+        let generation = self.generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        relay::Relay::start(media.url.clone(), media.hls()).map(|relay| (relay, generation))
     }
 
     fn command(&self, command: Command) -> Result<(), soap::Fault> {
@@ -458,4 +470,136 @@ async fn bilibili_set_uri_ignores_vendor_fields_without_relaxing_other_actions()
     assert_eq!(player.av("SetAVTransportURI", &format!("<CurrentURI>file:///test</CurrentURI>{extra}")).await, Err(716));
     assert_eq!(player.av("Stop", extra).await, Err(402));
     assert_eq!(player.snapshot().playback_key, key);
+}
+
+#[tokio::test]
+async fn cast_receiver_replacements_reject_late_ready_and_end_and_preserve_local_playback() {
+    let player = TestPlayer::default();
+    let mut obsolete = Vec::new();
+    for name in ["A", "B", "C"] {
+        player.av("SetAVTransportURI", &ITEM.replace("v.mp4", name)).await.unwrap();
+        player.av("Play", SPEED).await.unwrap();
+        if name != "C" {
+            player.av("Seek", SEEK).await.unwrap();
+            player.av("Pause", "").await.unwrap();
+            let session = player.session.lock().unwrap();
+            let s = session.as_ref().unwrap();
+            obsolete.push((s.generation, s.key.clone()));
+        }
+    }
+    {
+        let mut session = player.session.lock().unwrap();
+        let s = session.as_mut().unwrap();
+        for (generation, key) in obsolete {
+            assert!(!s.matches(generation, &key));
+            assert!(!s.matches(generation, &s.key));
+            assert!(!s.matches(s.generation, &key));
+        }
+    }
+    player.ready(true);
+    assert_eq!(player.snapshot().position, 0.0);
+    assert!(player.snapshot().is_playing);
+    assert!(player.av("GetPositionInfo", "").await.unwrap().contains("/C?"));
+    let local = PlaybackSnapshotDto { playback_key: Some("local.mp4".into()), position: 22.0, ..Default::default() };
+    *player.state.lock().unwrap() = local.clone();
+    assert_eq!(player.av("Stop", "").await, Err(701));
+    assert_eq!(player.av("Seek", SEEK).await, Err(701));
+    assert_eq!(player.snapshot().playback_key, local.playback_key);
+    assert_eq!(player.snapshot().position, 22.0);
+}
+
+#[tokio::test]
+async fn cast_receiver_reserves_pending_and_loading_then_invalidates_both_on_background() {
+    for active in [false, true] {
+        let receiver = Receiver::test_receiver("uuid:own");
+        let player = TestPlayer::default();
+        player.av("SetAVTransportURI", ITEM).await.unwrap();
+        if active {
+            player.av("Play", SPEED).await.unwrap();
+            player.av("Seek", SEEK).await.unwrap();
+            player.av("Pause", "").await.unwrap();
+        }
+        assert_eq!(player.soap(OTHER, AV, "SetAVTransportURI", &format!("{ID}{ITEM}")).await, Err(701));
+        receiver.state().session = player.session.lock().unwrap().take();
+        assert!(receiver.try_outbound().is_none());
+        let service = crate::casting::CastingService::new(crate::casting::fixture::adapters())
+            .with_local_receiver(receiver.clone());
+        let devices = service.discover().await.unwrap();
+        assert_eq!(devices.len(), 2);
+        for device in &devices {
+            let result = service.connect_and_load_with(&device.id, |_, _| panic!("unexpected handoff")).await;
+            assert_eq!(result.unwrap_err().code, crate::protocol::CastErrorCodeDto::LoadFailed);
+            assert!(service.current_snapshot().session_id.is_none());
+        }
+        receiver.update_platform(|p| p.visible = false);
+        assert!(receiver.state().session.is_none());
+        assert_eq!(receiver.state().retired.take().is_some(), active);
+        for device in devices {
+            let media = crate::casting::CastMediaDescriptor {
+                url: "http://192.0.2.2/clip.mp4".into(), title: None, mime_type: None,
+                position: 0.0, duration: Some(60.0),
+            };
+            service.connect_and_load(&device.id, media).await.unwrap();
+            assert!(receiver.test_sending());
+            service.disconnect().await.unwrap();
+        }
+        receiver.shutdown();
+        assert!(receiver.try_outbound().is_none());
+    }
+}
+
+#[tokio::test]
+async fn cast_receiver_stop_while_loading_cancels_both_deferred_commands() {
+    let player = TestPlayer::default();
+    player.av("SetAVTransportURI", ITEM).await.unwrap();
+    player.av("Play", SPEED).await.unwrap();
+    player.av("Seek", SEEK).await.unwrap();
+    player.av("Pause", "").await.unwrap();
+    player.av("Stop", "").await.unwrap();
+    player.ready(true);
+    assert!(!player.busy());
+    player.av("Play", SPEED).await.unwrap();
+    player.ready(true);
+    assert!(player.snapshot().is_playing);
+    assert_eq!(player.snapshot().position, 0.0);
+}
+
+#[tokio::test]
+async fn cast_receiver_lifecycle_loss_drops_the_relay_and_retires_only_the_inbound_key() {
+    for cause in ["hidden", "locked", "sleep", "surface", "network", "disabled", "exit"] {
+        let receiver = Receiver::test_receiver("uuid:lifecycle");
+        let player = TestPlayer::default();
+        player.av("SetAVTransportURI", ITEM).await.unwrap();
+        player.av("Play", SPEED).await.unwrap();
+        player.av("Seek", SEEK).await.unwrap();
+        let network = Network { ip: Ipv4Addr::new(192, 0, 2, 1), prefix: 24 };
+        let revision = {
+            let mut state = receiver.state();
+            state.playback_ready = true;
+            state.platform.visible = true;
+            state.platform.networks.push(network);
+            state.session = player.session.lock().unwrap().take();
+            assert!(state.blocked().is_none());
+            state.revision
+        };
+        match cause {
+            "disabled" => receiver.state().apply_device(Device::from_settings(&UiState::default(), false)),
+            "exit" => receiver.shutdown(),
+            _ => receiver.update_platform(|p| match cause {
+                "hidden" => p.hidden = true,
+                "locked" => p.locked = true,
+                "sleep" => p.sleeping = true,
+                "surface" => p.visible = false,
+                "network" => p.networks.clear(),
+                _ => unreachable!(),
+            }),
+        }
+        let mut state = receiver.state();
+        assert!(state.blocked().is_some(), "{cause}");
+        assert_ne!(state.revision, revision, "{cause}");
+        assert!(state.session.is_none(), "{cause}");
+        assert_eq!(state.retired.take(), player.snapshot().playback_key, "{cause}");
+        state.retire_unavailable();
+        assert!(state.retired.is_none());
+    }
 }

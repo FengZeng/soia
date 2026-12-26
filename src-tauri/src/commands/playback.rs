@@ -975,6 +975,7 @@ pub(crate) fn begin_source_load_if_not_cancelled(
     let generation = state.playback_load_coordinator.begin_request_if_not_cancelled(
         cancellation_revision, key.trim().to_string(), request_id.clone(), false,
     )?;
+    if !crate::cast_receiver::is_receiver_key(key) { crate::cast_receiver::take_over(app, state); }
     state.playback_load_coordinator.execute_if_current(generation, || {
         publish_source_load_started(app, state, generation, key.trim(), request_id.as_deref());
     });
@@ -1165,7 +1166,7 @@ fn automatic_start(
 pub(crate) fn load_receiver(
     app: &tauri::AppHandle, state: &AppState, key: &str, title: &str, local_url: &str,
     receiver_live: Arc<AtomicBool>,
-) -> Result<(), String> {
+) -> Result<u64, String> {
     let generation = begin_source_load_if_not_cancelled(
         app, state, key, None, state.playback_load_coordinator.cancellation_revision(),
     ).ok_or("receiver load cancelled")?;
@@ -1183,7 +1184,7 @@ pub(crate) fn load_receiver(
     };
     let result = commit_source_load_locked(app, state, source, None)?;
     if result.is_superseded() { return Err("receiver load superseded".into()); }
-    Ok(())
+    Ok(generation)
 }
 
 /// Caller holds playback_command_lock. Generation validation and mpv/state commit are atomic.
@@ -1255,15 +1256,8 @@ pub(crate) fn commit_source_load_locked(
             ) {
                 log::warn!("failed to emit prepared playback load: {error}");
             }
-            {
-                let mut pending_loads = state
-                    .pending_playback_loads
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                pending_loads.push_back(PendingPlaybackLoad {
-                    generation, key: source_key.clone(), deferred_start, local_hls_live, receiver_live,
-                });
-            }
+            // START_FILE may be queued before loadfile returns its entry ID.
+            let mut pending_loads = state.pending_playback_loads.lock().unwrap_or_else(|p| p.into_inner());
             let dispatch_started = Instant::now();
             Some(match with_mpv_state(state, |mpv_guard| {
                 let load_options = crate::core::playback_loading::PlaybackLoadOptions::from_optional(
@@ -1286,7 +1280,11 @@ pub(crate) fn commit_source_load_locked(
                     prepared.command_mode,
                 )
             }) {
-                Ok(()) => {
+                Ok(entry_id) => {
+                    pending_loads.push_back(PendingPlaybackLoad {
+                        generation, entry_id, key: source_key.clone(), deferred_start, local_hls_live, receiver_live,
+                    });
+                    drop(pending_loads);
                     {
                         let mut current_playback_key = state
                             .current_playback_key
@@ -1330,13 +1328,7 @@ pub(crate) fn commit_source_load_locked(
                         "Playback failed generation={generation} elapsed_ms={} reason=load_command_failed",
                         dispatch_started.elapsed().as_millis()
                     );
-                    {
-                        let mut pending_loads = state
-                            .pending_playback_loads
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        pending_loads.retain(|load| load.generation != generation);
-                    }
+                    drop(pending_loads);
                     publish_source_load_state(
                         &app,
                         &state,

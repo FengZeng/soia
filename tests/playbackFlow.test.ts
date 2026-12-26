@@ -87,6 +87,7 @@ const fixture = (options: {
   const continuations: Array<{ clientId: string } & ReturnType<typeof deferred<PlaylistSourceContinuationResultDto>>> = [];
   const started: Array<{ url: string; position: number }> = [];
   let confirmationCount = 0;
+  let artworkCaptures = 0;
   const loading = usePlaybackLoadingState();
   const player = {
     state: reactive({
@@ -149,7 +150,7 @@ const fixture = (options: {
       markPlaybackStarted: (url, position) => { started.push({ url, position }); },
       recordProgress: () => {},
     },
-    nowPlaying: { updateNowPlayingMetadata: () => {}, captureNowPlayingArtwork: async () => {} },
+    nowPlaying: { updateNowPlayingMetadata: () => {}, captureNowPlayingArtwork: async () => { artworkCaptures++; } },
     pendingResume: flow.pendingResume, isLoopOne: ref(false), loadingState: loading,
   });
   return {
@@ -166,6 +167,7 @@ const fixture = (options: {
       playbackEvents.onPlaybackRestart();
       return true;
     },
+    get artworkCaptures() { return artworkCaptures; },
     get confirmationCount() { return confirmationCount; },
     dispose: () => app.unmount(),
   };
@@ -884,6 +886,11 @@ test("received live streams keep the Live badge until Stop or a different item t
     assert.equal(f.player.state.media.isLivePlayback, false);
     assert.equal(f.player.state.playback.duration, 0);
     assert.equal(f.fileLoaded({ ...next, receiverLive: true }), false);
+    assert.equal(f.artworkCaptures, 0);
+    const local = { generation: 4, playbackKey: sourceA };
+    f.flow.onPlaybackLoadPrepared({ ...local, resumePosition: 0 });
+    assert.ok(f.fileLoaded(local));
+    assert.equal(f.artworkCaptures, 1);
   } finally { f.dispose(); }
 });
 

@@ -233,6 +233,10 @@ fn with_now_playing_mut<R>(
 }
 
 fn mpv_command_checked(mpv: &MpvHandle, args: &[&str]) -> AppResult<()> {
+    mpv_command_with_entry(mpv, args).map(|_| ())
+}
+
+fn mpv_command_with_entry(mpv: &MpvHandle, args: &[&str]) -> AppResult<Option<i64>> {
     let rewritten_args = rewrite_mpv_command_urls(args)?;
     let command_args: Vec<&str> = rewritten_args
         .as_ref()
@@ -241,7 +245,7 @@ fn mpv_command_checked(mpv: &MpvHandle, args: &[&str]) -> AppResult<()> {
     mpv_command_direct_checked(mpv, &command_args)
 }
 
-fn mpv_command_direct_checked(mpv: &MpvHandle, args: &[&str]) -> AppResult<()> {
+fn mpv_command_direct_checked(mpv: &MpvHandle, args: &[&str]) -> AppResult<Option<i64>> {
     let replaces_current = loadfile_replaces_current(args);
     #[cfg(target_os = "android")]
     if replaces_current {
@@ -264,9 +268,13 @@ fn mpv_command_direct_checked(mpv: &MpvHandle, args: &[&str]) -> AppResult<()> {
         if replaces_current {
             android_surface::set_immersive_mode(true);
         }
+        // Older runtimes can accept loadfile without returning its entry map.
+        let entry_id = entry_id.or_else(|| {
+            if !replaces_current { return None; }
+            mpv.get_property_string("playlist/0/id").ok()?.parse().ok()
+        });
         if let Some(activation) = download_speed_activation {
-            // Older runtimes can accept loadfile without returning its entry map.
-            activation.commit(entry_id.or_else(|| mpv.get_property_string("playlist/0/id").ok()?.parse().ok()));
+            activation.commit(entry_id);
         }
         if args.first() == Some(&"stop") {
             crate::media_gateway::stop_playback_sources();
@@ -274,7 +282,7 @@ fn mpv_command_direct_checked(mpv: &MpvHandle, args: &[&str]) -> AppResult<()> {
         if let Some(generation) = download_speed_generation {
             generation.commit();
         }
-        Ok(())
+        Ok(entry_id)
     } else {
         let log_args = redact_mpv_command_args(args);
         Err(format!(

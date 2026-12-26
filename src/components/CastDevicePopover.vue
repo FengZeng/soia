@@ -8,6 +8,7 @@ import { settingsLocale, translateSettingsText } from "../i18n";
 const props = defineProps<{
     isFileLoaded: boolean;
     castMirrorPending?: boolean;
+    receiving?: boolean;
 }>();
 const emit = defineEmits<{
     (e: "update:open", value: boolean): void;
@@ -28,7 +29,7 @@ watch(streamInterrupted, (interrupted) => {
 watch(() => props.isFileLoaded || props.castMirrorPending, (available) => {
     if (!available) interruptedPlayback.value = false;
 });
-const offerRecast = computed(() => interruptedPlayback.value && props.isFileLoaded && !props.castMirrorPending);
+const offerRecast = computed(() => !props.receiving && interruptedPlayback.value && props.isFileLoaded && !props.castMirrorPending);
 const hasError = computed(() => Boolean(casting.error.value || (
     streamInterrupted.value ? offerRecast.value : casting.snapshot.value.lastError
 )));
@@ -187,8 +188,8 @@ onUnmounted(() => {
                     <button
                         type="button"
                         :aria-current="isCurrentDevice(device) ? 'true' : undefined"
-                        :disabled="!props.isFileLoaded || (streamInterrupted && props.castMirrorPending) || casting.isConnecting.value || isCurrentDevice(device)"
-                        @click="casting.connect(device)"
+                        :disabled="props.receiving || !props.isFileLoaded || (streamInterrupted && props.castMirrorPending) || casting.isConnecting.value || isCurrentDevice(device)"
+                        @click="!props.receiving && casting.connect(device)"
                     >
                         <span class="cast-popover__device-icon" :class="{ 'cast-popover__device-icon--active': isCurrentDevice(device) }" aria-hidden="true">
                             <svg v-if="!isCurrentDevice(device)" viewBox="0 -960 960 960"><path d="M320-120v-80H160q-33 0-56.5-23.5T80-280v-480q0-33 23.5-56.5T160-840h640q33 0 56.5 23.5T880-760v480q0 33-23.5 56.5T800-200H640v80H320ZM160-280h640v-480H160v480Zm0 0v-480 480Z" /></svg>
@@ -205,7 +206,10 @@ onUnmounted(() => {
                 </li>
                 </ul>
             </template>
-            <p v-if="!props.isFileLoaded" class="cast-popover__hint">Open media before connecting.</p>
+            <p v-if="props.receiving" class="cast-popover__hint">
+                {{ translateSettingsText(settingsLocale, "Stop receiving before casting to another device.") }}
+            </p>
+            <p v-else-if="!props.isFileLoaded" class="cast-popover__hint">Open media before connecting.</p>
             </section>
         </transition>
 

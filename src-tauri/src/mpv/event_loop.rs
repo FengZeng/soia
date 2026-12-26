@@ -579,11 +579,6 @@ fn emit_end_file_and_progress(
         None,
     );
 
-    if let Some((_, key)) = loaded_playback.filter(|(_, key)| crate::cast_receiver::is_receiver_key(key)) {
-        crate::cast_receiver::ended(app_handle.clone(), key.clone(), reason, last_duration);
-        return;
-    }
-
     // Trigger Core auto-play-next on natural EOF
     if reason == 0 {
         let handle = app_handle.clone();
@@ -1165,8 +1160,10 @@ pub(super) fn mpv_event_loop(
                     external_tracks.cancel_all(event_client);
                     debug!("Opening file");
                     set_render_target_visible(&app_handle, true);
-                    playback_entries.start((*event).data.cast::<MpvEventStartFile>().as_ref()
-                        .map(|start| start.playlist_entry_id));
+                    let entry_id = (*event).data.cast::<MpvEventStartFile>().as_ref()
+                        .map(|start| start.playlist_entry_id);
+                    playback_entries.start(entry_id);
+                    notify_start = false;
                     end_file_emitted_for_current_item = false;
                     eof_reached.store(false, Ordering::SeqCst);
                     freeze_buffered_pos_until_cache_refresh = false;
@@ -1199,7 +1196,7 @@ pub(super) fn mpv_event_loop(
                             .pending_playback_loads
                             .lock()
                             .ok()
-                            .and_then(|mut pending| pending.pop_front())
+                            .and_then(|mut pending| crate::core::playback_loading::take_pending_load(&mut pending, entry_id))
                     };
                     deferred_start = pending_load.as_ref().and_then(|load| load.deferred_start);
                     local_hls_live = pending_load.as_ref().and_then(|load| load.local_hls_live);
@@ -1259,10 +1256,10 @@ pub(super) fn mpv_event_loop(
                     eof_reached.store(false, Ordering::SeqCst);
                     is_current_file_loaded = true;
                     loaded_playback = starting_playback.take();
-                    if let Some((_, key)) = loaded_playback.as_ref().filter(|(_, key)| crate::cast_receiver::is_receiver_key(key)) {
+                    if let Some((generation, key)) = loaded_playback.as_ref().filter(|(_, key)| crate::cast_receiver::is_receiver_key(key)) {
                         let seekable = read_flag(event_client, c"seekable") == Some(true)
                             && read_flag(event_client, c"partially-seekable") != Some(true);
-                        crate::cast_receiver::ready(app_handle.clone(), key.clone(), seekable);
+                        crate::cast_receiver::ready(app_handle.clone(), *generation, key.clone(), seekable);
                     }
                     if let Some((generation, key)) = loaded_playback.as_ref().or(redirected_playback.as_ref()) {
                         let state: tauri::State<'_, AppState> = app_handle.state();
@@ -1627,7 +1624,9 @@ pub(super) fn mpv_event_loop(
                                         is_playing.store(false, Ordering::Relaxed);
                                         last_is_buffering = false;
                                         last_download_speed_bps = 0.0;
-                                        if !end_file_emitted_for_current_item {
+                                        // Receiver loads use keep-open=no. Only END_FILE has
+                                        // the actual stop/error reason and playlist entry ID.
+                                        if !end_file_emitted_for_current_item && receiver_live.is_none() {
                                             #[cfg(debug_assertions)]
                                             debug!("Synthesizing end event from eof-reached");
                                             emit_end_file_and_progress(
@@ -2078,6 +2077,9 @@ pub(super) fn mpv_event_loop(
                     }
                 }
                 mpv_event_id::MPV_EVENT_END_FILE => {
+                    if let Some(end) = (*event).data.cast::<MpvEventEndFile>().as_ref() {
+                        if !playback_entries.matches_entry(end.playlist_entry_id) { continue; }
+                    }
                     let elapsed_ms = file_timing.end(event_at);
                     external_tracks.cancel_all(event_client);
                     is_current_file_loaded = false;
@@ -2100,8 +2102,10 @@ pub(super) fn mpv_event_loop(
                     } else {
                         (-1, 0)
                     };
-                    if let Some((_, key)) = starting_playback.as_ref().filter(|(_, key)| crate::cast_receiver::is_receiver_key(key)) {
-                        crate::cast_receiver::ended(app_handle.clone(), key.clone(), reason, 0.0);
+                    let inbound = starting_playback.as_ref().or(loaded_playback.as_ref())
+                        .filter(|(_, key)| crate::cast_receiver::is_receiver_key(key));
+                    if let Some((generation, key)) = inbound {
+                        crate::cast_receiver::ended(app_handle.clone(), *generation, key.clone(), reason, last_duration);
                     }
                     let failed_playback = failed_playback_for_end_file(
                         reason,
@@ -2146,7 +2150,7 @@ pub(super) fn mpv_event_loop(
                     eof_reached.store(reason == 0, Ordering::SeqCst);
                     if reason == 0 && end_file_emitted_for_current_item {
                         debug!("Skipped duplicate end event");
-                    } else if !retrying_download {
+                    } else if !retrying_download && inbound.is_none() {
                         emit_end_file_and_progress(
                             &app_handle,
                             reason,

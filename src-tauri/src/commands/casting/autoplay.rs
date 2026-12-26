@@ -332,7 +332,7 @@ impl PlayingEndpoint {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use super::super::tests::{receiver_sample, status};
     use super::super::dlna_end::DLNA_END_POLL_INTERVAL;
@@ -345,6 +345,44 @@ mod tests {
 
     fn matches_receiver(evidence: CastEndEvidence, sample: &CastReceiverStatus) -> bool {
         cast_end(evidence).matches_receiver(sample)
+    }
+
+    // Exercise the actual SOAP adapter's terminal sample against the sender's
+    // tail inference, confirmation and one-shot advance budget.
+    pub(crate) fn assert_receiver_autoplay(sample: &CastReceiverStatus, natural: bool) {
+        let start = Instant::now();
+        let total = sample.duration.unwrap_or(90.0);
+        let stopped = status(CastPhaseDto::Stopped, sample.position.unwrap_or(0.0), total);
+        for enabled in [false, true] {
+            let mut autoplay = CastAutoplay::new("cast", None, 0, true);
+            let mut playing = sample.clone();
+            playing.phase = CastPhaseDto::Playing;
+            playing.ended_naturally = false;
+            playing.dlna_media_status = DlnaMediaStatus::CurrentMedia;
+            for offset in [2, 1] {
+                playing.position = Some(total - offset as f64);
+                let snapshot = status(CastPhaseDto::Playing, playing.position.unwrap(), total);
+                autoplay.dlna.as_mut().unwrap().observe(
+                    &snapshot, &playing, start + Duration::from_secs(2 - offset), || Some(1),
+                );
+            }
+            let mut advances = 0;
+            for poll in 2..5 {
+                let now = start + Duration::from_secs(poll);
+                let candidate = autoplay.dlna.as_mut().unwrap().observe(&stopped, sample, now, || Some(1));
+                assert_eq!(candidate.is_some(), natural);
+                let evidence = DlnaAutoplayAttempt::observe(&mut autoplay.pending, candidate, 4, now,
+                    |e| matches_receiver(e, sample)).unwrap_or(CastEndEvidence::Stopped);
+                let end = cast_end(evidence);
+                assert!(end.matches_receiver(sample));
+                let plan = autoplay.ready_plan(end, &stopped, 4, false, now, || enabled).unwrap();
+                if plan.advance_generation.is_some() {
+                    advances += 1;
+                    autoplay.record_outcome(&CastAdvanceOutcome::Advanced, now);
+                }
+            }
+            assert_eq!(advances, usize::from(enabled && natural));
+        }
     }
 
     fn playback_at(position: f64) -> PlaybackSnapshotDto {

@@ -83,6 +83,7 @@ pub(super) fn save_to_connection(
     device_id: &str,
 ) -> Result<(), String> {
     let path = snapshot.playback_key.as_deref().ok_or("no current playback key")?;
+    if crate::cast_receiver::is_receiver_key(path) { return Ok(()); }
     if track_id < 0 || (kind == TrackKind::Audio && track_id == 0) {
         return Err("invalid saved track ID".into());
     }

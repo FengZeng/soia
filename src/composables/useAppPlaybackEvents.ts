@@ -101,8 +101,8 @@ export const useAppPlaybackEvents = ({
         finishLoading();
         clearLoadError();
         nowPlaying.updateNowPlayingMetadata();
-        void nowPlaying.captureNowPlayingArtwork();
         if (!receiving) {
+            void nowPlaying.captureNowPlayingArtwork();
             void tracks.applyExternalTracksForUrl(
                 player.state.media.url,
                 player.state.media.title,

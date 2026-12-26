@@ -33,6 +33,7 @@ export const messages: Record<string, string> = {
     Playback: "播放",
     "Playback Title": "播放标题",
     "Auto-Play Next": "自动播放下一个",
+    "Stop receiving before casting to another device.": "请先停止接收投屏，再投放到其他设备。",
     "Casting stopped because the media stream was interrupted. Select the device to cast again.":
         "媒体流中断，投屏已停止。请重新选择设备继续投屏。",
     "Local playback unavailable": "本机暂时无法播放",

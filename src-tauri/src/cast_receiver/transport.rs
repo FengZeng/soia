@@ -6,6 +6,9 @@ use std::time::{Duration, Instant};
 use url::Url;
 
 const SINK: &str = "http-get:*:video/mp4:*,http-get:*:video/x-flv:*,http-get:*:video/flv:*,http-get:*:audio/mp4:*,http-get:*:audio/mpeg:*,http-get:*:audio/aac:*,http-get:*:audio/flac:*,http-get:*:audio/wav:*,http-get:*:audio/ogg:*,http-get:*:video/mp2t:*,http-get:*:application/vnd.apple.mpegurl:*,http-get:*:application/x-mpegurl:*";
+const WAIT_FOR_PLAY: Duration = Duration::from_secs(30);
+const RETAIN_RESULT: Duration = Duration::from_secs(60);
+const STALL_LIMIT: Duration = Duration::from_secs(30);
 const NOT_IMPLEMENTED: &str = "NOT_IMPLEMENTED";
 
 pub(super) struct Media {
@@ -86,7 +89,7 @@ impl Media {
 pub(super) trait Player {
     fn snapshot(&self) -> PlaybackSnapshotDto;
     fn busy(&self) -> bool;
-    fn load(&self, key: &str, media: &Media) -> Result<Relay, Fault>;
+    fn load(&self, key: &str, media: &Media) -> Result<(Relay, u64), Fault>;
     fn command(&self, command: Command) -> Result<(), Fault>;
 }
 
@@ -95,21 +98,48 @@ pub(super) struct Session {
     owner: Ipv4Addr,
     media: Media,
     pub key: String,
+    pub generation: u64,
+    buffering_since: Option<Instant>,
+    seeking: Option<(f64, Instant)>,
+    pending_pause: Option<(bool, Instant)>,
     relay: Option<Relay>,
     ready: bool,
     seekable: bool,
     seek: Option<f64>,
     paused: Option<bool>,
-    failed: bool,
-    ended: bool,
+    result: Option<End>,
     since: Instant,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum End { Natural, Stopped, Error }
 
 impl Session {
     pub fn active(&self) -> bool { self.relay.is_some() }
 
+    pub fn owned_by(&self, network: Network, peer: Ipv4Addr) -> bool {
+        self.owner == peer && self.network == network
+    }
+
+    pub fn reserved(&self) -> bool {
+        self.active() || (self.result.is_none() && !self.expired())
+    }
+
+    pub fn matches(&self, generation: u64, key: &str) -> bool {
+        self.active() && self.generation == generation && self.key == key
+    }
+
     pub fn expired(&self) -> bool {
-        !self.active() && self.since.elapsed() > Duration::from_secs(60)
+        let limit = if self.result.is_some() { RETAIN_RESULT } else { WAIT_FOR_PLAY };
+        !self.active() && self.since.elapsed() >= limit
+    }
+
+    pub fn stalled(&mut self, buffering: bool) -> bool {
+        if !self.active() { return false; }
+        if self.relay.as_ref().is_some_and(|r| r.failed.load(Ordering::Relaxed)) { return true; }
+        if !self.ready { return self.since.elapsed() >= STALL_LIMIT; }
+        if !buffering { self.buffering_since = None; return false; }
+        self.buffering_since.get_or_insert_with(Instant::now).elapsed() >= STALL_LIMIT
     }
 
     pub fn finish(&mut self, reason: i32, duration: f64) {
@@ -118,12 +148,19 @@ impl Session {
         } else if self.ready && duration.is_finite() && duration > 0.0 {
             self.media.duration = Some(duration);
         }
+        self.result = Some(match reason {
+            0 if !self.ready || self.live() || self.relay.as_ref().is_some_and(|r| r.failed.load(Ordering::Relaxed)) => End::Error,
+            0 => End::Natural,
+            4 => End::Error,
+            _ => End::Stopped,
+        });
         self.relay = None;
         self.ready = false;
+        self.buffering_since = None;
+        self.seeking = None;
+        self.pending_pause = None;
         self.seek = None;
         self.paused = None;
-        self.failed = reason == 4;
-        self.ended = reason == 0;
         self.since = Instant::now();
     }
 
@@ -131,21 +168,34 @@ impl Session {
         self.relay.as_ref().is_some_and(|r| r.live.load(Ordering::Relaxed))
     }
 
-    pub fn ready(&mut self, player: &impl Player, seekable: bool) {
-        if !self.active() || self.ready { return; }
+    fn seek_to(&mut self, player: &impl Player, position: f64) -> Result<(), Fault> {
+        player.command(Command::SeekAbsolute { position })?;
+        self.seeking = Some((position, Instant::now()));
+        Ok(())
+    }
+
+    pub fn ready(&mut self, player: &impl Player, seekable: bool) -> Result<(), Fault> {
+        if !self.active() || self.ready { return Ok(()); }
         self.ready = true;
         self.seekable = seekable && !self.live();
         if let Some(position) = self.seek.take().filter(|_| self.seekable) {
-            self.failed |= player.command(Command::SeekAbsolute { position }).is_err();
+            self.seek_to(player, position)?;
         }
-        if let Some(paused) = self.paused.take() {
-            self.failed |= player.command(Command::SetPaused { paused }).is_err();
-        }
+        let paused = self.paused.take().unwrap_or(false);
+        if paused { player.command(Command::SetPaused { paused })?; }
+        self.pending_pause = Some((paused, Instant::now()));
+        Ok(())
     }
 
-    fn phase(&self, snapshot: &PlaybackSnapshotDto) -> &'static str {
+    fn phase(&mut self, snapshot: &PlaybackSnapshotDto) -> &'static str {
+        if self.seeking.is_some_and(|(target, at)| {
+            (snapshot.position - target).abs() <= 1.0 || at.elapsed() >= Duration::from_secs(3)
+        }) { self.seeking = None; }
+        if self.pending_pause.is_some_and(|(paused, at)| {
+            snapshot.is_playing != paused || at.elapsed() >= Duration::from_secs(3)
+        }) { self.pending_pause = None; }
         if !self.active() { "STOPPED" }
-        else if !self.ready || snapshot.is_buffering { "TRANSITIONING" }
+        else if !self.ready || self.seeking.is_some() || self.pending_pause.is_some() || snapshot.is_buffering { "TRANSITIONING" }
         else if snapshot.is_playing { "PLAYING" }
         else { "PAUSED_PLAYBACK" }
     }
@@ -159,35 +209,45 @@ impl Session {
         match call.action() {
             Play if !self.active() => {
                 self.key = format!("soia-receiver://{}", uuid::Uuid::new_v4());
-                self.failed = false;
-                self.ended = false;
-                self.relay = Some(player.load(&self.key, &self.media).inspect_err(|_| self.failed = true)?);
+                self.result = None;
+                let (relay, generation) = player.load(&self.key, &self.media).inspect_err(|_| self.finish(4, 0.0))?;
+                self.generation = generation;
+                self.relay = Some(relay);
                 self.since = Instant::now();
             }
             Play | Pause => {
                 if !self.active() { return Err(701); }
                 let paused = call.action() == Pause;
-                if self.ready { player.command(Command::SetPaused { paused })?; }
-                else { self.paused = Some(paused); }
+                if self.ready {
+                    player.command(Command::SetPaused { paused })?;
+                    self.pending_pause = Some((paused, Instant::now()));
+                } else { self.paused = Some(paused); }
             }
             Stop => {
                 if self.active() { player.command(Command::Stop)?; }
                 self.finish(2, snapshot.duration);
             }
             Seek => {
+                if self.result.is_some() { return Err(701); }
                 let position = parse_time(&call.args["Target"])?;
                 if self.live() || (self.ready && !self.seekable) { return Err(710); }
                 if duration.is_some_and(|d| position > d + 0.5) { return Err(711); }
-                if self.ready { player.command(Command::SeekAbsolute { position })?; }
+                if self.ready { self.seek_to(player, position)?; }
                 else { self.seek = Some(position); }
             }
             GetTransportInfo => return Ok(vec![self.phase(snapshot).into(),
-                if self.failed { "ERROR_OCCURRED" } else { "OK" }.into(), "1".into()]),
+                if self.result == Some(End::Error) { "ERROR_OCCURRED" } else { "OK" }.into(), "1".into()]),
             GetPositionInfo => {
-                let position = if self.ended { total.clone() } else if self.ready { time(snapshot.position) }
-                    else { time(self.seek.unwrap_or(0.0)) };
+                let position = match self.result {
+                    Some(End::Natural) => total.clone(),
+                    // Zero after a manual stop is ambiguous to senders near the tail.
+                    Some(End::Stopped) => NOT_IMPLEMENTED.into(),
+                    _ if self.ready => time(snapshot.position),
+                    _ => time(self.seek.unwrap_or(0.0)),
+                };
+                let absolute = if self.result == Some(End::Natural) { "END_OF_MEDIA".into() } else { position.clone() };
                 return Ok(vec!["1".into(), total, self.media.metadata.clone(), self.media.original.clone(),
-                    position.clone(), position, "2147483647".into(), "2147483647".into()]);
+                    position, absolute, "2147483647".into(), "2147483647".into()]);
             }
             GetMediaInfo => return Ok(media_info(Some(&self.media), total)),
             GetCurrentTransportActions => {
@@ -220,7 +280,7 @@ pub(super) fn execute(
         && snapshot.playback_key.as_deref() != Some(&s.key))) {
         *session = None;
     }
-    let owned = session.as_mut().filter(|s| s.owner == peer && s.network == network);
+    let owned = session.as_mut().filter(|s| s.owned_by(network, peer));
     match call.action() {
         GetProtocolInfo => Ok(vec![String::new(), SINK.into()]),
         GetCurrentConnectionIDs => Ok(vec!["0".into()]),
@@ -237,11 +297,11 @@ pub(super) fn execute(
         GetCurrentTransportActions if owned.is_none() => Ok(vec![String::new()]),
         GetMediaInfo if owned.is_none() => Ok(media_info(None, time(0.0))),
         GetPositionInfo if owned.is_none() => Ok(vec!["0".into(), time(0.0), "".into(), "".into(),
-            time(0.0), time(0.0), "2147483647".into(), "2147483647".into()]),
+            NOT_IMPLEMENTED.into(), NOT_IMPLEMENTED.into(), "2147483647".into(), "2147483647".into()]),
         SetAVTransportURI => {
             let media = media.ok_or(402u16)?;
             let other_controller = session.as_ref().is_some_and(|s| {
-                (s.owner != peer || s.network != network) && (s.active() || s.key.is_empty())
+                !s.owned_by(network, peer) && s.reserved()
             });
             if snapshot.source_loading || other_controller { return Err(701); }
             if session.as_ref().is_some_and(Session::active) {
@@ -249,8 +309,9 @@ pub(super) fn execute(
             } else if player.busy() { return Err(701); }
             *session = Some(Session {
                 owner: peer, network, media, key: String::new(), relay: None,
+                generation: 0, buffering_since: None, seeking: None, pending_pause: None,
                 ready: false, seekable: false, seek: None, paused: None,
-                failed: false, ended: false, since: Instant::now(),
+                result: None, since: Instant::now(),
             });
             Ok(vec![])
         }

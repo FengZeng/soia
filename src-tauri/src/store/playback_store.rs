@@ -388,6 +388,7 @@ fn upsert_play_history_entries(
         .prepare(PLAY_HISTORY_UPSERT_SQL)
         .map_err(|e| e.to_string())?;
     for entry in entries {
+        if crate::cast_receiver::is_receiver_key(&entry.path) { continue; }
         stmt.execute(params![
             media_db::normalize_uuid_or_new(&entry.id),
             history_key(&entry.path),
@@ -415,6 +416,7 @@ fn upsert_play_history_progress_entry(
     now: i64,
     from_cast: bool,
 ) -> Result<(), String> {
+    if crate::cast_receiver::is_receiver_key(&entry.path) { return Ok(()); }
     tx.execute(
         PLAY_HISTORY_PROGRESS_UPSERT_SQL,
         params![
@@ -550,6 +552,21 @@ mod track_preference_tests {
     use super::*;
     use crate::protocol::PlaybackSnapshotDto;
     use crate::store::track_preferences::{save_to_connection, TrackKind};
+
+    #[test]
+    fn cast_receiver_progress_and_track_changes_never_create_a_history_row() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        media_db::ensure_schema(&mut conn).unwrap();
+        let entry = PlayHistoryEntry { path: "soia-receiver://session".into(), ..Default::default() };
+        let snapshot = PlaybackSnapshotDto { playback_key: Some(entry.path.clone()), ..Default::default() };
+        save_to_connection(&mut conn, &snapshot, TrackKind::Audio, 2, None, "device").unwrap();
+        save_to_connection(&mut conn, &snapshot, TrackKind::Subtitle, 1, None, "device").unwrap();
+        let tx = conn.transaction().unwrap();
+        upsert_play_history_progress_entry(&tx, &entry, "device", 1, false).unwrap();
+        upsert_play_history_entries(&tx, &[entry], "device", 2).unwrap();
+        let count: i64 = tx.query_row("SELECT COUNT(*) FROM play_history", [], |row| row.get(0)).unwrap();
+        assert_eq!(count, 0);
+    }
 
     #[test]
     fn cast_checkpoints_allow_a_real_rewind_and_preserve_local_metadata() {

@@ -86,12 +86,28 @@ impl PlaybackLoadAttempt {
 }
 
 pub(crate) struct PendingPlaybackLoad {
+    pub entry_id: Option<i64>,
     pub generation: u64,
     pub key: String,
     pub deferred_start: Option<f64>,
     pub local_hls_live: Option<bool>,
     // The relay learns the live status only after mpv requests the stream.
     pub receiver_live: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+}
+
+pub(crate) fn take_pending_load(
+    pending: &mut std::collections::VecDeque<PendingPlaybackLoad>, entry_id: Option<i64>,
+) -> Option<PendingPlaybackLoad> {
+    // Replacing a queued load can skip START_FILE entirely. Never hand its
+    // identity to an unrelated playlist entry just because it starts next.
+    if let Some(id) = entry_id {
+        if let Some(index) = pending.iter().position(|load| load.entry_id == Some(id)) {
+            pending.drain(..index);
+        } else if pending.front()?.entry_id.is_some() {
+            return None;
+        }
+    }
+    pending.pop_front()
 }
 
 pub(crate) struct DownloadedPlaybackFallback {
@@ -445,7 +461,7 @@ pub(crate) fn load(
     load_options: &[String],
     options: PlaybackLoadOptions,
     command_mode: LoadCommandMode,
-) -> Result<(), String> {
+) -> Result<Option<i64>, String> {
     if let Some((required_protocol, _)) = crate::media_gateway::network_disc_device(playback_url) {
         let protocols = mpv.get_property_string("protocol-list").unwrap_or_default();
         if !protocols.split(',').any(|protocol| protocol == required_protocol) {
@@ -459,20 +475,33 @@ pub(crate) fn load(
         load_options,
     );
     let command_refs: Vec<&str> = command_args.iter().map(String::as_str).collect();
-    match command_mode {
-        LoadCommandMode::Normal => mpv_command_checked(mpv, &command_refs)?,
+    let entry_id = match command_mode {
+        LoadCommandMode::Normal => crate::mpv_command_with_entry(mpv, &command_refs)?,
         LoadCommandMode::Direct => mpv_command_direct_checked(mpv, &command_refs)?,
-    }
+    };
     mpv_command_checked(
         mpv,
         &["set", "pause", if options.auto_play { "no" } else { "yes" }],
-    )
+    )?;
+    Ok(entry_id)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{build_load_file_command_args, CommandResultFlights, DownloadedPlaybackFallback, PlaybackLoadCoordinator, PlaybackLoadOptions};
     use std::sync::Arc;
+
+    #[test]
+    fn cast_receiver_skipped_and_delayed_mpv_entries_never_consume_a_new_load() {
+        let mut queue = (1..=3).map(|generation| super::PendingPlaybackLoad {
+            generation, entry_id: Some(generation as i64 + 10), key: format!("soia-receiver://{generation}"),
+            deferred_start: None, local_hls_live: None, receiver_live: Some(Default::default()),
+        }).collect();
+        assert!(super::take_pending_load(&mut queue, Some(9)).is_none());
+        assert_eq!(super::take_pending_load(&mut queue, Some(13)).unwrap().generation, 3);
+        assert!(super::take_pending_load(&mut queue, Some(11)).is_none());
+        assert!(queue.is_empty());
+    }
 
     #[test]
     fn load_options_apply_defaults() {

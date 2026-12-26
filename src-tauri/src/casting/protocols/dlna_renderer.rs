@@ -1348,6 +1348,10 @@ fn parse_get_position_info_response(xml: &str) -> Result<DlnaPositionInfo, Strin
     let document = Document::parse(xml).map_err(|_| "invalid DLNA SOAP response XML".to_string())?;
     let track_uri = soap_response_value(&document, "TrackURI");
     Ok(DlnaPositionInfo {
+        // A stopped renderer can explicitly decline to report progress. Do not
+        // infer an EOF from the preceding poll's near-end position in that case.
+        unavailable: soap_response_value(&document, "RelTime") == Some("NOT_IMPLEMENTED")
+            && soap_response_value(&document, "AbsTime") == Some("NOT_IMPLEMENTED"),
         position: soap_response_value(&document, "RelTime").and_then(parse_dlna_rel_time),
         duration: soap_response_value(&document, "TrackDuration").and_then(parse_dlna_rel_time),
         media_url: track_uri.and_then(|value| Url::parse(value).ok()),

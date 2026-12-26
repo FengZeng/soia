@@ -70,10 +70,9 @@ export const useNowPlayingState = ({
 
     const captureNowPlayingArtwork = async () => {
         if (!isFileLoaded()) return;
-        const path = await invoke<string | null>("capture_now_playing_artwork", {
-            url: mediaUrl(),
-        });
-        if (!path) return;
+        const url = mediaUrl();
+        const path = await invoke<string | null>("capture_now_playing_artwork", { url });
+        if (!path || !isFileLoaded() || mediaUrl() !== url) return;
         nowPlayingArtworkPath.value = path;
         updateNowPlayingMetadata();
     };

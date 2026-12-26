@@ -185,6 +185,8 @@ fn main() {
             println!("cargo:rustc-link-lib=dylib=soia_utils");
         }
         "android" => {
+            println!("cargo:rustc-link-arg-cdylib=-Wl,-z,max-page-size=16384");
+            println!("cargo:rustc-link-arg-cdylib=-Wl,-z,common-page-size=16384");
             if !has_android_soia_utils_runtime(&mpv_lib_dir) {
                 panic!(
                     "\n[!] Cannot find libsoia_utils.so for target '{}'.\n    Expected under libs/mpv/android: {}\n",

@@ -12,7 +12,7 @@ mod progress;
 mod service;
 mod state;
 #[cfg(test)]
-mod fixture;
+pub(crate) mod fixture;
 
 pub(crate) use protocols::{ChromecastAdapter, DlnaRendererAdapter};
 pub(crate) use service::CastingService;

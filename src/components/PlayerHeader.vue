@@ -965,6 +965,7 @@ watch(
                 />
 
                 <CastDevicePopover
+                    :receiving="isReceiverKey(props.url)"
                     :is-file-loaded="props.isFileLoaded"
                     :cast-mirror-pending="props.castMirrorPending"
                     @update:open="emit('cast-popover-toggle', $event)"

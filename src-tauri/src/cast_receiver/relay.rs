@@ -105,6 +105,7 @@ struct Origin {
     base: String,
     resources: Mutex<Resources>,
     live: Arc<AtomicBool>,
+    failed: Arc<AtomicBool>,
     fetch: Fetch,
 }
 
@@ -244,10 +245,14 @@ impl Origin {
         for key in [header::ACCEPT_RANGES, header::CONTENT_RANGE, header::CONTENT_LENGTH] {
             if let Some(value) = response.headers().get(&key) { output = output.header(key, value); }
         }
+        let failed = self.failed.clone();
         let chunks = stream::once(async move { Ok::<_, std::io::Error>(prefix) })
-            .chain(stream::try_unfold(response, |mut response| async move {
-                let bytes = response.chunk().await.map_err(|_| std::io::Error::other("media read failed"))?;
-                Ok(bytes.map(|data| (data.to_vec(), response)))
+            .chain(stream::try_unfold((response, failed), |(mut response, failed)| async move {
+                let bytes = response.chunk().await.map_err(|_| {
+                    failed.store(true, Ordering::Relaxed);
+                    std::io::Error::other("media read failed")
+                })?;
+                Ok(bytes.map(|data| (data.to_vec(), (response, failed))))
             }));
         output.body(Body::from_stream(chunks)).map_err(|_| ())
     }
@@ -256,6 +261,7 @@ impl Origin {
 pub(super) struct Relay {
     pub url: String,
     pub live: Arc<AtomicBool>,
+    pub failed: Arc<AtomicBool>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -269,8 +275,9 @@ impl Relay {
         socket.set_nonblocking(true).map_err(|_| ())?;
         let listener = TcpListener::from_std(socket).map_err(|_| ())?;
         let live = Arc::new(AtomicBool::new(false));
+        let failed = Arc::new(AtomicBool::new(false));
         let origin = Origin {
-            base: format!("http://{}", listener.local_addr().map_err(|_| ())?),
+            failed: failed.clone(), base: format!("http://{}", listener.local_addr().map_err(|_| ())?),
             resources: Mutex::default(), live: live.clone(), fetch,
         };
         let url = origin.register(url, 0, if hls { "m3u8" } else { "media" })?;
@@ -284,8 +291,12 @@ impl Relay {
                         let handler = service_fn(move |req: hyper::Request<hyper::body::Incoming>| async move {
                             let (parts, _) = req.into_parts();
                             let result = timeout(TIMEOUT, origin.serve(parts.method, parts.uri.path(), parts.headers)).await;
-                            Ok::<_, Infallible>(result.ok().and_then(Result::ok)
-                                .unwrap_or_else(|| StatusCode::BAD_GATEWAY.into_response()))
+                            let response = result.ok().and_then(Result::ok)
+                                .unwrap_or_else(|| StatusCode::BAD_GATEWAY.into_response());
+                            if !response.status().is_success() && response.status() != StatusCode::RANGE_NOT_SATISFIABLE {
+                                origin.failed.store(true, Ordering::Relaxed);
+                            }
+                            Ok::<_, Infallible>(response)
                         });
                         connections.push(http1::Builder::new().keep_alive(false).max_buf_size(16384)
                             .serve_connection(TokioIo::new(stream), handler));
@@ -294,7 +305,7 @@ impl Relay {
                 }
             }
         });
-        Ok(Self { url, live, task })
+        Ok(Self { url, live, failed, task })
     }
 }
 
@@ -398,7 +409,7 @@ mod tests {
     fn rewrites_hls_children_without_disclosing_or_following_their_urls() {
         let origin = Origin {
             base: "http://127.0.0.1:1111".into(), resources: Mutex::default(),
-            live: Arc::default(), fetch: Arc::new(|_, _| panic!("no network needed")),
+            live: Arc::default(), failed: Arc::default(), fetch: Arc::new(|_, _| panic!("no network needed")),
         };
         let parent = Url::parse("https://media.example/stream/index.m3u8").unwrap();
         let master = b"#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,URI=\"audio.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=400000\nv.m3u8?secret=1\n";

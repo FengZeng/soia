@@ -40,7 +40,7 @@ pub(crate) struct CastingService {
     playback_control_revision: AtomicU64,
     pending_playback_controls: AtomicUsize,
     pending_disconnects: AtomicUsize,
-    disconnect_request_revision: AtomicU64,
+    disconnect_request_revision: watch::Sender<u64>,
 }
 
 impl CastingService {
@@ -56,7 +56,7 @@ impl CastingService {
             playback_control_revision: AtomicU64::new(0),
             pending_playback_controls: AtomicUsize::new(0),
             pending_disconnects: AtomicUsize::new(0),
-            disconnect_request_revision: AtomicU64::new(0),
+            disconnect_request_revision: watch::channel(0).0,
         }
     }
 
@@ -154,7 +154,7 @@ impl CastingService {
     /// Holds the disconnect intent while the caller waits for playback admission and cleanup.
     pub(crate) fn begin_disconnect_request(&self) -> PendingCastRequest<'_> {
         self.pending_disconnects.fetch_add(1, Ordering::AcqRel);
-        self.disconnect_request_revision.fetch_add(1, Ordering::AcqRel);
+        self.disconnect_request_revision.send_modify(|revision| *revision = revision.wrapping_add(1));
         self.playback_control_revision.fetch_add(1, Ordering::AcqRel);
         PendingCastRequest(&self.pending_disconnects)
     }
@@ -164,8 +164,13 @@ impl CastingService {
     }
 
     pub(crate) fn disconnect_request_revision(&self) -> Option<u64> {
-        let revision = self.disconnect_request_revision.load(Ordering::Acquire);
+        let revision = *self.disconnect_request_revision.borrow();
         (!self.disconnect_pending()).then_some(revision)
+    }
+
+    pub(crate) async fn disconnected_since(&self, revision: u64) {
+        let mut changes = self.disconnect_request_revision.subscribe();
+        let _ = changes.wait_for(|current| *current != revision).await;
     }
 
     #[cfg(test)]
@@ -324,7 +329,13 @@ impl CastingService {
         let (device, adapter) = self.device_and_adapter(device_id)?;
         let _control = self.begin_receiver_control().await;
         let session_id = uuid::Uuid::new_v4().to_string();
-        let replaced_session = self.begin_session(session_id.clone(), device.clone(), adapter.clone());
+        let outbound = match &self.local_receiver {
+            Some(receiver) => Some(receiver.try_outbound().ok_or_else(|| error(
+                CastErrorCodeDto::LoadFailed, "stop receiving before casting to another device", Some(device_id),
+            ))?),
+            None => None,
+        };
+        let replaced_session = self.begin_session(session_id.clone(), device.clone(), adapter.clone(), outbound);
         if let Some(replaced_session) = replaced_session {
             if let Err(error) = Self::release_active_session(replaced_session, SessionCleanup::Disconnect).await {
                 log::debug!("Replaced session cleanup failed: {}", error.message);
@@ -521,6 +532,10 @@ impl CastingService {
         operations
     }
 
+    pub(crate) fn validate_target(&self, device_id: &str) -> Result<(), CastErrorDto> {
+        self.device_and_adapter(device_id).map(|_| ())
+    }
+
     fn device_and_adapter(
         &self,
         device_id: &str,
@@ -568,10 +583,11 @@ impl CastingService {
         session_id: String,
         device: CastDeviceDto,
         adapter: Arc<dyn CastProtocolAdapter>,
+        outbound: Option<crate::cast_receiver::Outbound>,
     ) -> Option<ActiveCastSession> {
         let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let replaced_session = state.active.replace(ActiveCastSession {
-            _outbound: self.local_receiver.as_ref().map(|receiver| receiver.outbound()),
+            _outbound: outbound,
             session_id,
             device,
             adapter,
@@ -740,6 +756,7 @@ mod tests {
 
     #[derive(Default)]
     struct FakeAdapter {
+        protocol: Option<CastProtocolDto>,
         disconnects: AtomicUsize,
         rollbacks: AtomicUsize,
         fail_commands: bool,
@@ -804,7 +821,7 @@ mod tests {
     }
 
     impl CastProtocolAdapter for FakeAdapter {
-        fn protocol(&self) -> soia_protocol::CastProtocolDto { CastProtocolDto::Dlna }
+        fn protocol(&self) -> soia_protocol::CastProtocolDto { self.protocol.clone().unwrap_or(CastProtocolDto::Dlna) }
 
         fn discover<'a>(&'a self) -> BoxFuture<'a, Result<Vec<CastDeviceDto>, CastErrorDto>> {
             Box::pin(async move {
@@ -812,7 +829,9 @@ mod tests {
                 if let Some(response) = deferred {
                     return response.await.unwrap();
                 }
-                Ok(vec![device("device-a"), device("device-b")])
+                Ok(["device-a", "device-b"].map(|id| CastDeviceDto {
+                    protocol: self.protocol(), ..device(id)
+                }).to_vec())
             })
         }
 
@@ -946,6 +965,56 @@ mod tests {
         assert!(receiver.test_sending());
         service.disconnect().await.unwrap();
         assert!(!receiver.test_sending());
+    }
+
+    #[tokio::test]
+    async fn cast_receiver_cancel_before_or_during_source_resolution_releases_preparation() {
+        let receiver = crate::cast_receiver::Receiver::test_receiver("uuid:own");
+        let service = CastingService::new(vec![]);
+        for before_poll in [true, false] {
+            let revision = service.disconnect_request_revision().unwrap();
+            let preparing = receiver.try_outbound().unwrap();
+            let mut resolve = Box::pin(async {
+                let _guard = preparing;
+                service.disconnected_since(revision).await;
+            });
+            if !before_poll { assert!(futures_util::poll!(resolve.as_mut()).is_pending()); }
+            assert!(receiver.test_sending());
+            drop(service.begin_disconnect_request());
+            timeout(Duration::from_secs(1), resolve).await.unwrap();
+            assert!(!receiver.test_sending());
+        }
+    }
+
+    #[tokio::test]
+    async fn cast_receiver_preserves_outbound_role_across_protocols_switches_and_rollback() {
+        for protocol in [CastProtocolDto::Dlna, CastProtocolDto::Chromecast] {
+            let receiver = crate::cast_receiver::Receiver::test_receiver("uuid:own");
+            let adapter = Arc::new(FakeAdapter { protocol: Some(protocol), ..Default::default() });
+            let service = CastingService::new(vec![adapter]).with_local_receiver(receiver.clone());
+            service.discover().await.unwrap();
+            assert!(!receiver.test_sending());
+            let preparing = receiver.try_outbound().unwrap();
+            service.connect_and_load("device-a", media()).await.unwrap();
+            drop(preparing);
+            service.command(CastProtocolCommand::Pause).await.unwrap();
+            assert!(receiver.test_sending());
+            let old = service.current_snapshot().session_id.unwrap();
+            service.connect_and_load("device-b", media()).await.unwrap();
+            assert!(!service.apply_status(&old, receiver_status(CastPhaseDto::Stopped, 0.0)));
+            assert!(receiver.test_sending());
+            service.command(CastProtocolCommand::Stop).await.unwrap();
+            assert!(receiver.test_sending());
+            service.disconnect().await.unwrap();
+            assert!(!receiver.test_sending());
+            let pending = receiver.try_outbound().unwrap();
+            assert!(service.connect_and_load_with("device-a", |_, _| {
+                Err(error(CastErrorCodeDto::LoadFailed, "fixture", None))
+            }).await.is_err());
+            assert!(receiver.test_sending());
+            drop(pending);
+            assert!(!receiver.test_sending());
+        }
     }
 
     #[tokio::test]

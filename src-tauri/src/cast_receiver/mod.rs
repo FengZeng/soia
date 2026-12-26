@@ -12,7 +12,7 @@ mod desktop;
 #[cfg(target_os = "android")]
 mod android;
 
-pub(crate) use control::{ended, ready};
+pub(crate) use control::{ended, ready, stopped_locally, take_over};
 use crate::store::ui_state_store::{self, UiState};
 use crate::AppState;
 use server::{Network, Server};
@@ -41,7 +41,8 @@ struct State {
     network_error: Option<String>,
     platform: PlatformState,
     playback_ready: bool,
-    outbound: usize,
+    outbound: std::collections::HashSet<Uuid>,
+    revision: u64,
     exiting: bool,
     servers: Vec<Server>,
     session: Option<transport::Session>,
@@ -98,7 +99,7 @@ impl State {
         if self.exiting { return Some("closed"); }
         let Some(device) = &self.device else { return Some("settingsError"); };
         if !device.enabled { return Some("disabled"); }
-        if self.outbound > 0 { return Some("sending"); }
+        if !self.outbound.is_empty() { return Some("sending"); }
         if !self.platform.visible || self.platform.hidden || self.platform.locked || self.platform.sleeping {
             return Some("background");
         }
@@ -138,6 +139,7 @@ impl State {
     }
 
     fn retire_session(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
         if let Some(session) = self.session.take().filter(|s| s.active()) {
             self.retired = Some(session.key);
         }
@@ -181,11 +183,11 @@ impl State {
     }
 }
 
-pub(crate) struct Outbound(Receiver);
+pub(crate) struct Outbound(Receiver, Uuid);
 
 impl Drop for Outbound {
     fn drop(&mut self) {
-        self.0.state().outbound -= 1;
+        self.0.state().outbound.remove(&self.1);
         self.0.refresh();
     }
 }
@@ -217,19 +219,15 @@ impl Receiver {
 
     pub(crate) fn try_outbound(&self) -> Option<Outbound> {
         let mut state = self.state();
-        if state.session.as_ref().is_some_and(transport::Session::active) { return None; }
-        Some(self.claim_outbound(&mut state))
-    }
-
-    pub(crate) fn outbound(&self) -> Outbound {
-        self.claim_outbound(&mut self.state())
-    }
-
-    fn claim_outbound(&self, state: &mut State) -> Outbound {
-        state.outbound += 1;
+        // A controller owns the interval between SetAVTransportURI and Play too.
+        if state.exiting || state.retired.is_some() || state.session.as_ref().is_some_and(transport::Session::reserved) {
+            return None;
+        }
+        let id = Uuid::new_v4();
+        state.outbound.insert(id);
         state.stop();
         self.refresh();
-        Outbound(self.clone())
+        Some(Outbound(self.clone(), id))
     }
 
     pub(crate) fn shutdown(&self) {
@@ -286,7 +284,7 @@ impl Receiver {
         loop {
             let monitor = {
                 let s = self.state();
-                !s.exiting && s.outbound == 0 && s.device.as_ref().is_some_and(|d| d.enabled)
+                !s.exiting && s.outbound.is_empty() && s.device.as_ref().is_some_and(|d| d.enabled)
                     && (cfg!(desktop) || (s.platform.visible && !s.platform.networks.is_empty()))
             };
             #[cfg(desktop)]
@@ -306,8 +304,11 @@ impl Receiver {
                 let _ = app.emit("cast-receiver-status", &status);
                 previous = Some(status);
             }
-            let retired = self.state().retired.take();
-            if let Some(key) = retired { control::stop_retired(&app, &key).await; }
+            let needs_maintenance = {
+                let s = self.state();
+                s.retired.is_some() || s.session.as_ref().is_some_and(transport::Session::active)
+            };
+            if needs_maintenance { control::maintain(&app).await; }
             if self.state().exiting { break; }
             // Window and connectivity events wake us immediately. Also cover
             // platforms that don't report hide/minimize or an interface loss.

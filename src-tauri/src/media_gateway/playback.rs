@@ -99,6 +99,10 @@ impl PlaybackEntries {
         self.replay = ReplaySeek::Idle;
     }
 
+    pub(crate) fn matches_entry(&self, id: i64) -> bool {
+        self.current.is_none_or(|current| current == id)
+    }
+
     pub(crate) fn end(&mut self, id: i64, reason: PlaybackEntryEnd) {
         if self.current != Some(id) {
             return;

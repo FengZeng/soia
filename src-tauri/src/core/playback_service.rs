@@ -392,6 +392,7 @@ impl PlaybackService {
         let result = applied.and_then(|()| {
                 if matches!(&command, PlaybackCommandDto::Stop) {
                     if let Some(generation) = stop_generation {
+                        crate::cast_receiver::stopped_locally(app, state);
                         state.playback_load_coordinator.execute_if_current(generation, || {
                             let snapshot = state.playback_state.update(|snapshot| {
                                 snapshot.is_playing = false;

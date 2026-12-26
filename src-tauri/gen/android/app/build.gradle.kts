@@ -46,11 +46,6 @@ android {
             )
         }
     }
-    packaging {
-        jniLibs {
-            useLegacyPackaging = true
-        }
-    }
     kotlinOptions {
         jvmTarget = "1.8"
     }
