@@ -43,9 +43,27 @@ export const extractAppThemeFromSettingGroups = (
     groups?: StoredSettingGroupLike[],
 ): AppTheme => getThemeFromSettingValue(extractThemeSettingValue(groups));
 
+let androidNightMode: MediaQueryList | undefined;
+
+// Some toolbar icons have explicit light-theme styles. Keep them in sync
+// with Android's system bars when the user selects System (Auto).
+const applyAndroidNightMode = ({ matches }: MediaQueryList | MediaQueryListEvent) => {
+    document.documentElement.dataset.theme = matches ? "dark" : "light";
+};
+
 export const applyAppTheme = (theme: AppTheme) => {
     if (typeof document === "undefined") return;
     const root = document.documentElement;
+    if (root.dataset.platform === "android") {
+        androidNightMode?.removeEventListener("change", applyAndroidNightMode);
+        if (theme === "system") {
+            androidNightMode ??= window.matchMedia("(prefers-color-scheme: dark)");
+            androidNightMode.addEventListener("change", applyAndroidNightMode);
+            root.style.colorScheme = "";
+            applyAndroidNightMode(androidNightMode);
+            return;
+        }
+    }
     if (theme === "system") {
         root.removeAttribute("data-theme");
         root.style.colorScheme = "";

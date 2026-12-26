@@ -194,6 +194,19 @@ pub extern "system" fn Java_com_soia_player_MainActivity_nativeOnSurfaceDestroye
     state().bound = None;
 }
 
+pub(crate) fn set_system_bar_theme(theme: &str) {
+    let theme = theme.to_owned();
+    tauri::wry::prelude::dispatch(move |env, activity, _| {
+        let result = env.new_string(theme).and_then(|name| {
+            env.call_method(activity, "setSystemBarTheme", "(Ljava/lang/String;)V", &[(&name).into()])
+        });
+        if let Err(error) = result {
+            let _ = env.exception_clear();
+            warn!("Failed to set Android system bar theme: {error}");
+        }
+    });
+}
+
 pub(crate) fn set_immersive_mode(enabled: bool) {
     tauri::wry::prelude::dispatch(move |env, activity, _| {
         if let Err(error) = env.call_method(activity, "setImmersiveMode", "(Z)V", &[enabled.into()]) {

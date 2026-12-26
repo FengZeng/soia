@@ -20,14 +20,10 @@ const isCompactModeEnabled = (groups?: StoredSettingGroupLike[]): boolean => {
     return DEFAULT_COMPACT_MODE_ENABLED;
 };
 
-export const applyWindowDecorationsFromSettingGroups = async (
-    groups?: StoredSettingGroupLike[],
+const applyDesktopDecorations = async (
+    platform: string | undefined,
+    compactModeEnabled: boolean,
 ) => {
-    if (typeof window === "undefined") return;
-    const platform = document.documentElement.dataset.platform;
-    if (platform === "android") return;
-    const compactModeEnabled = isCompactModeEnabled(groups);
-    const theme = extractAppThemeFromSettingGroups(groups);
     const isMacPlatform = platform === "macos";
     const isLinuxPlatform = platform === "linux";
     const shouldEnableDecorations = compactModeEnabled
@@ -64,6 +60,18 @@ export const applyWindowDecorationsFromSettingGroups = async (
                 error,
             });
         }
+    }
+};
+
+export const applyWindowDecorationsFromSettingGroups = async (
+    groups?: StoredSettingGroupLike[],
+) => {
+    if (typeof window === "undefined") return;
+    const platform = document.documentElement.dataset.platform;
+    const compactModeEnabled = isCompactModeEnabled(groups);
+    const theme = extractAppThemeFromSettingGroups(groups);
+    if (platform !== "android") {
+        await applyDesktopDecorations(platform, compactModeEnabled);
     }
 
     try {

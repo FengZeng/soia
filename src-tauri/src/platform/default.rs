@@ -58,6 +58,8 @@ impl PlatformIntegration for DefaultPlatformIntegration {
 
         #[cfg(not(target_os = "windows"))]
         {
+            #[cfg(target_os = "android")]
+            crate::android_surface::set_system_bar_theme(theme.as_deref().unwrap_or("graphite"));
             let _ = (window, theme);
             Ok(())
         }

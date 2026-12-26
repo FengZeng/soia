@@ -1,6 +1,7 @@
 package com.soia.player
 
 import android.content.Context
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.SurfaceTexture
 import android.os.Bundle
@@ -13,14 +14,12 @@ import android.view.WindowManager
 import android.webkit.WebView
 import android.widget.FrameLayout
 import androidx.annotation.Keep
-import androidx.core.view.WindowCompat
-import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.WindowInsetsControllerCompat
 import kotlin.concurrent.thread
 
 @Keep
 class MainActivity : TauriActivity() {
     private var videoSurface: VideoTextureView? = null
+    private lateinit var systemBars: SystemBars
 
     override fun onCreate(savedInstanceState: Bundle?) {
         // WryActivity starts the Rust application in super.onCreate.
@@ -30,6 +29,12 @@ class MainActivity : TauriActivity() {
             Log.e("Soia", "Failed to initialize FFmpeg's Android context", error)
         }
         super.onCreate(savedInstanceState)
+        systemBars = SystemBars(window, findViewById(android.R.id.content))
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        systemBars.updateAppearance()
     }
 
     override fun onWebViewCreate(webView: WebView) {
@@ -72,7 +77,6 @@ class MainActivity : TauriActivity() {
             webView.setBackgroundColor(Color.TRANSPARENT)
             val matchParent = ViewGroup.LayoutParams.MATCH_PARENT
             val layer = FrameLayout(this).apply {
-                setBackgroundColor(Color.BLACK)
                 addView(video, FrameLayout.LayoutParams(matchParent, matchParent, Gravity.CENTER))
             }
             container.addView(layer, 0, ViewGroup.LayoutParams(matchParent, matchParent))
@@ -95,16 +99,12 @@ class MainActivity : TauriActivity() {
         window.setFlags(if (awake) flag else 0, flag)
     }
 
-    // Rust dispatches this JNI call on Wry's UI thread.
+    // Rust dispatches these JNI calls on Wry's UI thread.
+    fun setSystemBarTheme(theme: String) {
+        systemBars.setTheme(theme)
+    }
+
     fun setImmersiveMode(enabled: Boolean) {
-        WindowCompat.setDecorFitsSystemWindows(window, !enabled)
-        val controller = WindowCompat.getInsetsController(window, window.decorView)
-        val bars = WindowInsetsCompat.Type.systemBars()
-        if (enabled) {
-            controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            controller.hide(bars)
-        } else {
-            controller.show(bars)
-        }
+        systemBars.setImmersive(enabled)
     }
 }

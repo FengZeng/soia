@@ -11,12 +11,12 @@ internal class VideoTextureView(context: Context) : TextureView(context) {
     private var videoHeight = 0
 
     fun setVideoLayout(width: Int, height: Int, degrees: Int) {
+        // Keep the Surface attached while the window shows its themed background
+        // on startup, or black between files, until a frame is available.
+        alpha = if (width > 0 && height > 0) 1f else 0f
         if (width == videoWidth && height == videoHeight && rotation == degrees.toFloat()) return
         videoWidth = width
         videoHeight = height
-        // The texture retains the previous frame between files. Keep the
-        // Surface attached, but hide it while waiting for decoded dimensions.
-        alpha = if (width > 0 && height > 0) 1f else 0f
         rotation = degrees.toFloat()
         requestLayout()
     }
