@@ -12,6 +12,7 @@ mod casting;
 mod cast_receiver;
 pub mod protocol;
 mod core;
+mod diagnostics;
 mod ffmpeg;
 mod check_update;
 mod commands;
@@ -37,6 +38,7 @@ const FRONTEND_READY_EVENT: &str = "soia-frontend-ready";
 const STARTUP_WINDOW_SHOW_FALLBACK_MS: u64 = 3000;
 
 pub struct AppState {
+    pub(crate) diagnostics: Arc<diagnostics::PlaybackDiagnostics>,
     pub mpv_player: Arc<Mutex<MpvHandle>>,
     pub(crate) audio_output: audio_output::AudioOutputRuntime,
     pub pending_play_history_entry: Mutex<Option<store::play_history::PlayHistoryEntry>>,
@@ -233,19 +235,19 @@ fn with_now_playing_mut<R>(
 }
 
 fn mpv_command_checked(mpv: &MpvHandle, args: &[&str]) -> AppResult<()> {
-    mpv_command_with_entry(mpv, args).map(|_| ())
+    mpv_command_with_entry(mpv, args, None).map(|_| ())
 }
 
-fn mpv_command_with_entry(mpv: &MpvHandle, args: &[&str]) -> AppResult<Option<i64>> {
+fn mpv_command_with_entry(mpv: &MpvHandle, args: &[&str], trace: Option<diagnostics::GatewayTrace>) -> AppResult<Option<i64>> {
     let rewritten_args = rewrite_mpv_command_urls(args)?;
     let command_args: Vec<&str> = rewritten_args
         .as_ref()
         .map(|args| args.iter().map(String::as_str).collect())
         .unwrap_or_else(|| args.to_vec());
-    mpv_command_direct_checked(mpv, &command_args)
+    mpv_command_direct_checked(mpv, &command_args, trace)
 }
 
-fn mpv_command_direct_checked(mpv: &MpvHandle, args: &[&str]) -> AppResult<Option<i64>> {
+fn mpv_command_direct_checked(mpv: &MpvHandle, args: &[&str], trace: Option<diagnostics::GatewayTrace>) -> AppResult<Option<i64>> {
     let replaces_current = loadfile_replaces_current(args);
     #[cfg(target_os = "android")]
     if replaces_current {
@@ -257,6 +259,9 @@ fn mpv_command_direct_checked(mpv: &MpvHandle, args: &[&str]) -> AppResult<Optio
     } else {
         None
     };
+    if let Some(activation) = &download_speed_activation {
+        activation.bind_diagnostics(trace);
+    }
     let download_speed_generation = if args.first().copied() == Some("seek") {
         crate::media_gateway::begin_download_speed_generation()
     } else {
@@ -481,6 +486,9 @@ fn handle_run_event(app_handle: &tauri::AppHandle, event: tauri::RunEvent) {
             #[cfg(desktop)]
             ytdlp::downloads::shutdown();
             cleanup_casting_on_exit(app_handle);
+            if let Some(state) = app_handle.try_state::<AppState>() {
+                state.diagnostics.shutdown();
+            }
             log::logger().flush();
         }
         #[cfg(any(target_os = "macos", target_os = "ios"))]

@@ -16,7 +16,7 @@ use log::{debug, info, warn};
 use std::ffi::{c_void, CStr, CString};
 use std::os::raw::{c_char, c_int};
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use std::path::PathBuf;
@@ -46,6 +46,7 @@ const MPV_INITIAL_OPTIONS: &[(&str, &str)] = &[
 pub struct MpvHandle {
     ctx: AtomicPtr<c_void>,
     log_reader: Mutex<Option<MpvLogReader>>,
+    diagnostics: Arc<OnceLock<Weak<crate::diagnostics::PlaybackDiagnostics>>>,
     is_playing: Arc<AtomicBool>,
     is_rendering: Arc<AtomicBool>,
     eof_reached: Arc<AtomicBool>,
@@ -170,6 +171,10 @@ unsafe fn loadfile_with_entry_id(ctx: *mut c_void, args: *const *const c_char) -
 }
 
 impl MpvHandle {
+    pub(crate) fn attach_diagnostics(&self, diagnostics: &Arc<crate::diagnostics::PlaybackDiagnostics>) {
+        let _ = self.diagnostics.set(Arc::downgrade(diagnostics));
+    }
+
     fn ctx_ptr(&self) -> *mut c_void {
         self.ctx.load(Ordering::Acquire)
     }
@@ -199,7 +204,8 @@ impl MpvHandle {
             );
         }
 
-        let mut log_reader = unsafe { MpvLogReader::subscribe(ctx) };
+        let diagnostics = Arc::default();
+        let mut log_reader = unsafe { MpvLogReader::subscribe(ctx, Arc::clone(&diagnostics)) };
         if let Some(config_path) = mpv_config_path.filter(|path| path.is_file()) {
             set_initial_option(ctx, "msg-level", crate::logging::mpv_msg_level());
             match CString::new(config_path.to_string_lossy().as_bytes()) {
@@ -315,6 +321,7 @@ impl MpvHandle {
         let handle = MpvHandle {
             ctx: AtomicPtr::new(ctx),
             log_reader: Mutex::new(log_reader),
+            diagnostics,
             is_playing: Arc::new(AtomicBool::new(false)),
             is_rendering: Arc::new(AtomicBool::new(false)),
             eof_reached: Arc::new(AtomicBool::new(false)),
@@ -388,6 +395,11 @@ impl MpvHandle {
         let ctx = self.ctx_ptr();
         if ctx.is_null() {
             return (-1, None);
+        }
+        if args.first() == Some(&"seek") {
+            if let Some(log) = self.diagnostics.get().and_then(Weak::upgrade) {
+                log.before_seek(unsafe { super::telemetry::frame_drops(ctx) });
+            }
         }
         if args.first() != Some(&"loadfile") {
             return (unsafe { mpv_command(ctx, raw_args.as_ptr()) }, None);
@@ -636,7 +648,7 @@ mod tests {
             let ctx = mpv_create();
             assert!(!ctx.is_null());
             let _player = HeadlessPlayer(ctx);
-            let mut reader = MpvLogReader::subscribe(ctx).unwrap();
+            let mut reader = MpvLogReader::subscribe(ctx, Arc::default()).unwrap();
             assert!(mpv_load_config_file(ctx, config.as_ptr()) >= 0);
             set_mpv_initial_options(ctx, &Default::default());
             for (name, value) in [("vo", "null"), ("ao", "null"), ("msg-level", "all=warn")] {

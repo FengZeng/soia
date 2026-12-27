@@ -18,7 +18,11 @@ struct DownloadSpeedSample {
 
 #[derive(Clone)]
 pub(crate) struct DownloadSpeedMeter {
+    pub(super) trace: Option<crate::diagnostics::GatewayTrace>,
     generation: u64,
+    // During an in-cache seek mpv keeps the existing reader. A new reader's
+    // first bytes end this grace period for this track only.
+    continuing: Option<(u64, Instant)>,
     generation_started_at: Instant,
     last_download_at: Option<Instant>,
     samples: VecDeque<DownloadSpeedSample>,
@@ -33,7 +37,9 @@ pub(crate) fn new_download_speed_meter() -> DownloadSpeedMeterHandle {
 impl Default for DownloadSpeedMeter {
     fn default() -> Self {
         Self {
+            trace: None,
             generation: 0,
+            continuing: None,
             generation_started_at: Instant::now(),
             last_download_at: None,
             samples: VecDeque::new(),
@@ -59,10 +65,16 @@ impl DownloadSpeedMeter {
         started_at: Instant,
         finished_at: Instant,
     ) {
-        if generation != self.generation || bytes == 0 {
-            return;
-        }
+        if bytes == 0 { return; }
         let started_at = started_at.min(finished_at);
+        if generation != self.generation {
+            let Some((oldest, seek)) = self.continuing else { return };
+            if generation < oldest || generation > self.generation || started_at < seek { return; }
+            // Several seeks can be coalesced without opening a new stream.
+            self.continuing = Some((generation, seek));
+        } else {
+            self.continuing = None;
+        }
         let starts_new_burst = self.last_download_at.is_none()
             || self.last_download_at.is_some_and(|last_download_at| {
                 started_at
@@ -118,8 +130,15 @@ impl DownloadSpeedMeter {
         self.begin_generation_at(Instant::now())
     }
 
+    pub(super) fn begin_seek(&mut self, at: Instant) {
+        let oldest = self.continuing.map_or(self.generation, |(oldest, _)| oldest);
+        self.begin_generation_at(at);
+        self.continuing = Some((oldest, at));
+    }
+
     fn begin_generation_at(&mut self, now: Instant) -> u64 {
         self.generation = self.generation.wrapping_add(1);
+        self.continuing = None;
         self.generation_started_at = now;
         self.last_download_at = None;
         self.samples.clear();
@@ -160,17 +179,21 @@ impl DownloadSpeedSample {
 
 #[derive(Clone)]
 pub(super) struct DownloadSpeedRecorder {
+    pub(super) trace: Option<crate::diagnostics::GatewayTrace>,
     meter: DownloadSpeedMeterHandle,
     generation: u64,
 }
 
 impl DownloadSpeedRecorder {
     pub(super) fn new(meter: DownloadSpeedMeterHandle) -> Self {
-        let generation = meter.lock().map(|meter| meter.generation).unwrap_or(0);
-        Self { meter, generation }
+        let (generation, trace) = meter.lock().map(|m| (m.generation, m.trace.clone())).unwrap_or_default();
+        Self { meter, generation, trace }
     }
 
     pub(super) fn record_transfer(&self, bytes: usize, started_at: Instant, finished_at: Instant) {
+        if bytes != 0 {
+            if let Some(trace) = &self.trace { trace.received(finished_at); }
+        }
         if let Ok(mut meter) = self.meter.lock() {
             meter.record_transfer(self.generation, bytes, started_at, finished_at);
         }

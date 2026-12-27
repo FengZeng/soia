@@ -6,7 +6,7 @@ use std::io::Read;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 use url::Url;
 
 mod bilibili_audio;
@@ -172,8 +172,9 @@ fn extraction_args(
 // Begin before checking the executable so even a skipped extraction is visible.
 // The player reports a fallback only if it actually submits the original URL.
 async fn log_resolution<T>(
-    kind: &str,
-    backend: &str,
+    diagnostics: Option<&crate::diagnostics::PlaybackDiagnostics>,
+    kind: &'static str,
+    backend: &'static str,
     raw_url: &str,
     generation: Option<u64>,
     resolve: impl std::future::Future<Output = Result<T, String>>,
@@ -183,12 +184,19 @@ async fn log_resolution<T>(
     let attempt = generation.map(|id| format!(" generation={id}")).unwrap_or_default();
     let started = Instant::now();
     info!("Resolving {kind}{attempt} origin={origin} backend={backend}");
+    if let (Some(diagnostics), Some(generation)) = (diagnostics, generation) {
+        diagnostics.resolving(generation, kind, backend);
+    }
     let result = resolve.await;
     let elapsed_ms = started.elapsed().as_millis();
+    let outcome = result.as_ref().map(count).map_err(|error| error::failure_diagnosis(error).0);
+    if let (Some(diagnostics), Some(generation)) = (diagnostics, generation) {
+        diagnostics.resolved(generation, kind, backend, elapsed_ms, outcome);
+    }
     match &result {
-        Ok(value) => {
+        Ok(_) => {
             let unit = if kind == "playlist" { "entries" } else { "streams" };
-            info!("Resolved {kind}{attempt} elapsed_ms={elapsed_ms} {unit}={} backend={backend}", count(value));
+            info!("Resolved {kind}{attempt} elapsed_ms={elapsed_ms} {unit}={} backend={backend}", outcome.unwrap_or_default());
         }
         Err(detail) => {
             let (reason, _) = error::failure_diagnosis(detail);
@@ -218,7 +226,8 @@ pub(crate) async fn resolve_playlist(
             None => extract_playlist(app, raw_url, settings).await,
         }
     };
-    log_resolution("playlist", backend, raw_url, generation, resolve, |list| list.entries.len()).await
+    let diagnostics = app.try_state::<crate::AppState>().map(|s| s.diagnostics.clone());
+    log_resolution(diagnostics.as_deref(), "playlist", backend, raw_url, generation, resolve, |list| list.entries.len()).await
 }
 
 async fn extract_playlist(
@@ -373,7 +382,8 @@ pub(crate) async fn try_resolve(
             _ => extract_media(app, raw_url, settings, false).await,
         }
     };
-    log_resolution("media", backend, raw_url, generation, resolve, |media| media.streams.len())
+    let diagnostics = app.try_state::<crate::AppState>().map(|s| s.diagnostics.clone());
+    log_resolution(diagnostics.as_deref(), "media", backend, raw_url, generation, resolve, |media| media.streams.len())
         .await.map(Some).map_err(|detail| format_failure_message(&detail))
 }
 
@@ -1331,7 +1341,7 @@ mod tests {
             let settings = YtdlpSettings::new(None, None, YtdlpFormatSettings::default());
             let log = |kind, generation, result: Result<usize, String>| {
                 let backend = if generation == Some(3) { "yt-resolver" } else { "local-yt-dlp" };
-                super::log_resolution(kind, backend, url, generation, std::future::ready(result), |count| *count)
+                super::log_resolution(None, kind, backend, url, generation, std::future::ready(result), |count| *count)
                     .now_or_never().unwrap()
             };
             assert!(log("media", Some(1), configured_binary(&settings).map(|_| 1)).is_err());

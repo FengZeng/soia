@@ -96,9 +96,10 @@ impl Plan<'_> {
     // still use the ordinary relay before we have sent any headers to mpv.
     pub(super) async fn open(
         self, client: &Client, upstream: &HttpUpstream, original: Option<&str>,
+        trace: Option<&crate::diagnostics::GatewayTrace>, stats: &mut crate::diagnostics::FetchStats,
     ) -> Result<(Response, Option<Self>), String> {
         let request = self.first_header();
-        let reason = match HttpMediaSourceBackend::fetch_track(client, upstream, Some(&request), 0).await {
+        let reason = match HttpMediaSourceBackend::fetch_track(client, upstream, Some(&request), 0, stats).await {
             Ok(response) if matches!(response.status().as_u16(), 401 | 403 | 410) => {
                 return Ok((response, None));
             }
@@ -109,7 +110,10 @@ impl Plan<'_> {
             Err(error) => error,
         };
         warn!("YouTube range fallback track={} itag={} request={request} reason={reason}", self.track.kind, self.track.itag);
-        let response = HttpMediaSourceBackend::fetch_track(client, upstream, original, 0).await?;
+        if let Some(trace) = trace {
+            trace.range_recovery(self.track.kind, self.requested.start, "fallback", stats.error.or(Some("range_rejected")));
+        }
+        let response = HttpMediaSourceBackend::fetch_track(client, upstream, original, 0, stats).await?;
         Ok((response, None))
     }
 
@@ -167,7 +171,11 @@ impl Plan<'_> {
                 let started = Instant::now();
                 // The opening request already logged the resolver track. Internal
                 // chunks only need the range trace and final status observation.
-                let result = fetch_remote(client, upstream, Some(&request)).await;
+                let mut stats = crate::diagnostics::FetchStats::default();
+                let result = fetch_remote(client, upstream, Some(&request), &mut stats).await;
+                if let Some(trace) = &recorder.trace {
+                    trace.response(Some(track), Some(&request), result.as_ref().ok().map(|r| r.status().as_u16()), started.elapsed(), 0, stats);
+                }
                 if let Ok(response) = &result {
                     upstream.observe_final_status(response);
                     if matches!(response.status().as_u16(), 401 | 403 | 410) {
@@ -194,6 +202,10 @@ impl Plan<'_> {
             if let Some(reason) = failure {
                 // Headers are already committed. Resume once at the first
                 // unwritten byte, or close a truncated response for FFmpeg.
+                if let Some(trace) = &recorder.trace {
+                    let action = if resume || offset > end { "exhausted" } else { "reconnect" };
+                    trace.range_recovery(track, offset, action, None);
+                }
                 if resume || offset > end {
                     return Err(format!("YouTube track={track} itag={itag} offset={offset} failed: {reason}"));
                 }
@@ -233,7 +245,7 @@ impl Transfer<'_> {
                 break Some("body exceeds declared range".into());
             }
             let received = Instant::now();
-            if tracing && first_byte.is_none() {
+            if first_byte.is_none() {
                 first_byte = Some(received.duration_since(self.started).as_millis());
             }
             recorder.record_transfer(chunk.len(), before, received);
@@ -243,6 +255,10 @@ impl Transfer<'_> {
             }
             *offset += chunk.len() as u64;
         };
+        if let Some(trace) = &recorder.trace {
+            trace.youtube_range(self.track.kind, self.part.start, *offset - self.part.start,
+                first_byte, self.started.elapsed().as_millis(), self.resume, failure.is_some());
+        }
         if !tracing { return Ok(failure); }
         let elapsed = self.started.elapsed();
         let bytes = *offset - self.part.start;

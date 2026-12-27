@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 struct SurfaceState {
     player: Weak<Mutex<MpvHandle>>,
+    diagnostics: Weak<crate::diagnostics::PlaybackDiagnostics>,
     current: Option<GlobalRef>,
     // mpv borrows this jobject until we replace or clear wid.
     bound: Option<GlobalRef>,
@@ -17,6 +18,7 @@ struct SurfaceState {
 
 static SURFACE: Mutex<SurfaceState> = Mutex::new(SurfaceState {
     player: Weak::new(),
+    diagnostics: Weak::new(),
     current: None,
     bound: None,
     size: (0, 0),
@@ -28,8 +30,20 @@ fn state() -> MutexGuard<'static, SurfaceState> {
     SURFACE.lock().unwrap_or_else(|err| err.into_inner())
 }
 
-pub(crate) fn set_player(player: &Arc<Mutex<MpvHandle>>) {
-    state().player = Arc::downgrade(player);
+pub(crate) fn set_player(player: &crate::AppState) {
+    let mut surface = state();
+    surface.player = Arc::downgrade(&player.mpv_player);
+    surface.diagnostics = Arc::downgrade(&player.diagnostics);
+    if surface.current.is_some() {
+        player.diagnostics.surface("surface.available", surface.size.0, surface.size.1);
+    }
+}
+
+fn record_surface(event: &'static str) {
+    let surface = state();
+    if let Some(diagnostics) = surface.diagnostics.upgrade() {
+        diagnostics.surface(event, surface.size.0, surface.size.1);
+    }
 }
 
 // Read the latest values on the UI thread. A queued update can outlive the
@@ -83,6 +97,7 @@ pub(crate) fn apply_current_surface_to_mpv(mpv: &MpvHandle) -> Result<(), String
     if state().current.as_ref().map(|s| s.as_raw()) != Some(wid) {
         return Err("Android video surface changed during setup".to_string());
     }
+    record_surface("surface.bound");
     Ok(())
 }
 
@@ -117,6 +132,7 @@ pub extern "system" fn Java_com_soia_player_MainActivity_nativeOnSurfaceCreated(
         }
     };
     state().current = Some(current);
+    record_surface("surface.created");
     sync_video_state();
 }
 
@@ -136,6 +152,7 @@ pub extern "system" fn Java_com_soia_player_MainActivity_nativeOnSurfaceChanged(
         surface.player.upgrade()
     };
     let Some(player) = player else { return };
+    record_surface("surface.resized");
     // The size callback also fires after creation. Rebind an existing player
     // on resume without waiting for another loadfile or blocking Android's UI.
     tauri::async_runtime::spawn_blocking(move || {
@@ -148,6 +165,7 @@ pub extern "system" fn Java_com_soia_player_MainActivity_nativeOnSurfaceChanged(
         };
         if rebind {
             if let Err(error) = apply_current_surface_to_mpv(&mpv) {
+                record_surface("surface.failed");
                 warn!("Failed to restore Android video surface: {error}");
             }
         }
@@ -177,6 +195,7 @@ pub extern "system" fn Java_com_soia_player_MainActivity_nativeOnSurfaceDestroye
     if !state().bound.as_ref().is_some_and(matches) {
         return;
     }
+    record_surface("surface.destroyed");
     // Changing vo synchronously tears down the decoder and its Surface. Never
     // set an invalid wid while mediacodec_embed is selected (it asserts on it).
     // Leave pause and the selected tracks alone across the transition.
@@ -192,6 +211,7 @@ pub extern "system" fn Java_com_soia_player_MainActivity_nativeOnSurfaceDestroye
         return;
     }
     state().bound = None;
+    record_surface("surface.detached");
 }
 
 pub(crate) fn set_system_bar_theme(theme: &str) {

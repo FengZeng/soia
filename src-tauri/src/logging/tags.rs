@@ -8,7 +8,7 @@ pub(super) fn source_tag(target: &str) -> &str {
         Some("soia_protocol") => return "soia::remote",
         // Previously displayed as soia::mpv::handle and soia::mpv::event_loop.
         Some("soia") if target == "soia::mpv" || target.starts_with("soia::mpv::") => {}
-        Some("soia_lib") => {}
+        Some("soia_lib" | "soia_core") => {}
         _ => return target,
     }
     match (path.next(), path.next(), path.next()) {

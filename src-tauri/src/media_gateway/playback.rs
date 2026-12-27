@@ -80,19 +80,28 @@ impl PlaybackEntries {
     // In the same order as mpv's video/audio diagnostics. An absent track
     // is different from a track with no recent bytes (e.g. during a stall).
     pub(crate) fn youtube_kbps(&self) -> (Option<f64>, Option<f64>) {
+        self.sampled_rates().1
+    }
+
+    // Diagnostics are best effort. Don't wait behind a transfer or walk each
+    // two-second window twice to get aggregate and per-track rates.
+    pub(crate) fn sampled_rates(&self) -> (Option<f64>, (Option<f64>, Option<f64>)) {
         let mut rates = (None, None);
-        let Some(entry_id) = self.current else { return rates; };
-        let Ok(sources) = ACTIVE_MEDIA_SOURCES.lock() else { return rates; };
-        let Some(current) = sources.as_ref().filter(|s| s.entry_id == entry_id) else { return rates; };
+        let Some(entry_id) = self.current else { return (None, rates); };
+        let Ok(sources) = ACTIVE_MEDIA_SOURCES.try_lock() else { return (None, rates); };
+        let Some(current) = sources.as_ref().filter(|s| s.entry_id == entry_id) else { return (None, rates); };
+        let mut total = (!current.active.is_empty()).then_some(0.0);
         for backend in &current.active {
+            let bytes = backend.download_speed_meter().try_lock().ok().map(|meter| meter.speed_bps());
+            total = total.zip(bytes).map(|(sum, n)| sum + n);
             let rate = match backend.youtube_track() {
                 Some("video") => &mut rates.0,
                 Some("audio") => &mut rates.1,
                 _ => continue,
             };
-            *rate = backend.download_speed_meter().lock().ok().map(|meter| meter.speed_bps() * 0.008);
+            *rate = bytes.map(|n| n * 0.008);
         }
-        rates
+        (total, rates)
     }
 
     pub(crate) fn hls_live_status(&self) -> Option<bool> {
@@ -267,6 +276,14 @@ pub(crate) struct DownloadSpeedActivation {
 }
 
 impl DownloadSpeedActivation {
+    pub(crate) fn bind_diagnostics(&self, trace: Option<crate::diagnostics::GatewayTrace>) {
+        for backend in &self.backends {
+            if let Ok(mut meter) = backend.download_speed_meter().lock() {
+                meter.trace = trace.clone();
+            }
+        }
+    }
+
     // Until mpv accepts the load, keep the previous entry active and hold the
     // new sources here. A rejected load rolls back its meter changes on drop.
     pub(crate) fn commit(self, entry_id: Option<i64>) {
@@ -323,34 +340,38 @@ pub(crate) fn download_speed_bps() -> f64 {
 
 pub(crate) fn begin_download_speed_activation(url: &str) -> DownloadSpeedActivation {
     let backends = media_sources_for_playback_url(url);
-    let generation = reset_meters(&backends);
+    let generation = reset_meters(&backends, None);
     DownloadSpeedActivation { backends, generation }
 }
 
 pub(crate) fn begin_download_speed_generation() -> Option<DownloadSpeedGeneration> {
     // A replay seek can start reads before the event client sees SEEK. Reset
     // those meters now without pinning an idle source if the command fails.
-    let backends = {
+    let (backends, seek) = {
         let sources = ACTIVE_MEDIA_SOURCES.lock().ok()?;
         let current = sources.as_ref()?;
         if current.active.is_empty() {
-            current.at_eof.iter().filter_map(Weak::upgrade).collect()
+            (current.at_eof.iter().filter_map(Weak::upgrade).collect(), None)
         } else {
-            current.active.clone()
+            (current.active.clone(), Some(Instant::now()))
         }
     };
-    let generation = reset_meters(&backends);
+    let generation = reset_meters(&backends, seek);
     (!generation.previous_meters.is_empty()).then_some(generation)
 }
 
-fn reset_meters(backends: &[Backend]) -> DownloadSpeedGeneration {
+fn reset_meters(backends: &[Backend], seek: Option<Instant>) -> DownloadSpeedGeneration {
     let previous_meters = backends
         .iter()
         .filter_map(|backend| {
             let meter = backend.download_speed_meter().clone();
             let previous_meter = meter.lock().ok().map(|mut current_meter| {
                 let previous_meter = current_meter.clone();
-                current_meter.begin_generation();
+                if let Some(at) = seek {
+                    current_meter.begin_seek(at);
+                } else {
+                    current_meter.begin_generation();
+                }
                 previous_meter
             });
             previous_meter.map(|previous_meter| (meter, previous_meter))
@@ -446,6 +467,36 @@ mod tests {
             entries.idle();
             assert!(!entries.recheck_replay(later, || unreachable!()));
             assert!(active_backends().is_none());
+        });
+    }
+
+    #[test]
+    fn cached_seeks_keep_the_reader_until_replaced_without_carrying_old_bytes() {
+        with_playback(|_, entries| {
+            let meter = active_backends().unwrap()[0].download_speed_meter().clone();
+            let reader = DownloadSpeedRecorder::new(meter.clone());
+            let before = Instant::now();
+            reader.record_transfer(1024, before, before);
+            let rejected = begin_download_speed_generation().unwrap();
+            drop(rejected);
+            assert!(entries.sampled_rates().0.unwrap() > 0.0);
+            for _ in 0..2 {
+                begin_download_speed_generation().unwrap().commit();
+            }
+            reader.record_transfer(1024, before, Instant::now());
+            assert_eq!(entries.sampled_rates().0, Some(0.0));
+            let now = Instant::now();
+            reader.record_transfer(1024, now, now);
+            assert!(entries.sampled_rates().0.unwrap() > 0.0);
+
+            begin_download_speed_generation().unwrap().commit();
+            let replacement = DownloadSpeedRecorder::new(meter.clone());
+            let now = Instant::now();
+            replacement.record_transfer(1024, now, now);
+            reader.record_transfer(1024 * 1024, now, now);
+            assert!(entries.sampled_rates().0.unwrap() <= 4096.0);
+            let _busy = meter.lock().unwrap();
+            assert_eq!(entries.sampled_rates().0, None);
         });
     }
 

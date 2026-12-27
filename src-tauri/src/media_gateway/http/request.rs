@@ -21,6 +21,31 @@ pub(crate) enum HttpRequestError {
 }
 
 impl HttpRequestError {
+    // Never serialize a transport error or its source chain: they can include
+    // URLs, credentials and machine-specific information.
+    fn diagnostic_kind(&self) -> &'static str {
+        use std::error::Error;
+        use std::io::ErrorKind;
+        let Self::Transport(error) = self else { return "policy" };
+        if error.is_timeout() { return "timeout"; }
+        let mut cause = error.source();
+        while let Some(inner) = cause {
+            if let Some(io) = inner.downcast_ref::<std::io::Error>() {
+                match io.kind() {
+                    ErrorKind::ConnectionRefused => return "connection_refused",
+                    ErrorKind::ConnectionReset => return "connection_reset",
+                    ErrorKind::ConnectionAborted => return "connection_aborted",
+                    ErrorKind::BrokenPipe => return "broken_pipe",
+                    ErrorKind::TimedOut => return "timeout",
+                    ErrorKind::UnexpectedEof => return "unexpected_eof",
+                    _ => {}
+                }
+            }
+            cause = inner.source();
+        }
+        if error.is_connect() { "connect" } else if error.is_request() { "request" } else { "transport" }
+    }
+
     pub(crate) fn message(self) -> String {
         match self {
             Self::Transport(error) => error.to_string(),
@@ -207,11 +232,14 @@ pub(in crate::media_gateway) async fn fetch_remote(
     client: &Client,
     upstream: &HttpUpstream,
     range: Option<&str>,
+    stats: &mut crate::diagnostics::FetchStats,
 ) -> Result<Response, String> {
+    stats.error = None;
     let mut last_error = String::new();
     let mut retry_delay = FETCH_REMOTE_RETRY_DELAY;
     for attempt in 0..=FETCH_REMOTE_MAX_RETRIES {
         if attempt > 0 {
+            stats.retry(retry_delay);
             debug!(
                 "retrying fetch attempt={} delay_ms={} origin={}",
                 attempt,
@@ -239,7 +267,9 @@ pub(in crate::media_gateway) async fn fetch_remote(
                 }
                 return Ok(response);
             }
-            Err(HttpRequestError::Transport(error)) => {
+            Err(error) => {
+                stats.error = Some(error.diagnostic_kind());
+                let HttpRequestError::Transport(error) = error else { return Err(error.message()); };
                 last_error = error.to_string();
                 retry_delay = FETCH_REMOTE_RETRY_DELAY;
                 // Only retry on connection-level errors, not on HTTP-level errors.
@@ -247,13 +277,14 @@ pub(in crate::media_gateway) async fn fetch_remote(
                     break;
                 }
             }
-            Err(error) => return Err(error.message()),
         }
     }
     Err(last_error)
 }
 
-pub(in crate::media_gateway) async fn wait_until_source_available(remote_url: &str, available_at: Option<i64>) {
+pub(in crate::media_gateway) async fn wait_until_source_available(
+    remote_url: &str, available_at: Option<i64>, trace: Option<&crate::diagnostics::GatewayTrace>,
+) {
     let Some(available_at) = available_at else {
         return;
     };
@@ -271,6 +302,7 @@ pub(in crate::media_gateway) async fn wait_until_source_available(remote_url: &s
         delay.as_millis(),
         safe_origin(remote_url),
     );
+    let _waiting = trace.and_then(|trace| trace.wait(delay));
     tokio::time::sleep(delay).await;
 }
 

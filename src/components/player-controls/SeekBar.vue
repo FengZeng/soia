@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
     duration: number;
     progressPercent: number;
     bufferedPercent: number;
@@ -11,7 +11,9 @@ const props = defineProps<{
     alwaysShowScrubber?: boolean;
     disabled?: boolean;
     disabledReason?: string;
-}>();
+}>(), {
+    showHoverTooltip: true,
+});
 
 const emit = defineEmits<{
     (e: "seek", position: number): void;
@@ -173,7 +175,7 @@ onUnmounted(() => {
         @mouseleave="onMouseLeave"
     >
         <div
-            v-if="showHoverTime && props.showHoverTooltip !== false"
+            v-if="showHoverTime && props.showHoverTooltip && !props.disabled"
             class="time-tooltip"
             :style="{ left: hoverPercent + '%' }"
         >

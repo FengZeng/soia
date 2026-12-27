@@ -29,20 +29,21 @@ pub(super) struct LogWriter {
 
 enum Output {
     File(LogFile),
+    JsonLines(LogFile),
     Terminal,
 }
 
 impl Output {
     fn write_line(&mut self, line: &str) -> io::Result<()> {
         match self {
-            Self::File(file) => file.write_line(line),
+            Self::File(file) | Self::JsonLines(file) => file.write_line(line),
             Self::Terminal => writeln!(io::stderr().lock(), "{line}"),
         }
     }
 
     fn flush(&mut self) -> io::Result<()> {
         match self {
-            Self::File(file) => file.flush(),
+            Self::File(file) | Self::JsonLines(file) => file.flush(),
             Self::Terminal => io::stderr().flush(),
         }
     }
@@ -50,33 +51,42 @@ impl Output {
 
 impl LogWriter {
     pub(super) fn file(dir: &Path) -> io::Result<(PathBuf, Self)> {
+        Self::open(dir, "soia", "log", Output::File)
+    }
+
+    pub(super) fn diagnostics(dir: &Path) -> io::Result<(PathBuf, Self)> {
+        Self::open(dir, "playback", "jsonl", Output::JsonLines)
+    }
+
+    fn open(dir: &Path, name: &str, suffix: &str, output: fn(LogFile) -> Output) -> io::Result<(PathBuf, Self)> {
         // Reuse numbered slots for concurrent instances, never rotate a live log.
-        let mut path = dir.join("soia.log");
+        let mut path = dir.join(format!("{name}.{suffix}"));
         let mut instance = 1;
         let file = loop {
             match LogFile::open(&path) {
                 Ok(file) => break file,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     instance += 1;
-                    path = dir.join(format!("soia.{instance}.log"));
+                    path = dir.join(format!("{name}.{instance}.{suffix}"));
                 }
                 Err(error) => return Err(error),
             }
         };
-        Ok((path, Self::start("soia-log", Output::File(file))?))
+        Ok((path, Self::start(&format!("{name}-log"), output(file))?))
     }
 
     pub(super) fn terminal() -> io::Result<Self> {
         Self::start("soia-stderr", Output::Terminal)
     }
 
-    fn start(name: &'static str, output: Output) -> io::Result<Self> {
+    fn start(name: &str, output: Output) -> io::Result<Self> {
         let (sender, receiver) = mpsc::sync_channel(QUEUE_SIZE);
         let dropped = Arc::new(AtomicUsize::new(0));
         let count = dropped.clone();
         let failed = Arc::new(AtomicBool::new(false));
         let stopped = failed.clone();
-        let thread = thread::Builder::new().name(name.into()).spawn(move || {
+        let name = name.to_owned();
+        let thread = thread::Builder::new().name(name.clone()).spawn(move || {
             if let Err(error) = run(output, receiver, &count) {
                 // Publish failure even when the diagnostic itself blocks on stderr.
                 stopped.store(true, Ordering::Release);
@@ -144,9 +154,13 @@ fn run(mut output: Output, receiver: Receiver<Message>, dropped: &AtomicUsize) -
         }
         let lost = dropped.swap(0, Ordering::Relaxed);
         if lost > 0 {
-            output.write_line(&format_line(
-                Level::Warn, "soia", &format!("Queue full, dropped {lost} log messages"),
-            ))?;
+            let line = if matches!(output, Output::JsonLines(_)) {
+                serde_json::json!({"schema":1,"event":"diagnostics.dropped","level":"warn",
+                    "ts":chrono::Utc::now().to_rfc3339(),"count":lost}).to_string()
+            } else {
+                format_line(Level::Warn, "soia", &format!("Queue full, dropped {lost} log messages"))
+            };
+            output.write_line(&line)?;
         }
         output.flush()?;
         if let Some(ack) = done {
@@ -160,6 +174,47 @@ fn run(mut output: Output, receiver: Receiver<Message>, dropped: &AtomicUsize) -
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn playback_report_and_disk_have_identical_json_even_with_another_instance() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, writer) = LogWriter::diagnostics(dir.path()).unwrap();
+        let (second, _other) = LogWriter::diagnostics(dir.path()).unwrap();
+        assert_ne!(path, second);
+        let writer = Arc::new(writer);
+        let queue = writer.clone();
+        let diagnostics = crate::diagnostics::PlaybackDiagnostics::new(
+            move |record| queue.enqueue(record.line), "1.2.3", None, None,
+        );
+        diagnostics.requested(1, "https://example.org/private", None, None);
+        diagnostics.shutdown();
+        writer.flush(None);
+        let jsonl = fs::read_to_string(path).unwrap();
+        assert_eq!(jsonl, diagnostics.report());
+        assert!(!jsonl.contains("private"));
+        for line in jsonl.lines() {
+            let row: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(row["schema"], 1);
+        }
+    }
+
+    #[test]
+    fn json_lines_keep_their_suffix_and_queue_warnings_are_parseable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("playback.jsonl");
+        let file = LogFile::open(&path).unwrap();
+        let (sender, receiver) = mpsc::sync_channel(2);
+        let (done, _) = mpsc::sync_channel(1);
+        sender.send(Message::Line(r#"{"event":"test"}"#.into())).unwrap();
+        sender.send(Message::Flush { panic: None, done }).unwrap();
+        drop(sender);
+        run(Output::JsonLines(file), receiver, &AtomicUsize::new(12)).unwrap();
+        let _next_run = LogFile::open(&path).unwrap();
+        let contents = fs::read_to_string(dir.path().join("playback.prev.jsonl")).unwrap();
+        let events = contents.lines().map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap()).collect::<Vec<_>>();
+        assert_eq!(events[1]["event"], "diagnostics.dropped");
+        assert_eq!(events[1]["count"], 12);
+    }
 
     #[test]
     fn reports_dropped_lines_when_a_full_queue_drains() {

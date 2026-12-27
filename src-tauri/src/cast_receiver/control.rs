@@ -40,6 +40,7 @@ impl Player for Core<'_> {
 impl Core<'_> {
     fn clear(&self) {
         let (_, cancelled) = self.1.playback_load_coordinator.cancel();
+        self.1.diagnostics.cancel_pending(cancelled.generation);
         clear_snapshot(self.0, self.1);
         crate::commands::playback::publish_source_load_cancelled(self.0, cancelled);
     }

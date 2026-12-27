@@ -463,6 +463,7 @@ pub(crate) fn load(
     load_options: &[String],
     options: PlaybackLoadOptions,
     command_mode: LoadCommandMode,
+    trace: crate::diagnostics::GatewayTrace,
 ) -> Result<Option<i64>, String> {
     if let Some((required_protocol, _)) = crate::media_gateway::network_disc_device(playback_url) {
         let protocols = mpv.get_property_string("protocol-list").unwrap_or_default();
@@ -478,8 +479,8 @@ pub(crate) fn load(
     );
     let command_refs: Vec<&str> = command_args.iter().map(String::as_str).collect();
     let entry_id = match command_mode {
-        LoadCommandMode::Normal => crate::mpv_command_with_entry(mpv, &command_refs)?,
-        LoadCommandMode::Direct => mpv_command_direct_checked(mpv, &command_refs)?,
+        LoadCommandMode::Normal => crate::mpv_command_with_entry(mpv, &command_refs, Some(trace))?,
+        LoadCommandMode::Direct => mpv_command_direct_checked(mpv, &command_refs, Some(trace))?,
     };
     mpv_command_checked(
         mpv,

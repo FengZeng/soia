@@ -313,6 +313,10 @@ fn media_error(message: &str) -> CastErrorDto {
 }
 
 pub(crate) fn emit_cast_snapshot(app: &tauri::AppHandle, snapshot: &CastSnapshotDto) {
+    if let Some(state) = app.try_state::<AppState>() {
+        let target = PlaybackOutputTarget::from_cast_snapshot(snapshot);
+        state.diagnostics.cast(snapshot, matches!(target, PlaybackOutputTarget::Cast { .. }));
+    }
     if let Err(error) = app.emit(CAST_SNAPSHOT_EVENT, snapshot) {
         log::warn!("failed to emit cast snapshot: {error}");
     }

@@ -88,7 +88,7 @@ pub(crate) fn setup(app: &mut tauri::App) -> Result<(), Box<dyn Error>> {
 
     app.manage(build_app_state(mpv_player_handle, audio_settings, cast_receiver));
     #[cfg(target_os = "android")]
-    crate::android_surface::set_player(&app.state::<AppState>().mpv_player);
+    crate::android_surface::set_player(&app.state::<AppState>());
     app.manage(crate::platform::new_platform_state());
 
     initialize_navigation_state_from_core(app);
@@ -138,8 +138,15 @@ fn build_app_state(
     audio_settings: crate::audio_output::AudioSettings,
     cast_receiver: crate::cast_receiver::Receiver,
 ) -> AppState {
+    let diagnostics = Arc::new(crate::diagnostics::PlaybackDiagnostics::new(
+        crate::logging::write_diagnostic, env!("CARGO_PKG_VERSION"),
+        mpv_player_handle.get_property_string("mpv-version").ok().as_deref(),
+        mpv_player_handle.get_property_string("ffmpeg-version").ok().as_deref(),
+    ));
+    mpv_player_handle.attach_diagnostics(&diagnostics);
     let mpv_player = Arc::new(Mutex::new(mpv_player_handle));
     AppState {
+        diagnostics,
         playback_service: crate::core::playback_service::PlaybackService::new(mpv_player.clone()),
         casting_service: crate::casting::CastingService::new(vec![
             Arc::new(crate::casting::DlnaRendererAdapter::new()),

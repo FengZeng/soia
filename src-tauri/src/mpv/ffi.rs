@@ -250,6 +250,7 @@ unsafe extern "C" {
     pub(super) fn mpv_error_string(error: c_int) -> *const c_char;
     pub(super) fn mpv_get_property_string(ctx: *mut c_void, name: *const c_char) -> *mut c_char;
     pub(super) fn mpv_get_property(ctx: *mut c_void, name: *const c_char, format: mpv_format, data: *mut c_void) -> c_int;
+    pub(super) fn mpv_get_property_async(ctx: *mut c_void, reply_userdata: u64, name: *const c_char, format: mpv_format) -> c_int;
     pub(super) fn mpv_free_node_contents(node: *mut mpv_node);
     pub(super) fn mpv_free(data: *mut c_void);
 }

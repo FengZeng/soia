@@ -269,6 +269,7 @@ fn publish_source_load_attempt_started(
     request_id: Option<&str>,
     continuation_of: Option<u64>,
 ) {
+    state.diagnostics.requested(generation, playback_key, request_id, continuation_of);
     let snapshot = state.playback_state.update(|snapshot| {
         snapshot.set_youtube_refresh(continuation_of);
         snapshot.source_loading = true;
@@ -326,6 +327,7 @@ async fn fail_visible_preparation<T>(
 ) -> Result<T, String> {
     let _admission = state.playback_command_lock.lock().await;
     state.playback_load_coordinator.execute_if_current(generation, || {
+        state.diagnostics.finish(generation, "failed", "source_preparation_failed");
         let snapshot = apply_preparation_failure(
             &state.playback_state, PlaybackService::current_output_target(state), key, &error,
             || with_mpv_state(state, |mpv| crate::mpv_command_checked(mpv, &["stop"])),
@@ -1058,11 +1060,18 @@ pub(crate) async fn prepare_source_load(
     generation: u64,
     target: SourceLoadTarget<'_>,
 ) -> Result<Option<PreparedSourceLoad>, String> {
+    state.diagnostics.requested(generation, &payload.key_or_url, payload.request_id.as_deref(), None);
     let started = Instant::now();
     let result = state.playback_load_coordinator.run_until_current(generation,
         prepare_source_load_inner(app, state, payload, generation, target),
     ).await.unwrap_or(Ok(None));
     let elapsed_ms = started.elapsed().as_millis();
+    match &result {
+        Ok(Some(source)) => state.diagnostics.prepared(generation, &source.source_key, elapsed_ms,
+            source.prepared.resolution_error.is_some(), source.prepared.is_local_download),
+        Ok(None) => state.diagnostics.finish(generation, "superseded", "new_request"),
+        Err(_) => state.diagnostics.finish(generation, "failed", "source_preparation_failed"),
+    }
     match &result {
         Ok(Some(source)) if source.prepared.resolution_error.is_some() => {
             log::info!("Original URL prepared generation={generation} elapsed_ms={elapsed_ms}");
@@ -1306,6 +1315,7 @@ pub(crate) fn commit_source_load_locked(
                     &mpv_load_options,
                     load_options,
                     prepared.command_mode,
+                    state.diagnostics.gateway(generation),
                 )
             }) {
                 Ok(entry_id) => {
@@ -1313,7 +1323,8 @@ pub(crate) fn commit_source_load_locked(
                         generation, entry_id, key: source_key.clone(), deferred_start, local_hls_live, youtube_attempt,
                         receiver_live: receiver.map(|options| options.live),
                     });
-                    drop(pending_loads);
+                    // START_FILE consumes this queue. Publish the diagnostic binding
+                    // before releasing the entry so even a very fast load is ordered.
                     {
                         let mut current_playback_key = state
                             .current_playback_key
@@ -1348,6 +1359,9 @@ pub(crate) fn commit_source_load_locked(
                             PlaybackService::apply_cast_presentation(snapshot, cast, Some(cast.position), true);
                         }
                     });
+                    state.diagnostics.committed(generation, entry_id, snapshot.playback_session_id.as_deref(),
+                        snapshot.revision, resume_position, auto_play, cast.is_some(), prepared.is_live_playback);
+                    drop(pending_loads);
                     if let Err(error) = app.emit("playback-snapshot", snapshot) {
                         log::warn!("failed to emit loaded source snapshot: {error}");
                     }
@@ -1365,6 +1379,7 @@ pub(crate) fn commit_source_load_locked(
                         dispatch_started.elapsed().as_millis()
                     );
                     drop(pending_loads);
+                    state.diagnostics.finish(generation, "failed", "load_command_failed");
                     publish_source_load_state(
                         &app,
                         &state,
@@ -1427,6 +1442,12 @@ pub(crate) fn try_playback_fallback(
         });
     }
     failure.apply(&mut fallback);
+    let (reason, status) = match failure {
+        PlaybackFailure::Denied { status, .. } => ("stream_denied", Some(status)),
+        PlaybackFailure::Open => ("open_failed", None),
+        PlaybackFailure::Ended { .. } => ("stream_failed", None),
+    };
+    state.diagnostics.interrupted(generation, reason, status, fallback.resume_position);
     // A denied stream is admitted by the event loop under playback_command_lock.
     // Reserve the continuation before releasing it so a cast cannot take over
     // between consuming the single retry and announcing the replacement load.
@@ -1472,6 +1493,7 @@ async fn retry_download_playback_online(
         };
         generation
     };
+    let started_at = Instant::now();
     // Use the normal network resolver without checking the filesystem cache again.
     let prepared = state.playback_load_coordinator.run_until_current(
         generation,
@@ -1487,6 +1509,7 @@ async fn retry_download_playback_online(
     let _admission_lock = state.playback_command_lock.lock().await;
     if PlaybackService::current_output_target(&state) != PlaybackOutputTarget::LocalMpv {
         state.playback_load_coordinator.execute_if_current(generation, || {
+            state.diagnostics.finish(generation, "cancelled", "output_changed");
             publish_source_load_state(app, &state, false, None, None);
         });
         return;
@@ -1494,6 +1517,7 @@ async fn retry_download_playback_online(
     let prepared = match prepared {
         Ok(prepared) => prepared,
         Err(error) => {
+            state.diagnostics.finish(generation, "failed", "retry_preparation_failed");
             let _ = source_load_error_or_superseded(app, &state, generation, &playback_key, error, true);
             return;
         }
@@ -1501,6 +1525,8 @@ async fn retry_download_playback_online(
     if let Some(error) = prepared.resolution_error.as_ref() {
         state.playback_load_coordinator.record_resolution_error(generation, error.clone());
     }
+    state.diagnostics.prepared(generation, &playback_key, started_at.elapsed().as_millis(),
+        prepared.resolution_error.is_some(), prepared.is_local_download);
     let effective_title = title.or_else(|| prepared.title.clone());
     let _ = commit_source_load_locked(app, &state, PreparedSourceLoad {
         generation,

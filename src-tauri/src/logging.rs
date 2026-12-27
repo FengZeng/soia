@@ -30,6 +30,7 @@ struct Logger {
     filter_revision: AtomicUsize,
     stderr: Option<LogWriter>,
     file: OnceLock<(PathBuf, LogWriter)>,
+    diagnostics: OnceLock<LogWriter>,
     file_level: AtomicUsize,
 }
 
@@ -40,7 +41,22 @@ impl Logger {
             filter_revision: AtomicUsize::new(0),
             stderr: LogWriter::terminal().ok(),
             file: OnceLock::new(),
+            diagnostics: OnceLock::new(),
             file_level: AtomicUsize::new(Level::Info as usize),
+        }
+    }
+
+    fn write_diagnostic(&self, record: crate::diagnostics::DiagnosticRecord) {
+        if let Some(writer) = self.diagnostics.get().filter(|writer| writer.active()) {
+            writer.enqueue(record.line);
+        }
+        if let Some(link) = record.link {
+            let level = match record.level { "error" => Level::Error, "warn" => Level::Warn, _ => Level::Info };
+            if level as usize <= self.file_level.load(Ordering::Relaxed) {
+                if let Some((_, writer)) = self.active_file() {
+                    writer.enqueue(format_line(level, "soia::diagnostics", &link).into());
+                }
+            }
         }
     }
 
@@ -54,7 +70,7 @@ impl Logger {
         }
         // Verbose dependency logs can include full request headers and payloads.
         let module = metadata.target().split("::").next();
-        if metadata.level() > Level::Warn && !matches!(module, Some("soia" | "soia_lib" | "soia_protocol" | "mpv")) {
+        if metadata.level() > Level::Warn && !matches!(module, Some("soia" | "soia_lib" | "soia_core" | "soia_protocol" | "mpv")) {
             return None;
         }
         self.active_file().map(|(_, writer)| writer)
@@ -81,6 +97,11 @@ impl Logger {
         match level {
             Some(Level::Trace) => "all=trace",
             Some(Level::Debug) => "all=debug",
+            // Seek queue, timeline completion and first-frame observations
+            // are verbose in libmpv. File and terminal filters still apply.
+            Some(Level::Info) if file_level == Level::Info as usize
+                && self.diagnostics.get().is_some_and(LogWriter::active) =>
+                "all=info,cplayer=v,timeline=v,lavf=v,mkv=v,demux=v",
             Some(Level::Info) => "all=info",
             Some(Level::Warn) => "all=warn",
             Some(Level::Error) => "all=error",
@@ -114,6 +135,7 @@ impl Log for Logger {
     }
 
     fn flush(&self) {
+        flush_diagnostics();
         if let Some((_, writer)) = self.active_file() {
             writer.flush(None);
         }
@@ -155,6 +177,7 @@ pub(crate) fn init() {
     log::set_max_level(LOGGER.terminal.filter());
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        flush_diagnostics();
         let raw = info.to_string();
         let line = format_line(Level::Error, "soia::panic", &raw);
         if let Some((_, writer)) = LOGGER.active_file() {
@@ -171,10 +194,26 @@ pub(crate) fn init() {
     }));
 }
 
+pub(crate) fn write_diagnostic(record: crate::diagnostics::DiagnosticRecord) {
+    LOGGER.write_diagnostic(record);
+}
+
+fn flush_diagnostics() {
+    if let Some(writer) = LOGGER.diagnostics.get().filter(|writer| writer.active()) {
+        writer.flush(None);
+    }
+}
+
 pub(crate) fn start_file(app: &tauri::AppHandle) {
     let level = resolve_level(app, None);
-    let result = app.path().app_log_dir().map_err(std::io::Error::other)
-        .and_then(|dir| LogWriter::file(&dir));
+    let dir = match app.path().app_log_dir() {
+        Ok(dir) => dir,
+        Err(error) => {
+            log::warn!("Could not locate log directory: {error}");
+            return;
+        }
+    };
+    let result = LogWriter::file(&dir);
     match result {
         Ok(writer) => {
             let _ = LOGGER.file.set(writer);
@@ -186,6 +225,10 @@ pub(crate) fn start_file(app: &tauri::AppHandle) {
             );
         }
         Err(error) => log::warn!("Could not start file logging: {error}"),
+    }
+    match LogWriter::diagnostics(&dir) {
+        Ok((_, writer)) => { let _ = LOGGER.diagnostics.set(writer); }
+        Err(error) => log::warn!("Could not start playback diagnostics: {error}"),
     }
 }
 

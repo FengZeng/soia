@@ -72,6 +72,7 @@ trash = "5.4"
 keyring = { version = "3.6", features = ["apple-native"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+core-graphics = "0.24"
 objc2 = "0.6.1"
 objc2-app-kit = { version = "0.3.1", features = ["NSWindow", "NSView", "NSVisualEffectView", "NSPanel", "NSResponder", "NSButton", "NSControl", "NSMenu", "NSMenuItem", "NSBitmapImageRep", "NSGraphics", "NSImageRep", "NSEvent", "NSScreen", "NSTrackingArea", "NSColor"] }
 objc2-core-foundation = { version = "0.3.1", features = ["CFCGTypes"] }

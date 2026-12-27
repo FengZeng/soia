@@ -22,7 +22,7 @@ pub(crate) enum PlaybackOutputTarget {
 }
 
 impl PlaybackOutputTarget {
-    fn from_cast_snapshot(snapshot: &CastSnapshotDto) -> Self {
+    pub(crate) fn from_cast_snapshot(snapshot: &CastSnapshotDto) -> Self {
         let Some(session_id) = snapshot.session_id.as_ref() else {
             return Self::LocalMpv;
         };
@@ -279,8 +279,12 @@ impl PlaybackService {
         state: &AppState,
         envelope: CommandEnvelopeDto,
     ) -> Result<CommandResultDto, CoreErrorDto> {
-        self.commands_in_flight.run(&envelope.client_id, &envelope.command_id,
-            self.execute_once(app, state, envelope.clone())).await
+        self.commands_in_flight.run(&envelope.client_id, &envelope.command_id, async {
+            let stamp = state.diagnostics.command(&envelope, None, state.playback_state.current().position);
+            let result = self.execute_once(app, state, envelope.clone(), stamp).await;
+            state.diagnostics.command_result(&envelope.client_id, &envelope.command_id, &result);
+            result
+        }).await
     }
 
     async fn execute_once(
@@ -288,6 +292,7 @@ impl PlaybackService {
         app: &tauri::AppHandle,
         state: &AppState,
         envelope: CommandEnvelopeDto,
+        stamp: crate::diagnostics::CommandStamp,
     ) -> Result<CommandResultDto, CoreErrorDto> {
         if envelope.command_id.trim().is_empty() || envelope.client_id.trim().is_empty() {
             return Err(CoreErrorDto::InvalidCommand { message: "commandId and clientId are required".into() });
@@ -302,6 +307,7 @@ impl PlaybackService {
         }
         let stop_generation = if matches!(&envelope.command, PlaybackCommandDto::Stop) {
             let (generation, cancelled) = state.playback_load_coordinator.cancel();
+            state.diagnostics.cancel_pending(cancelled.generation);
             state.playback_load_coordinator.execute_if_current(generation, || {
                 crate::commands::playback::publish_source_load_cancelled(app, cancelled);
                 crate::commands::playback::publish_source_load_state(app, state, false, None, None);
@@ -367,6 +373,7 @@ impl PlaybackService {
             state.track_selection.cancel_restore(key, kind);
         }
         let applied = match dispatch_local_command(&state.playback_state, &command, || {
+            state.diagnostics.dispatch_seek(&command, &envelope.client_id, &envelope.command_id, selection_snapshot.position, stamp);
             self.execute_local_queued(envelope.command)
         }) {
             Ok(Some((generation, snapshot))) => {

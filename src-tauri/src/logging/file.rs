@@ -107,9 +107,10 @@ fn rotate_nonempty(path: &Path) -> io::Result<()> {
     if log_size(path)?.unwrap_or(0) == 0 {
         return Ok(());
     }
-    let previous = path.with_extension("prev.log");
-    let second = path.with_extension("prev.2.log");
-    let third = path.with_extension("prev.3.log");
+    let suffix = path.extension().and_then(|s| s.to_str()).unwrap_or("log");
+    let previous = path.with_extension(format!("prev.{suffix}"));
+    let second = path.with_extension(format!("prev.2.{suffix}"));
+    let third = path.with_extension(format!("prev.3.{suffix}"));
     for (from, to) in [(&second, &third), (&previous, &second)] {
         if log_size(from)?.is_some() {
             fs::rename(from, to)?;

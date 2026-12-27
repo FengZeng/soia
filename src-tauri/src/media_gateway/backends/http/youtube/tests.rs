@@ -61,7 +61,14 @@ fn youtube_speeds_follow_the_active_edl_entry_and_track() {
     assert_eq!(entries.youtube_kbps(), (Some(0.0), Some(0.0)));
     let video = lookup_media_source(&format!("/stream/{}", tokens[0])).unwrap();
     let now = Instant::now();
-    DownloadSpeedRecorder::new(video.download_speed_meter().clone()).record_transfer(5000, now, now);
+    let recorder = DownloadSpeedRecorder::new(video.download_speed_meter().clone());
+    recorder.record_transfer(5000, now, now);
+    crate::media_gateway::begin_download_speed_generation().unwrap().commit();
+    assert_eq!(entries.sampled_rates(), (Some(0.0), (Some(0.0), Some(0.0))));
+    let now = Instant::now();
+    recorder.record_transfer(5000, now, now);
+    let (total, (kbps, _)) = entries.sampled_rates();
+    assert_eq!(total.map(|v| v * 0.008), kbps);
     let (video, audio) = entries.youtube_kbps();
     assert!(video.unwrap() > 0.0);
     assert_eq!(audio, Some(0.0));
@@ -191,4 +198,35 @@ async fn initial_and_midstream_denials_reach_the_original_attempt() {
     assert!(result.is_err());
     assert_eq!(denied, Some(403));
     assert!(response.ends_with("\r\n\r\n0123"));
+}
+
+#[tokio::test]
+async fn range_probe_and_fallback_retries_share_one_diagnostic_without_disclosing_urls() {
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = Url::parse(&format!("http://{}/private", origin.local_addr().unwrap())).unwrap();
+    let mut backend = HttpMediaSourceBackend::new(url, HttpSourceOptions::default());
+    backend.youtube = Some(Track { kind: "video", itag: 137, size: 10, chunk: 4 });
+    let log = std::sync::Arc::new(crate::diagnostics::PlaybackDiagnostics::new(drop, "1", None, None));
+    log.requested(1, "local", None, None);
+    let trace = log.gateway(1);
+    let serve = async {
+        let retry = "HTTP/1.1 503 Busy\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        for response in [retry.to_string(), partial("3-6", 4, "WRNG"), retry.to_string(), partial("2-9", 8, "23456789")] {
+            let (mut socket, _) = origin.accept().await.unwrap();
+            read_origin_request(&mut socket).await;
+            socket.write_all(response.as_bytes()).await.unwrap();
+        }
+    };
+    let fetch = backend.fetch(None, "GET", Some("bytes=2-"), Some(&trace));
+    let ((), result) = tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(serve, fetch) }).await.unwrap();
+    assert_eq!(result.unwrap().2.status().as_u16(), 206);
+    let report = log.report();
+    assert!(!report.contains("private"));
+    let rows: Vec<serde_json::Value> = report.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let response = rows.iter().find(|r| r["event"] == "gateway.response").unwrap();
+    assert_eq!(response["status"], 206);
+    assert_eq!(response["retry_count"], 2);
+    assert_eq!(response["last_retry_reason"], "retry_after");
+    assert!(response["error_kind"].is_null() && response["gateway_status"].is_null());
+    assert!(rows.iter().any(|r| r["event"] == "gateway.range_recovery" && r["reason"] == "range_rejected"));
 }

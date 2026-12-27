@@ -4691,6 +4691,7 @@ dependencies = [
  "block2 0.6.1",
  "cfg-if",
  "chrono",
+ "core-graphics",
  "env_logger",
  "flate2",
  "futures-util",

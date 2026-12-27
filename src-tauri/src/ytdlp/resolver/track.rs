@@ -46,6 +46,8 @@ pub(crate) struct Track {
 }
 
 impl Track {
+    pub(crate) fn role(&self) -> &'static str { self.role }
+
     pub(super) fn local_youtube(attempt: Arc<Attempt>) -> Self {
         Self { attempt, role: "media", expires_at: vec![], opened: AtomicBool::new(false) }
     }

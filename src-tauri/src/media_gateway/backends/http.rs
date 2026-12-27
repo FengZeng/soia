@@ -4,6 +4,7 @@ mod youtube;
 use self::hls::{playlist_base, rewrite_playlist_for_endpoint};
 use super::MediaSourceBackend;
 use crate::logging::safe_origin;
+use crate::diagnostics::FetchStats;
 use crate::media_gateway::cast::CastMediaEndpoint;
 use crate::media_gateway::http::client::build_client;
 use crate::media_gateway::http::request::{fetch_remote, wait_until_source_available, RedirectHops};
@@ -23,6 +24,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use url::Url;
 
+const FETCH_FAILURE_STATUS: u16 = 502;
 const MAX_ERROR_BODY_BYTES: usize = 8 * 1024;
 const ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -86,10 +88,10 @@ impl HttpMediaSourceBackend {
     }
 
     async fn fetch_track(
-        client: &Client, upstream: &HttpUpstream, range: Option<&str>, index: usize,
+        client: &Client, upstream: &HttpUpstream, range: Option<&str>, index: usize, stats: &mut FetchStats,
     ) -> Result<Response, String> {
         let start = std::time::Instant::now();
-        let result = fetch_remote(client, upstream, range).await;
+        let result = fetch_remote(client, upstream, range, stats).await;
         if let Some(track) = &upstream.resolver_track {
             let response = result.as_ref().ok();
             let host = response.and_then(|r| r.url().host_str()).unwrap_or("unknown");
@@ -106,6 +108,7 @@ impl HttpMediaSourceBackend {
         app_handle: Option<&AppHandle>,
         method: &str,
         range: Option<&str>,
+        trace: Option<&crate::diagnostics::GatewayTrace>,
     ) -> Result<(&HttpUpstream, Client, Response, Option<youtube::Plan<'_>>), String> {
         let mut upstream = &self.upstream;
         let mut available_at = self.available_at;
@@ -124,15 +127,35 @@ impl HttpMediaSourceBackend {
                 None => selection = Some((selected, &audio.fallbacks)),
             }
         }
-        wait_until_source_available(upstream.url.as_str(), available_at).await;
-        let client = build_client(app_handle, upstream.tls_certificate.as_deref(), upstream.public_only)?;
+        wait_until_source_available(upstream.url.as_str(), available_at, trace).await;
+        let role = self.youtube_track().or_else(|| self.audio.as_ref().map(|_| "audio"))
+            .or_else(|| upstream.resolver_track.as_ref().map(|t| t.role()));
+        let client = build_client(app_handle, upstream.tls_certificate.as_deref(), upstream.public_only).inspect_err(|_| {
+            if let Some(trace) = trace {
+                trace.response(role, range, None, Duration::ZERO, index, FetchStats {
+                    error: Some("client_setup"), gateway_status: Some(FETCH_FAILURE_STATUS), ..Default::default()
+                });
+            }
+        })?;
+        let started = std::time::Instant::now();
+        let mut stats = FetchStats::default();
         if let Some(plan) = self.youtube.as_ref().and_then(|track| track.plan(method, range)) {
-            let (response, plan) = plan.open(&client, upstream, range).await?;
+            let result = plan.open(&client, upstream, range, trace, &mut stats).await;
+            if let Some(trace) = trace {
+                if result.is_err() { stats.gateway_status = Some(FETCH_FAILURE_STATUS); }
+                trace.response(self.youtube_track(), range, result.as_ref().ok().map(|(r, _)| r.status().as_u16()), started.elapsed(), 0, stats);
+            }
+            let (response, plan) = result?;
             upstream.observe_final_status(&response);
             return Ok((upstream, client, response, plan));
         }
 
-        let mut response = Self::fetch_track(&client, upstream, range, index).await?;
+        let result = Self::fetch_track(&client, upstream, range, index, &mut stats).await;
+        if let Some(trace) = trace {
+            if result.is_err() { stats.gateway_status = Some(FETCH_FAILURE_STATUS); }
+            trace.response(role, range, result.as_ref().ok().map(|r| r.status().as_u16()), started.elapsed(), index, stats);
+        }
+        let mut response = result?;
         if let Some((mut selected, fallbacks)) = selection {
             if starts_at_zero(range) {
                 for track in fallbacks {
@@ -143,8 +166,15 @@ impl HttpMediaSourceBackend {
                     index += 1;
                     warn!("loopback initial audio request rejected status=403 trying fallback={index}");
                     upstream = &track.upstream;
-                    wait_until_source_available(upstream.url.as_str(), track.available_at).await;
-                    response = Self::fetch_track(&client, upstream, range, index).await?;
+                    wait_until_source_available(upstream.url.as_str(), track.available_at, trace).await;
+                    let started = std::time::Instant::now();
+                    let mut stats = FetchStats::default();
+                    let result = Self::fetch_track(&client, upstream, range, index, &mut stats).await;
+                    if let Some(trace) = trace {
+                        if result.is_err() { stats.gateway_status = Some(FETCH_FAILURE_STATUS); }
+                        trace.response(Some("audio"), range, result.as_ref().ok().map(|r| r.status().as_u16()), started.elapsed(), index, stats);
+                    }
+                    response = result?;
                 }
             }
             if response.status().is_success() {
@@ -214,17 +244,24 @@ async fn handle_http_stream_source(
     backend: &HttpMediaSourceBackend,
 ) -> Result<(), String> {
     let remote_url = backend.upstream.url.as_str();
-    let download_speed_recorder = DownloadSpeedRecorder::new(backend.download_speed_meter.clone());
+    let mut download_speed_recorder = DownloadSpeedRecorder::new(backend.download_speed_meter.clone());
+    if method == "GET" {
+        if let Some(trace) = &mut download_speed_recorder.trace {
+            let track = backend.youtube_track().or_else(|| backend.audio.as_ref().map(|_| "audio"))
+                .or_else(|| backend.upstream.resolver_track.as_ref().map(|t| t.role()));
+            trace.begin_read(track);
+        }
+    }
     debug!("fetch {}", safe_origin(remote_url));
 
-    let (upstream, client, mut response, youtube) = match backend.fetch(app_handle, method, range).await {
+    let (upstream, client, mut response, youtube) = match backend.fetch(app_handle, method, range, download_speed_recorder.trace.as_ref()).await {
         Ok(upstream) => upstream,
         Err(error) => {
             warn!(
                 "upstream fetch failed origin={} error={error}",
                 safe_origin(remote_url)
             );
-            write_status(stream, method, 502, "Bad Gateway", b"upstream fetch failed").await?;
+            write_status(stream, method, FETCH_FAILURE_STATUS, "Bad Gateway", b"upstream fetch failed").await?;
             return Ok(());
         }
     };

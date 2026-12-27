@@ -181,3 +181,48 @@ fn terminal_keeps_original_module_boundaries_and_regex_filters() {
     assert!(matches(native, "mpv::ffmpeg/video", "h264,hevc"));
     assert!(!matches(native, "mpv::ffmpeg/video", "aac"));
 }
+
+#[test]
+fn diagnostic_links_join_by_run_and_sequence_without_private_data_or_periodic_noise() {
+    let dir = tempfile::tempdir().unwrap();
+    let logger = Arc::new(Logger::new("warn"));
+    let (json_path, json) = LogWriter::diagnostics(dir.path()).unwrap();
+    let (path, file) = LogWriter::file(dir.path()).unwrap();
+    assert!(logger.diagnostics.set(json).is_ok());
+    assert!(logger.file.set((path.clone(), file)).is_ok());
+    assert_eq!(logger.mpv_filter(Level::Info as usize), "all=info,cplayer=v,timeline=v,lavf=v,mkv=v,demux=v");
+    assert_eq!(logger.mpv_filter(Level::Warn as usize), "all=warn");
+    assert_eq!(logger.mpv_filter(Level::Debug as usize), "all=debug");
+    assert!(logger.file_for(&Metadata::builder().target("mpv::cplayer").level(Level::Debug).build()).is_none());
+    let sink = logger.clone();
+    let d = crate::diagnostics::PlaybackDiagnostics::new(move |r| sink.write_diagnostic(r), "1", None, None);
+    d.requested(1, "https://example.org/private", None, None);
+    d.committed(1, Some(42), Some("private-session"), 1, 0., true, false, false);
+    d.opening(1, Some(42));
+    d.ready(1, 3, false);
+    d.sample(1, "periodic", Default::default());
+    d.requested(2, "private-next", None, None);
+    d.seek(1, 0., &[], None, std::time::Instant::now());
+    logger.file_level.store(Level::Warn as usize, Ordering::Relaxed);
+    d.native_signal(42, "seek_failed");
+    d.shutdown();
+    logger.diagnostics.get().unwrap().flush(None);
+    logger.active_file().unwrap().1.flush(None);
+    let text = fs::read_to_string(path).unwrap();
+    let json = fs::read_to_string(json_path).unwrap();
+    assert!(!text.contains("private") && !json.contains("private"));
+    assert!(!text.contains("playback.sample") && !text.contains("run.ended"));
+    assert!(json.contains("playback.sample") && json.contains("run.ended"));
+    assert!(text.contains("event=seek.started session=1 cycle=1 generation=1 entry_id=42 seek_id=1"));
+    assert!(text.contains("[w] [soia::diagnostics]") && text.contains("event=mpv.signal"));
+    let rows: Vec<serde_json::Value> = json.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    for line in text.lines() {
+        let link = line.split_once("[soia::diagnostics] ").unwrap().1;
+        let pairs: Vec<_> = link.split_whitespace().map(|v| v.split_once('=').unwrap()).collect();
+        let seq = pairs.iter().find(|v| v.0 == "seq").unwrap().1.parse::<usize>().unwrap();
+        let row = &rows[seq - 1];
+        for (key, value) in pairs {
+            assert_eq!(row[key].to_string().trim_matches('"'), value);
+        }
+    }
+}

@@ -120,7 +120,11 @@ pub(crate) async fn execute_navigation_envelope(
     }
     NAVIGATION_IN_FLIGHT.get_or_init(Default::default).run(
         &envelope.client_id, &envelope.command_id,
-        execute_navigation_once(app, state, &envelope),
+        async {
+            let result = execute_navigation_once(app, state, &envelope).await;
+            state.diagnostics.command_result(&envelope.client_id, &envelope.command_id, &result);
+            result
+        },
     ).await
 }
 
@@ -146,6 +150,8 @@ async fn execute_navigation_once(
                 let generation = state.playback_load_coordinator.begin_request_if_not_cancelled(
                     cancellation_revision, key.trim().to_string(), None, casting,
                 )?;
+                state.diagnostics.requested(generation, key.trim(), None, None);
+                state.diagnostics.command(envelope, Some(generation), state.playback_state.current().position);
                 reserve_user_navigation(app, state, generation, key.trim(), casting);
                 let plan = NavigationPlan {
                     generation, key: key.clone(), title: title.clone(), playlist_id: None,
@@ -180,6 +186,8 @@ async fn execute_navigation_once(
                 let key = state.playback_load_coordinator.navigation_target(epoch).flatten()
                     .or_else(|| state.current_playback_key.lock().ok().and_then(|key| key.clone()))
                     .unwrap_or_default();
+                state.diagnostics.requested(generation, "", None, None);
+                state.diagnostics.command(envelope, Some(generation), snapshot.position);
                 reserve_user_navigation(app, state, generation, &key, casting);
                 Some((generation, epoch, trigger, output))
             }).await;
@@ -201,6 +209,7 @@ async fn execute_navigation_once(
         Ok(None) => Ok(None),
         Err(error) => Err(error),
     };
+    if matches!(result, Ok(None)) { state.diagnostics.finish(generation, "cancelled", "navigation_cancelled"); }
     if matches!(result, Ok(None)) || (cast_navigation && result.is_err()) {
         settle_cancelled_navigation(app, state, generation, !cast_navigation);
     }
@@ -226,6 +235,7 @@ fn cache_superseded_navigation(state: &AppState, envelope: &CommandEnvelopeDto) 
 
 fn publish_navigation_failure(app: &tauri::AppHandle, state: &AppState, generation: u64, error: &CoreErrorDto) {
     state.playback_load_coordinator.execute_if_current(generation, || {
+        state.diagnostics.finish(generation, "failed", "navigation_failed");
         let snapshot = state.playback_state.current();
         if !snapshot.source_loading { return; }
         let message = match error {
@@ -575,6 +585,7 @@ async fn advance_after_eof(
         Ok(None) => Ok(None),
         Err(error) => Err(error),
     };
+    if matches!(result, Ok(None)) { state.diagnostics.finish(generation, "cancelled", "autoplay_cancelled"); }
     if let Err(error) = &result {
         publish_navigation_failure(app, state, generation, error);
         log::warn!("auto-play next after EOF failed: {error:?}");

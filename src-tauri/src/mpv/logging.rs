@@ -1,12 +1,13 @@
 use super::ffi::{
-    mpv_event_id, mpv_request_log_messages, mpv_wait_event, mpv_wakeup, MpvEventLogMessage,
+    mpv_event_id, mpv_request_log_messages, mpv_wait_event, mpv_wakeup, MpvEventLogMessage, MpvEventStartFile,
 };
+use crate::diagnostics::{PlaybackDiagnostics, SeekMilestone};
 use log::warn;
 use std::collections::hash_map::RandomState;
 use std::ffi::{c_void, CStr};
 use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 use std::thread::{Builder, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -21,6 +22,10 @@ pub(super) struct YoutubeBufferLog {
 impl YoutubeBufferLog {
     pub(super) fn enabled() -> bool {
         log::log_enabled!(log::Level::Trace)
+    }
+
+    pub(super) fn buffered_seconds(&self) -> (Option<f64>, Option<f64>) {
+        (self.video_secs, self.audio_secs)
     }
 
     pub(super) fn update(&mut self, state: &serde_json::Value) {
@@ -82,7 +87,7 @@ impl FileTiming {
 
 // Stable names from libmpv's mpv_error enum. Preserve the numeric code too,
 // including for new error codes introduced by a newer runtime.
-fn error_name(code: i32) -> &'static str {
+pub(super) fn error_name(code: i32) -> &'static str {
     match code {
         -1 => "event_queue_full",
         -2 => "nomem",
@@ -193,18 +198,96 @@ impl RepeatedMessages {
     }
 }
 
+// Only the timeline's explicit target adjustment is relevant here. The
+// separate "from ... to ..." messages describe alignment between tracks.
+fn seek_adjustment(text: &str) -> Option<(f64, f64)> {
+    let (from, to) = text.strip_prefix("adjust seek target ")?.split_once(" -> ")?;
+    let seconds = |s: &str| s.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0);
+    Some((seconds(from)?, seconds(to)?))
+}
+
+fn hr_seek_target(text: &str) -> Option<f64> {
+    let target = text.strip_prefix("hr-seek, skipping to ")?;
+    target.strip_suffix(" (no framedrop)").unwrap_or(target).parse::<f64>().ok()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+}
+
+// These two messages carry no seek ID. Keep the target from the same
+// reader's queue until the first frame, never borrow the current UI target.
+// A timeline may seek its child demuxers to different packet positions.
+#[derive(Default)]
+struct SeekLog {
+    queued: Option<(f64, Instant)>,
+    timeline: bool,
+    executing: bool,
+}
+
+impl SeekLog {
+    fn observe(&mut self, prefix: &str, text: &str, now: Instant) -> Option<(f64, Instant, SeekMilestone)> {
+        if prefix == "timeline" || (!self.timeline && matches!(prefix, "lavf" | "mkv" | "demux")) {
+            if let Some(value) = text.strip_prefix("queuing seek to ") {
+                self.timeline = prefix == "timeline";
+                self.executing = false;
+                self.queued = value.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0).map(|v| (v, now));
+            } else if let Some(value) = text.strip_prefix("execute seek (to ") {
+                let target = value.split_once(" flags ").and_then(|(v, _)| v.parse::<f64>().ok());
+                self.executing = prefix == "timeline" && self.queued.zip(target)
+                    .is_some_and(|((v, _), target)| (target - v).abs() <= 0.25);
+            } else if prefix == "timeline" && text == "seek done" && self.executing {
+                self.executing = false;
+                let (target, at) = self.queued?;
+                return Some((target, at, SeekMilestone::TimelineDone));
+            }
+        } else if prefix == "cplayer" {
+            if text == "first video frame after restart shown" {
+                let (target, at) = std::mem::take(self).queued?;
+                return Some((target, at, SeekMilestone::FirstFrame));
+            }
+            if text.starts_with("Run command: seek,") || text.starts_with("playback restart complete @") {
+                *self = Self::default();
+            }
+        }
+        None
+    }
+}
+
+// Only recognize specific diagnostics. Raw text and arbitrary prefixes never
+// cross into the report. A failed hardware probe need not affect playback.
+fn native_signal(level: &str, prefix: &str, text: &str) -> Option<&'static str> {
+    if prefix == "cplayer" && text == "seeking to last frame..." { return Some("seek_last_frame"); }
+    if !matches!(level, "error" | "fatal" | "warn") { return None; }
+    match prefix {
+        "ffmpeg" if text.starts_with("Seek failed") => Some("seek_failed"),
+        "ffmpeg" if text.starts_with("http: HTTP error 502 ") => Some("http_bad_gateway"),
+        "mkv" if text.starts_with("Corrupt file detected. Trying to resync") => Some("demux_resync"),
+        "ffmpeg/demuxer" if text.ends_with(": partial file") => Some("partial_file"),
+        "lavf" if text.starts_with("error reading packet:") => Some("packet_read_failed"),
+        "ffmpeg/video" if text.contains("does not support the VK_KHR_video_decode_queue extension") =>
+            Some("vulkan_decode_queue_unsupported"),
+        "ffmpeg/video" if text.contains("Invalid NAL unit") => Some("invalid_nal_unit"),
+        "ffmpeg/video" if text.contains("no frame!") => Some("missing_video_frame"),
+        "vd" if text.contains("Falling back to software decoding") => Some("software_decode_retry"),
+        "cplayer" if text.starts_with("Audio/Video desynchronisation detected")
+            || text.starts_with("Audio/Video desynchronization detected") => Some("av_desync"),
+        "cplayer" if text.contains("Failed to initialize audio driver") => Some("audio_output_unavailable"),
+        "cplayer" if text.contains("Error opening/initializing the selected video_out") => Some("video_output_unavailable"),
+        _ => None,
+    }
+}
+
 // Playback observes a separate event_loop_client. The main handle's queue is
 // reserved for this reader so verbose logging cannot delay playback events.
 pub(super) struct MpvLogReader {
     ctx: *mut c_void,
     stop: Arc<AtomicBool>,
+    diagnostics: Arc<OnceLock<Weak<PlaybackDiagnostics>>>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl MpvLogReader {
     // The caller must drop the reader before destroying ctx and must not
     // otherwise call mpv_wait_event on this handle.
-    pub(super) unsafe fn subscribe(ctx: *mut c_void) -> Option<Self> {
+    pub(super) unsafe fn subscribe(ctx: *mut c_void, diagnostics: Arc<OnceLock<Weak<PlaybackDiagnostics>>>) -> Option<Self> {
         let result = unsafe { mpv_request_log_messages(ctx, c"terminal-default".as_ptr()) };
         if result < 0 {
             warn!("Failed to subscribe to mpv logs: {result}");
@@ -213,6 +296,7 @@ impl MpvLogReader {
         Some(Self {
             ctx,
             stop: Arc::new(AtomicBool::new(false)),
+            diagnostics,
             worker: None,
         })
     }
@@ -225,8 +309,9 @@ impl MpvLogReader {
         }
         let ctx = self.ctx as usize;
         let stop = self.stop.clone();
+        let diagnostics = self.diagnostics.clone();
         let result = Builder::new().name("mpv-log".into()).spawn(move || {
-            unsafe { read_logs(ctx as *mut c_void, &stop, emit) };
+            unsafe { read_logs(ctx as *mut c_void, &stop, &diagnostics, emit) };
         });
         match result {
             Ok(worker) => self.worker = Some(worker),
@@ -246,16 +331,22 @@ impl Drop for MpvLogReader {
             let _ = worker.join();
         } else {
             // Initialization may have failed before the reader thread started.
-            unsafe { read_logs(self.ctx, &self.stop, crate::logging::mpv_message) };
+            unsafe { read_logs(self.ctx, &self.stop, &self.diagnostics, crate::logging::mpv_message) };
         }
     }
 }
 
-unsafe fn read_logs(ctx: *mut c_void, stop: &AtomicBool, emit: impl Fn(&str, &str, &str)) {
+unsafe fn read_logs(ctx: *mut c_void, stop: &AtomicBool, diagnostics: &OnceLock<Weak<PlaybackDiagnostics>>,
+    emit: impl Fn(&str, &str, &str),
+) {
     // Drain already queued diagnostics on exit, but bound the work even if a
     // still-playing source produces a continuous stream of trace messages.
     let mut drain_budget = 1024;
     let mut messages = RepeatedMessages::default();
+    let mut seek_log = SeekLog::default();
+    let mut entry = None;
+    let mut seen = std::collections::HashSet::new();
+    let mut last_desync: Option<Instant> = None;
     loop {
         let stopping = stop.load(Ordering::Acquire);
         if stopping {
@@ -276,7 +367,22 @@ unsafe fn read_logs(ctx: *mut c_void, stop: &AtomicBool, emit: impl Fn(&str, &st
         }
         match event.event_id {
             mpv_event_id::MPV_EVENT_NONE if stopping => break,
-            mpv_event_id::MPV_EVENT_START_FILE | mpv_event_id::MPV_EVENT_END_FILE => messages.flush(&emit),
+            mpv_event_id::MPV_EVENT_START_FILE => {
+                seek_log = SeekLog::default();
+                entry = unsafe { event.data.cast::<MpvEventStartFile>().as_ref() }.map(|e| e.playlist_entry_id);
+                seen.clear();
+                last_desync = None;
+                messages.flush(&emit);
+            }
+            mpv_event_id::MPV_EVENT_END_FILE => {
+                seek_log = SeekLog::default();
+                entry = None;
+                messages.flush(&emit);
+            }
+            mpv_event_id::MPV_EVENT_SEEK => {
+                seen.retain(|reason| !matches!(*reason, "seek_failed" | "http_bad_gateway"
+                    | "demux_resync" | "partial_file" | "packet_read_failed" | "seek_last_frame"));
+            }
             // libmpv delivers shutdown ahead of any remaining log messages.
             mpv_event_id::MPV_EVENT_SHUTDOWN => stop.store(true, Ordering::Release),
             mpv_event_id::MPV_EVENT_LOG_MESSAGE => {
@@ -291,6 +397,38 @@ unsafe fn read_logs(ctx: *mut c_void, stop: &AtomicBool, emit: impl Fn(&str, &st
                 let prefix = unsafe { CStr::from_ptr(msg.prefix) }.to_string_lossy();
                 let text = unsafe { CStr::from_ptr(msg.text) }.to_string_lossy();
                 let text = text.trim_end_matches(['\r', '\n']);
+                if let (Some(id), Some((target, queued, milestone))) = (entry, seek_log.observe(&prefix, text, now)) {
+                    if let Some(player) = diagnostics.get().and_then(Weak::upgrade) {
+                        player.seek_milestone(id, target, queued, milestone, now);
+                    }
+                }
+                if prefix == "timeline" {
+                    if let (Some(id), Some((target, adjusted))) = (entry, seek_adjustment(text)) {
+                        if let Some(player) = diagnostics.get().and_then(Weak::upgrade) {
+                            player.seek_adjusted(id, target, adjusted);
+                        }
+                    }
+                } else if prefix == "cplayer" {
+                    if let (Some(id), Some(target)) = (entry, hr_seek_target(text)) {
+                        if let Some(player) = diagnostics.get().and_then(Weak::upgrade) {
+                            player.hr_seek_observed(id, target);
+                        }
+                    }
+                }
+                if let (Some(id), Some(reason)) = (entry, native_signal(&level, &prefix, text)) {
+                    let emit_signal = if reason == "av_desync" {
+                        let due = last_desync.is_none_or(|at| now.duration_since(at) >= Duration::from_secs(5));
+                        if due { last_desync = Some(now); }
+                        due
+                    } else {
+                        seen.insert(reason)
+                    };
+                    if emit_signal {
+                        if let Some(target) = diagnostics.get().and_then(Weak::upgrade) {
+                            target.native_signal(id, reason);
+                        }
+                    }
+                }
                 messages.record(&level, &prefix, text, now, &emit);
             }
             _ => {}
@@ -302,6 +440,64 @@ unsafe fn read_logs(ctx: *mut c_void, stop: &AtomicBool, emit: impl Fn(&str, &st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seek_milestones_follow_the_outer_timeline_and_ignore_unrelated_frames() {
+        let mut log = SeekLog::default();
+        let at = Instant::now();
+        let frame = "first video frame after restart shown";
+        assert_eq!(log.observe("cplayer", frame, at), None);
+        log.observe("timeline", "queuing seek to 4801.200000", at);
+        log.observe("timeline", "execute seek (to 4801.200000 flags 32)", at);
+        log.observe("mkv", "queuing seek to 4798.300000", at);
+        assert_eq!(log.observe("mkv", "seek done", at), None);
+        assert_eq!(log.observe("timeline", "seek done", at), Some((4801.2, at, SeekMilestone::TimelineDone)));
+        assert_eq!(log.observe("timeline", "seek done", at), None);
+        assert_eq!(log.observe("cplayer", frame, at), Some((4801.2, at, SeekMilestone::FirstFrame)));
+        assert_eq!(log.observe("cplayer", frame, at), None);
+        log.observe("timeline", "queuing seek to 20.5", at);
+        assert_eq!(log.observe("timeline", "seek done", at), None);
+        assert_eq!(log.observe("cplayer", frame, at), Some((20.5, at, SeekMilestone::FirstFrame)));
+        log.observe("timeline", "queuing seek to NaN", at);
+        assert_eq!(log.observe("cplayer", frame, at), None);
+    }
+
+    #[test]
+    fn seek_adjustment_extracts_only_numeric_timeline_offsets() {
+        assert_eq!(hr_seek_target("hr-seek, skipping to 70.562164"), Some(70.562164));
+        for invalid in ["private", "NaN", "-1", "inf", "1.0 private"] {
+            assert_eq!(hr_seek_target(&format!("hr-seek, skipping to {invalid}")), None);
+        }
+        assert_eq!(seek_adjustment("adjust seek target 612.990717 -> 614.146867"), Some((612.990717, 614.146867)));
+        assert_eq!(seek_adjustment("adjust seek target from 605.247528 to 602.134867"), None);
+        assert_eq!(seek_adjustment("adjust seek target NaN -> 0"), None);
+        assert_eq!(seek_adjustment("adjust seek target 123 -> private"), None);
+    }
+
+    #[test]
+    fn native_signals_recognize_probe_errors_without_copying_text() {
+        for (prefix, text, reason) in [
+            ("ffmpeg", "Seek failed (to 11958677, size 21)", "seek_failed"),
+            ("ffmpeg", "http: HTTP error 502 Bad Gateway", "http_bad_gateway"),
+            ("mkv", "Corrupt file detected. Trying to resync starting from position 5655095...", "demux_resync"),
+            ("ffmpeg/demuxer", "mov,mp4,m4a,3gp,3g2,mj2: stream 0, offset 0xf38271b: partial file", "partial_file"),
+            ("lavf", "error reading packet: Invalid data found when processing input.", "packet_read_failed"),
+        ] {
+            assert_eq!(native_signal("error", prefix, text), Some(reason));
+            assert_eq!(native_signal("debug", prefix, text), None);
+        }
+        assert_eq!(native_signal("debug", "cplayer", "seeking to last frame..."), Some("seek_last_frame"));
+        assert_eq!(hr_seek_target("hr-seek, skipping to 1456.441000 (no framedrop)"), Some(1456.441));
+        let warning = "Audio/Video desynchronisation detected! Possible reasons include too slow";
+        assert_eq!(native_signal("warn", "cplayer", warning), Some("av_desync"));
+        assert_eq!(native_signal("warn", "other", warning), None);
+        assert_eq!(native_signal("debug", "cplayer", warning), None);
+        let text = "h264: Device does not support the VK_KHR_video_decode_queue extension!";
+        assert_eq!(native_signal("error", "ffmpeg/video", text), Some("vulkan_decode_queue_unsupported"));
+        assert_eq!(native_signal("info", "ffmpeg/video", text), None);
+        assert_eq!(native_signal("error", "other", text), None);
+        assert_eq!(native_signal("warn", "ffmpeg/video", "private"), None);
+    }
 
     #[test]
     fn youtube_samples_distinguish_empty_cache_from_unknown_and_log_stall_transitions() {

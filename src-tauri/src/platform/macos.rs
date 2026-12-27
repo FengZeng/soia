@@ -46,6 +46,7 @@ mod imp {
     use objc2_app_kit::NSWindowStyleMask;
     use objc2_app_kit::NSWindowTitleVisibility;
     use objc2_app_kit::{
+        NSApplicationDidChangeScreenParametersNotification, NSWindowDidChangeScreenNotification,
         NSWindowWillEnterFullScreenNotification, NSWindowWillExitFullScreenNotification,
     };
     use objc2_foundation::{MainThreadMarker, NSNotification, NSNotificationCenter, NSString};
@@ -53,6 +54,7 @@ mod imp {
     pub(crate) struct FullscreenObserversRaw {
         pub(crate) enter_observer: usize,
         pub(crate) exit_observer: usize,
+        display_observers: [usize; 2],
         pub(crate) enter_block: usize,
         pub(crate) exit_block: usize,
     }
@@ -415,15 +417,10 @@ mod imp {
             if let Some(obs) = obs.take() {
                 unsafe {
                     let center = NSNotificationCenter::defaultCenter();
-                    if obs.enter_observer != 0 {
-                        let enter_ptr = obs.enter_observer as *mut AnyObject;
-                        center.removeObserver(&*enter_ptr);
-                        let _ = Retained::from_raw(enter_ptr);
-                    }
-                    if obs.exit_observer != 0 {
-                        let exit_ptr = obs.exit_observer as *mut AnyObject;
-                        center.removeObserver(&*exit_ptr);
-                        let _ = Retained::from_raw(exit_ptr);
+                    for observer in [obs.enter_observer, obs.exit_observer].into_iter().chain(obs.display_observers) {
+                        if let Some(token) = Retained::from_raw(observer as *mut AnyObject) {
+                            center.removeObserver(&token);
+                        }
                     }
                 }
                 release_block_raw(obs.enter_block);
@@ -934,6 +931,18 @@ mod imp {
         })
     }
 
+    fn display_rates(window: &objc2_app_kit::NSWindow) -> (Option<f64>, Option<f64>) {
+        let Some(screen) = window.screen() else { return (None, None) };
+        let mode = screen.deviceDescription().objectForKey(&NSString::from_str("NSScreenNumber"))
+            .and_then(|value| value.downcast_ref::<objc2_foundation::NSNumber>().map(|n| n.unsignedIntValue()))
+            .and_then(|id| core_graphics::display::CGDisplay::new(id).display_mode())
+            .map(|mode| mode.refresh_rate());
+        let maximum = if objc2::available!(macos = 12.0) {
+            Some(unsafe { screen.maximumFramesPerSecond() } as f64)
+        } else { None };
+        (mode, maximum)
+    }
+
     pub(crate) fn setup(app: &mut tauri::App) -> Result<(), Box<dyn Error>> {
         let window = app
             .get_webview_window("main")
@@ -996,12 +1005,32 @@ mod imp {
             let exit_observer_raw = Retained::into_raw(exit_observer) as *mut AnyObject;
             let exit_block_raw = RcBlock::into_raw(exit_block) as *mut c_void;
 
+            // AppKit copies the block and releases it when both observers are
+            // removed. No display queries are made on the playback thread.
+            let diagnostics = app.state::<AppState>().diagnostics.clone();
+            let update_display = move || {
+                if MainThreadMarker::new().is_none() { return; }
+                let Ok(raw) = window.ns_window() else { return };
+                let Some(native) = raw.cast::<objc2_app_kit::NSWindow>().as_ref() else { return };
+                let (mode, maximum) = display_rates(native);
+                diagnostics.set_display_rates(mode, maximum);
+            };
+            update_display();
+            let display_block = RcBlock::new(move |_: std::ptr::NonNull<NSNotification>| update_display());
+            let display_observers = [&NSWindowDidChangeScreenNotification, &NSApplicationDidChangeScreenParametersNotification]
+                .map(|name| {
+                    let token = center.addObserverForName_object_queue_usingBlock(Some(name), None,
+                        Some(&objc2_foundation::NSOperationQueue::mainQueue()), &display_block);
+                    Retained::into_raw(token) as *mut AnyObject as usize
+                });
+
             let app_state: tauri::State<'_, PlatformState> = app.state::<PlatformState>();
             let fullscreen_observers = &app_state.fullscreen_observers;
             if let Ok(mut obs) = fullscreen_observers.lock() {
                 *obs = Some(FullscreenObserversRaw {
                     enter_observer: enter_observer_raw as usize,
                     exit_observer: exit_observer_raw as usize,
+                    display_observers,
                     enter_block: enter_block_raw as usize,
                     exit_block: exit_block_raw as usize,
                 });

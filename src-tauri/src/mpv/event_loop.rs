@@ -902,6 +902,14 @@ pub(super) fn mpv_event_loop(
         };
     }
 
+    let diagnostics = app_handle.state::<AppState>().diagnostics.clone();
+    let mut sample_schedule = crate::diagnostics::SampleSchedule::default();
+    let mut playback_speed: Option<f64> = None;
+    let mut render_probe = super::telemetry::RenderProbe::default();
+    let mut unload_drops = None;
+    let mut hr_seek = None;
+    let mut diagnostic_seek = false;
+    let mut seek_deadline: Option<Instant> = None;
     let mut wake_lock_manager = WakeLockManager::new();
 
     const TIME_POS_ID: u64 = 1;
@@ -928,6 +936,7 @@ pub(super) fn mpv_event_loop(
     const AUDIO_OUT_PARAMS_ID: u64 = 22;
     const AUDIO_CODEC_NAME_ID: u64 = 23;
     const AUDIO_DECODER_ID: u64 = 24;
+    const HR_SEEK_ID: u64 = 26;
     #[cfg(target_os = "android")]
     const VIDEO_PARAMS_ID: u64 = 25;
 
@@ -995,6 +1004,10 @@ pub(super) fn mpv_event_loop(
 
     unsafe {
         const RESUME_HOOK: u64 = 1;
+        const UNLOAD_HOOK: u64 = 2;
+        if mpv_hook_add(event_client, UNLOAD_HOOK, c"on_unload".as_ptr(), 50) < 0 {
+            warn!("Final frame counter unavailable for non-keep-open playback");
+        }
         if mpv_hook_add(event_client, RESUME_HOOK, c"on_preloaded".as_ptr(), 50) < 0 {
             warn!("Automatic resume unavailable for live and playlist sources");
         }
@@ -1078,6 +1091,7 @@ pub(super) fn mpv_event_loop(
         observe_property(event_client, PLAYLIST_POSITION_ID, "playlist-pos", mpv_format::MPV_FORMAT_INT64);
         observe_property(event_client, PLAYLIST_COUNT_ID, "playlist-count", mpv_format::MPV_FORMAT_INT64);
         observe_property(event_client, SPEED_ID, "speed", mpv_format::MPV_FORMAT_DOUBLE);
+        observe_property(event_client, HR_SEEK_ID, "hr-seek", mpv_format::MPV_FORMAT_STRING);
         observe_property(
             event_client,
             VIDEO_TRANSFER_ID,
@@ -1124,6 +1138,26 @@ pub(super) fn mpv_event_loop(
             external_tracks.pump(&app_handle, event_client, &loaded_playback);
             let event = mpv_wait_event(event_client, 0.1);
             let event_at = Instant::now();
+            if let Some(reply) = event.as_ref() {
+                if matches!(reply.event_id, mpv_event_id::MPV_EVENT_GET_PROPERTY_REPLY) {
+                    let property = if reply.error < 0 { None } else { reply.data.cast::<MpvEventProperty>().as_ref() };
+                    render_probe.reply(&diagnostics, reply.reply_usrdata, property);
+                    continue;
+                }
+                if matches!(reply.event_id, mpv_event_id::MPV_EVENT_HOOK) && reply.reply_usrdata == UNLOAD_HOOK {
+                    if let Some(hook) = reply.data.cast::<MpvEventHook>().as_ref() {
+                        // END_FILE is too late. Release mpv before any metrics,
+                        // logging or UI work, including on error and replacement.
+                        if is_current_file_loaded && !end_file_emitted_for_current_item {
+                            unload_drops = super::telemetry::frame_drops(event_client);
+                        }
+                        if mpv_hook_continue(event_client, hook.id) < 0 {
+                            warn!("Failed to continue mpv unload hook");
+                        }
+                    }
+                    continue;
+                }
+            }
             if monitor_log_file {
                 monitor_log_file = crate::logging::check_file_writer(&app_handle);
             }
@@ -1185,6 +1219,49 @@ pub(super) fn mpv_event_loop(
                 }
             }
 
+            let boundary = matches!((*event).event_id, mpv_event_id::MPV_EVENT_START_FILE | mpv_event_id::MPV_EVENT_SEEK
+                | mpv_event_id::MPV_EVENT_PLAYBACK_RESTART | mpv_event_id::MPV_EVENT_END_FILE);
+            if boundary { render_probe.flush(&diagnostics); }
+            if diagnostic_seek && seek_deadline.is_some_and(|deadline| event_at >= deadline) {
+                seek_deadline = None;
+                if let Some((generation, _)) = loaded_playback.as_ref().or(redirected_playback.as_ref()) {
+                    diagnostics.seek_waiting(*generation, event_at);
+                }
+            }
+            let mut sample = |generation, trigger, position, entries: &PlaybackEntries, speed| {
+                let buffered = if freeze_buffered_pos_until_cache_refresh { None } else {
+                    last_seekable_ranges.iter().find(|&&(start, end)| start <= position && position <= end)
+                        .map(|&(_, end)| end).or_else(|| (last_buffered_pos > 0.0).then_some(last_buffered_pos))
+                };
+                let (bytes_per_sec, rates) = entries.sampled_rates();
+                let mut data = crate::diagnostics::Sample {
+                    position, buffered, bytes_per_sec, rates, cache: youtube_buffer.buffered_seconds(), speed,
+                    ..Default::default()
+                };
+                if matches!(trigger, "end" | "seek_start") {
+                    render_probe.flush(&diagnostics);
+                    if trigger == "end" {
+                        data.drops = if matches!((*event).event_id, mpv_event_id::MPV_EVENT_END_FILE) {
+                            unload_drops
+                        } else {
+                            super::telemetry::frame_drops(event_client)
+                        };
+                    }
+                    diagnostics.sample(generation, trigger, data);
+                } else {
+                    render_probe.request(event_client, &diagnostics, generation, trigger, data);
+                }
+            };
+            if !boundary && is_current_file_loaded && !notify_start && !end_file_emitted_for_current_item {
+                if let Some((generation, _)) = loaded_playback.as_ref().or(redirected_playback.as_ref()) {
+                    let desync = diagnostics.take_desync_sample(*generation);
+                    if sample_schedule.due(event_at, last_is_paused, last_is_buffering) || desync {
+                        let trigger = if desync { "av_desync" } else { "periodic" };
+                        sample(*generation, trigger, last_time_pos, &playback_entries, playback_speed);
+                    }
+                }
+            }
+
             if seek_speed_refresh_active {
                 let now = Instant::now();
                 if next_seek_speed_refresh_at.is_some_and(|refresh_at| now >= refresh_at) {
@@ -1219,6 +1296,8 @@ pub(super) fn mpv_event_loop(
                 }
                 mpv_event_id::MPV_EVENT_START_FILE => {
                     file_timing = FileTiming::opening(event_at);
+                    unload_drops = None;
+                    diagnostic_seek = false;
                     external_tracks.cancel_all(event_client);
                     debug!("Opening file");
                     set_render_target_visible(&app_handle, true);
@@ -1272,6 +1351,10 @@ pub(super) fn mpv_event_loop(
                     if starting_playback.is_some() {
                         redirected_playback = None;
                     }
+                    if let Some((generation, _)) = starting_playback.as_ref().or(redirected_playback.as_ref()) {
+                        diagnostics.opening(*generation, entry_id);
+                    }
+                    sample_schedule = crate::diagnostics::SampleSchedule::default();
                     last_media_title = None;
                     update_hdr_content_state(&app_handle, &mut hdr_output, false);
                     publish_playback_snapshot(
@@ -1292,6 +1375,9 @@ pub(super) fn mpv_event_loop(
                 mpv_event_id::MPV_EVENT_FILE_LOADED => {
                     let elapsed = file_timing.loaded(event_at);
                     let playback = starting_playback.as_ref().or(redirected_playback.as_ref());
+                    if let Some((generation, _)) = playback {
+                        diagnostics.loaded(*generation, elapsed);
+                    }
                     if let (Some(elapsed_ms), Some((generation, _))) = (elapsed, playback) {
                         info!("File loaded generation={generation} elapsed_ms={elapsed_ms}");
                     } else {
@@ -1360,6 +1446,7 @@ pub(super) fn mpv_event_loop(
                     }
                 }
                 mpv_event_id::MPV_EVENT_PLAYBACK_RESTART => {
+                    let replaying = end_file_emitted_for_current_item && diagnostic_seek;
                     let ready_ms = file_timing.ready(event_at);
                     seek_speed_refresh_active = false;
                     next_seek_speed_refresh_at = None;
@@ -1387,6 +1474,32 @@ pub(super) fn mpv_event_loop(
                     } else {
                         None
                     };
+                    if let Some((generation, _)) = loaded_playback.as_ref().or(redirected_playback.as_ref()) {
+                        if notify_file_loaded {
+                            let dimension = |property: &str, observed: i64| {
+                                if observed > 0 { return observed; }
+                                read_string_property(event_client, property).and_then(|v| v.parse().ok()).unwrap_or_default()
+                            };
+                            diagnostics.video(*generation, crate::diagnostics::VideoInfo {
+                                codec: read_string_property(event_client, "video-format").as_deref(),
+                                audio_codec: read_string_property(event_client, "audio-codec-name").as_deref(),
+                                hwdec: read_string_property(event_client, "hwdec-current").as_deref(),
+                                vo: read_string_property(event_client, "current-vo").as_deref(),
+                                ao: read_string_property(event_client, "current-ao").as_deref(),
+                                width: dimension("video-params/w", width), height: dimension("video-params/h", height),
+                                hdr: read_string_property(event_client, "video-params/gamma").as_deref().map(is_hdr_transfer),
+                            });
+                        }
+                        if diagnostic_seek {
+                            diagnostic_seek = false;
+                            let position = read_string_property(event_client, "time-pos")
+                                .and_then(|p| p.parse::<f64>().ok()).filter(|p| p.is_finite() && *p >= 0.0);
+                            if replaying { sample_schedule.ready(event_at, last_is_buffering); }
+                            let paused = read_flag(event_client, c"pause").unwrap_or(last_is_paused);
+                            diagnostics.restarted(*generation, position, paused, event_at);
+                            sample(*generation, "seek_end", position.unwrap_or(last_time_pos), &playback_entries, playback_speed);
+                        }
+                    }
                     let ready = ready_ms.map(|elapsed_ms| {
                         let paused = read_flag(event_client, c"pause").unwrap_or(last_is_paused);
                         (elapsed_ms, paused)
@@ -1407,6 +1520,9 @@ pub(super) fn mpv_event_loop(
                             if notify_file_loaded {
                                 if let Some((elapsed_ms, paused)) = ready {
                                     if let Some(id) = identity.as_ref() {
+                                        diagnostics.ready(id.generation, elapsed_ms, paused);
+                                        sample_schedule.ready(event_at, last_is_buffering);
+                                        sample(id.generation, "ready", last_time_pos, &playback_entries, playback_speed);
                                         info!(
                                             "Playback ready generation={} elapsed_ms={elapsed_ms} paused={paused}",
                                             id.generation
@@ -1446,6 +1562,12 @@ pub(super) fn mpv_event_loop(
                     wake_lock_manager.update(file_is_playing);
                 }
                 mpv_event_id::MPV_EVENT_SEEK => {
+                    if let Some((generation, _)) = loaded_playback.as_ref().or(redirected_playback.as_ref()) {
+                        diagnostic_seek = true;
+                        seek_deadline = Some(event_at + crate::diagnostics::SEEK_TIMEOUT);
+                        diagnostics.seek(*generation, last_time_pos, &last_seekable_ranges, hr_seek.as_deref(), event_at);
+                        sample(*generation, "seek_start", last_time_pos, &playback_entries, playback_speed);
+                    }
                     playback_entries.seek();
                     youtube_buffer = YoutubeBufferLog::default();
                     // Pair this restart with the request visible at SEEK. An
@@ -1580,6 +1702,11 @@ pub(super) fn mpv_event_loop(
                                     let is_paused_int = *(value_ptr as *mut c_int);
                                     let was_paused = last_is_paused;
                                     last_is_paused = is_paused_int != 0;
+                                    if last_is_paused != was_paused {
+                                        if let Some((generation, _)) = loaded_playback.as_ref().or(redirected_playback.as_ref()) {
+                                            diagnostics.pause(*generation, last_is_paused, last_time_pos);
+                                        }
+                                    }
                                     #[cfg(any(target_os = "macos", target_os = "windows"))]
                                     {
                                         emit_pip_state_on_pause_change(
@@ -1679,6 +1806,9 @@ pub(super) fn mpv_event_loop(
                                         let hwdec = c_str.to_string_lossy().trim().to_string();
                                         if last_hwdec_current.as_deref() != Some(hwdec.as_str()) {
                                             last_hwdec_current = Some(hwdec.clone());
+                                            if let Some((generation, _)) = loaded_playback.as_ref().or(redirected_playback.as_ref()) {
+                                                diagnostics.decoder(*generation, &hwdec);
+                                            }
                                             emit_event(
                                                 &app_handle,
                                                 "mpv-hwdec-current",
@@ -1718,6 +1848,13 @@ pub(super) fn mpv_event_loop(
                                         if !end_file_emitted_for_current_item && receiver_live.is_none() {
                                             #[cfg(debug_assertions)]
                                             debug!("Synthesizing end event from eof-reached");
+                                            if let Some((generation, _)) = &loaded_playback {
+                                                sample(*generation, "end", last_time_pos, &playback_entries, playback_speed);
+                                                // Preserve the observed position before the UI snaps to full duration.
+                                                diagnostics.media_end(*generation, crate::diagnostics::MediaEnd {
+                                                    position: last_time_pos, synthetic: true, ..Default::default()
+                                                });
+                                            }
                                             emit_end_file_and_progress(
                                                 &app_handle,
                                                 0,
@@ -1791,7 +1928,7 @@ pub(super) fn mpv_event_loop(
                                 {
                                     let node = value_ptr as *mut mpv_node;
                                     let json_cache_state = parse_node(node);
-                                    if trace_youtube {
+                                    if matches!(stream_recovery, StreamRecovery::Watching(_)) {
                                         youtube_buffer.update(&json_cache_state);
                                     }
                                     last_seekable_ranges = parse_seekable_ranges(&json_cache_state);
@@ -1808,7 +1945,16 @@ pub(super) fn mpv_event_loop(
                                 if (*prop_event).format == mpv_format::MPV_FORMAT_FLAG
                                     && !value_ptr.is_null()
                                 {
-                                    last_is_buffering = *(value_ptr as *mut c_int) != 0;
+                                    let buffering = *(value_ptr as *mut c_int) != 0;
+                                    if buffering != last_is_buffering {
+                                        sample_schedule.schedule(event_at, buffering);
+                                        if let Some((generation, _)) = loaded_playback.as_ref().or(redirected_playback.as_ref()) {
+                                            diagnostics.buffering(*generation, buffering, last_time_pos, last_buffered_pos, last_download_speed_bps);
+                                            let trigger = if buffering { "buffering_start" } else { "buffering_end" };
+                                            sample(*generation, trigger, last_time_pos, &playback_entries, playback_speed);
+                                        }
+                                    }
+                                    last_is_buffering = buffering;
                                 }
                             }
                             VOLUME_ID => {
@@ -1832,10 +1978,23 @@ pub(super) fn mpv_event_loop(
                                     update_snapshot(&app_handle, |snapshot| snapshot.playlist_count = *(value_ptr as *mut i64));
                                 }
                             }
+                            HR_SEEK_ID => {
+                                should_emit_progress = false;
+                                hr_seek = if (*prop_event).format == mpv_format::MPV_FORMAT_STRING && !value_ptr.is_null() {
+                                    let ptr = *value_ptr.cast::<*const std::os::raw::c_char>();
+                                    if ptr.is_null() { None } else { CStr::from_ptr(ptr).to_str().ok().map(str::to_owned) }
+                                } else { None };
+                            }
                             SPEED_ID => {
                                 if (*prop_event).format == mpv_format::MPV_FORMAT_DOUBLE && !value_ptr.is_null() {
                                     let speed = *(value_ptr as *mut f64);
                                     if speed.is_finite() && speed > 0.0 {
+                                        let changed = playback_speed.replace(speed) != Some(speed);
+                                        if changed && is_current_file_loaded && !notify_start && !end_file_emitted_for_current_item {
+                                            if let Some((generation, _)) = loaded_playback.as_ref().or(redirected_playback.as_ref()) {
+                                                sample(*generation, "speed_changed", last_time_pos, &playback_entries, playback_speed);
+                                            }
+                                        }
                                         update_snapshot(&app_handle, |snapshot| snapshot.speed = speed);
                                         let state = app_handle.state::<AppState>();
                                         let status = state.audio_output.update_speed(speed);
@@ -2141,6 +2300,11 @@ pub(super) fn mpv_event_loop(
                         }
 
                         if should_emit_progress {
+                            if matches!((*event).reply_usrdata, TIME_POS_ID | DURATION_ID) {
+                                if let Some((generation, _)) = loaded_playback.as_ref().or(redirected_playback.as_ref()) {
+                                    diagnostics.progress(*generation, last_time_pos, last_duration);
+                                }
+                            }
                             let file_is_playing = is_current_file_loaded
                                 && !last_is_paused
                                 && !eof_reached.load(Ordering::Relaxed);
@@ -2172,6 +2336,11 @@ pub(super) fn mpv_event_loop(
                     if let Some(end) = (*event).data.cast::<MpvEventEndFile>().as_ref() {
                         if !playback_entries.matches_entry(end.playlist_entry_id) { continue; }
                     }
+                    if !end_file_emitted_for_current_item {
+                        if let Some((generation, _)) = loaded_playback.as_ref().or(redirected_playback.as_ref()) {
+                            sample(*generation, "end", last_time_pos, &playback_entries, playback_speed);
+                        }
+                    }
                     let elapsed_ms = file_timing.end(event_at);
                     external_tracks.cancel_all(event_client);
                     is_current_file_loaded = false;
@@ -2182,7 +2351,7 @@ pub(super) fn mpv_event_loop(
                     seek_speed_refresh_active = false;
                     next_seek_speed_refresh_at = None;
                     update_hdr_content_state(&app_handle, &mut hdr_output, false);
-                    let (reason, playback_error) = if !(*event).data.is_null() {
+                    let (reason, playback_error, inserted) = if !(*event).data.is_null() {
                         let end_file = &*((*event).data as *const MpvEventEndFile);
                         let end = match end_file.reason {
                             2 | 3 => PlaybackEntryEnd::Stopped,
@@ -2190,9 +2359,9 @@ pub(super) fn mpv_event_loop(
                             _ => PlaybackEntryEnd::Finished,
                         };
                         playback_entries.end(end_file.playlist_entry_id, end);
-                        (end_file.reason, end_file.error)
+                        (end_file.reason, end_file.error, end_file.playlist_insert_num_entries)
                     } else {
-                        (-1, 0)
+                        (-1, 0, 0)
                     };
                     let inbound = starting_playback.as_ref().or(loaded_playback.as_ref())
                         .filter(|(_, key)| crate::cast_receiver::is_receiver_key(key));
@@ -2224,6 +2393,7 @@ pub(super) fn mpv_event_loop(
                         let generation = failed_playback.map(|(generation, _)| *generation);
                         warn!("{}", failure_line(generation, elapsed_ms, playback_error, retrying_download));
                     }
+                    let mut mirror_only = false;
                     if let Some((generation, key)) = failed_playback.filter(|_| !retrying_download) {
                         let state: tauri::State<'_, AppState> = app_handle.state();
                         // Read before taking the coordinator's current-generation guard.
@@ -2231,6 +2401,7 @@ pub(super) fn mpv_event_loop(
                         // A successful receiver LOAD owns playback. mpv may still
                         // fail to open the paused local copy asynchronously.
                         let mirror = state.playback_state.observe_cast_mirror(*generation, key, true);
+                        mirror_only = matches!(mirror, CastMirror::Opening | CastMirror::Active | CastMirror::Failed);
                         if mirror != CastMirror::Inactive {
                             info!("Local cast mirror failed generation={generation} previous={mirror:?}");
                         }
@@ -2245,6 +2416,14 @@ pub(super) fn mpv_event_loop(
                                 );
                             });
                         }
+                    }
+                    if let Some((generation, _)) = starting_playback.as_ref()
+                        .or(loaded_playback.as_ref()).or(redirected_playback.as_ref())
+                    {
+                        diagnostics.media_end(*generation, crate::diagnostics::MediaEnd {
+                            reason, error: playback_error, error_name: super::logging::error_name(playback_error),
+                            position: last_time_pos, synthetic: false, retrying: retrying_download, mirror: mirror_only, inserted,
+                        });
                     }
                     eof_reached.store(reason == 0 && !retrying_download, Ordering::SeqCst);
                     if reason == 0 && end_file_emitted_for_current_item {
