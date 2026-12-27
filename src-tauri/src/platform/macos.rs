@@ -444,51 +444,22 @@ mod imp {
         cleanup_pip_event_ctx(state);
     }
 
-    fn normalize_mpv_version(raw: Option<&str>) -> String {
-        let Some(value) = raw else {
-            return "Unavailable".to_string();
-        };
-        let trimmed = value.trim();
-        let normalized = trimmed.strip_prefix("mpv ").unwrap_or(trimmed);
-        if normalized.is_empty() {
-            "Unavailable".to_string()
-        } else {
-            normalized.to_string()
-        }
-    }
-
-    fn normalize_ffmpeg_version(raw: Option<&str>) -> String {
-        let Some(value) = raw else {
-            return "Unavailable".to_string();
-        };
-        let trimmed = value.trim();
-        if trimmed.is_empty() {
-            "Unavailable".to_string()
-        } else {
-            trimmed.to_string()
-        }
-    }
-
-    fn build_about_credits(mpv_version: Option<&str>, ffmpeg_version: Option<&str>) -> String {
-        let mpv = normalize_mpv_version(mpv_version);
-        let ffmpeg = normalize_ffmpeg_version(ffmpeg_version);
-        format!("mpv: {mpv}\nFFmpeg: {ffmpeg}")
-    }
-
-    fn configure_about_menu(
-        app: &tauri::App,
-        mpv_version: Option<String>,
-        ffmpeg_version: Option<String>,
-    ) -> Result<(), tauri::Error> {
+    fn configure_about_menu(app: &tauri::App) -> Result<(), tauri::Error> {
         let app_handle = app.handle().clone();
         let pkg_info = app_handle.package_info();
         let config = app_handle.config();
+        let state = app.state::<AppState>();
+        let versions = &state.runtime_versions;
         let about_metadata = AboutMetadata {
             name: Some(pkg_info.name.clone()),
+            version: Some(versions.soia_version.to_owned()),
+            // An omitted build number lets AppKit append CFBundleVersion in parentheses.
+            short_version: Some(String::new()),
             copyright: config.bundle.copyright.clone(),
-            credits: Some(build_about_credits(
-                mpv_version.as_deref(),
-                ffmpeg_version.as_deref(),
+            credits: Some(format!(
+                "mpv: {}\nFFmpeg: {}",
+                versions.mpv_version.as_deref().unwrap_or("Unavailable"),
+                versions.ffmpeg_version.as_deref().unwrap_or("Unavailable"),
             )),
             icon: Some(tauri::include_image!("./icons/128x128@2x.png")),
             ..Default::default()
@@ -948,22 +919,7 @@ mod imp {
             .get_webview_window("main")
             .expect("Failed to get main window");
 
-        {
-            let app_state: tauri::State<'_, AppState> = app.state::<AppState>();
-            let (about_mpv_version, about_ffmpeg_version) = {
-                let mpv_guard = app_state
-                    .mpv_player
-                    .lock()
-                    .map_err(|e| io::Error::other(e.to_string()))?;
-                (
-                    mpv_guard.get_property_string("mpv-version").ok(),
-                    mpv_guard.get_property_string("ffmpeg-version").ok(),
-                )
-            };
-
-            configure_about_menu(app, about_mpv_version, about_ffmpeg_version)
-                .map_err(io::Error::other)?;
-        }
+        configure_about_menu(app).map_err(io::Error::other)?;
 
         register_media_remote(&app.handle());
         register_pip_event_callback(&app.handle());

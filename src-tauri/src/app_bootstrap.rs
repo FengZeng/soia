@@ -138,14 +138,19 @@ fn build_app_state(
     audio_settings: crate::audio_output::AudioSettings,
     cast_receiver: crate::cast_receiver::Receiver,
 ) -> AppState {
-    let diagnostics = Arc::new(crate::diagnostics::PlaybackDiagnostics::new(
-        crate::logging::write_diagnostic, env!("CARGO_PKG_VERSION"),
+    let runtime_versions = crate::runtime_versions::RuntimeVersions::new(
         mpv_player_handle.get_property_string("mpv-version").ok().as_deref(),
         mpv_player_handle.get_property_string("ffmpeg-version").ok().as_deref(),
+    );
+    let diagnostics = Arc::new(crate::diagnostics::PlaybackDiagnostics::new(
+        crate::logging::write_diagnostic, runtime_versions.soia_version,
+        runtime_versions.mpv_version.as_deref(),
+        runtime_versions.ffmpeg_version.as_deref(),
     ));
     mpv_player_handle.attach_diagnostics(&diagnostics);
     let mpv_player = Arc::new(Mutex::new(mpv_player_handle));
     AppState {
+        runtime_versions,
         diagnostics,
         playback_service: crate::core::playback_service::PlaybackService::new(mpv_player.clone()),
         casting_service: crate::casting::CastingService::new(vec![

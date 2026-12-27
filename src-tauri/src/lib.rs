@@ -26,6 +26,7 @@ mod online_subtitles;
 mod platform;
 mod playback_source;
 mod remote_control;
+mod runtime_versions;
 mod shader_pipeline;
 mod subtitles;
 mod ytdlp;
@@ -38,6 +39,7 @@ const FRONTEND_READY_EVENT: &str = "soia-frontend-ready";
 const STARTUP_WINDOW_SHOW_FALLBACK_MS: u64 = 3000;
 
 pub struct AppState {
+    pub(crate) runtime_versions: runtime_versions::RuntimeVersions,
     pub(crate) diagnostics: Arc<diagnostics::PlaybackDiagnostics>,
     pub mpv_player: Arc<Mutex<MpvHandle>>,
     pub(crate) audio_output: audio_output::AudioOutputRuntime,

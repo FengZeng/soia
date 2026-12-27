@@ -1,5 +1,30 @@
 # Changelog
 
+## [0.2.16] - 2026-12-27
+
+### Features
+
+- Added a DLNA Receiver on desktop and Android. Devices on the same local network can cast to Soia while the app is in the foreground. The receiver is off by default on desktop and on by default on Android. You can rename it in Settings.
+- Added desktop downloads for individual YouTube and Bilibili videos and entire playlists using local yt-dlp. Track progress, retry failed items, and choose a download folder, maximum resolution, and preferred video codec per playlist.
+- Added playlist imports for Bilibili multipart videos and collections. Playback starts at the linked part or episode even if you skip creating the playlist.
+
+### Improvements
+
+- Reduced YouTube buffering by tuning HTTP range sizes separately for video and audio, whether Multi-thread Download is on or off. Soia can resume interrupted transfers and automatically refreshes expired stream URLs while preserving the latest playback position and pause state.
+- Playback and casting prefer verified local downloads. When deleting a playlist, you can move its downloaded files to Trash while keeping files shared with other playlists.
+- Soia looks for yt-dlp on `PATH` when no executable is configured. On macOS, it also checks Homebrew locations and finds helpers such as FFmpeg and Deno more reliably.
+- When receiving a DLNA cast, Soia can resume interrupted transfers if the source supports byte ranges. For on-demand media with a known duration, you can request the next item from the sender using Soia or the browser-based Remote Controller.
+- Combined Soia and mpv messages in `soia.log`, with separate log levels for the file and terminal. Improved redaction of signed URLs, request headers, and network paths.
+
+### Fixes
+
+- Show yt-dlp errors when a YouTube link fails to load. Distinguish HLS recordings from live streams so Soia can resume seekable recordings and skip resume attempts on live streams.
+- Fixed casting failures after CDN redirects and improved recovery when an audio stream fails. DLNA autoplay now handles receivers that stop during the final whole second of a track.
+- Keep the playback position in sync after handing off to a cast device. Soia pauses DLNA receiver discovery while casting to another device.
+- Restore the window within reach on macOS and Windows after a display is disconnected or its scaling changes.
+- On Android, preserve the video's aspect ratio and rotation when the playback surface is recreated. Match the status and navigation bars to the selected theme.
+- Corrected the FFmpeg version in Settings > About > Runtime on Windows and Linux. About Soia on macOS now shows the current app version.
+
 ## [0.2.15] - 2026-12-12
 
 ### Features

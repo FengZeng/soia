@@ -19,27 +19,18 @@ You can also go to System Settings > Privacy & Security and click "Open Anyway" 
 
 The app is open-source and its code is publicly available for anyone to inspect.
 
-## [0.2.15] - 2026-12-12
+## [0.2.16] - 2026-12-27
 
 ### Highlights
 
-* **Stream Blu-ray and DVD ISO images from your network**
-  Open a supported ISO from an SMB share or WebDAV server and Soia plays the longest title without downloading the entire image first. WebDAV servers must support HTTP byte-range requests.
+* **Cast to Soia from your phone**
+  Turn on **Settings > DLNA Receiver** and choose a receiver name. Keep Soia visible, then select that name in a DLNA app on the same network. For supported videos, you can request the next item from Soia or the browser-based Remote Controller.
 
-* **Dolby Vision on Linux**
-  Soia now supports Dolby Vision rendering in Linux Wayland sessions.
+* **Smoother YouTube playback with less buffering**
+  Soia now sizes HTTP range requests separately for video and audio to reduce buffering, whether **Multi-thread Download** is on or off. If a connection drops, Soia can resume from the last byte received. When a stream link expires, Soia refreshes it automatically and keeps your place, even if you pause or seek during recovery.
 
-* **Find and sort network connections on the desktop**
-  Connection cards show which sources are online. Soia remembers whether you sort by online status, newest first, or name. SMB discovery now also uses NetBIOS to find more devices.
+* **Download YouTube and Bilibili playlists on desktop**
+  Save one video or a whole playlist with local yt-dlp. Choose the folder, maximum resolution, and preferred codec for each playlist. Soia uses verified downloads first for playback and casting. Bilibili downloads exclude previews, interactive videos, and videos that require joining multiple segments.
 
-* **Browse large network folders more smoothly**
-  The desktop app and browser-based Remote Controller render directory entries as you scroll. Both hide dotfiles in SMB and WebDAV folders. On desktop, breadcrumbs fit narrow windows and Back from a connection's root returns to the connection list.
-
-* **Get more reliable streaming and casting**
-  HLS playback and casting follow redirected playlists and resolve their segment and key URLs correctly. DLNA autoplay can advance when certain receivers get stuck near the end of a local file.
-
-* **Return to your window after fullscreen playback**
-  On Windows and Linux, stopping fullscreen playback restores the desktop window.
-
-* **Updated desktop playback runtime**
-  macOS, Windows, and Linux builds use mpv v0.41.0-r24. Linux `.deb` packages avoid bundling duplicate copies of runtime libraries.
+* **Open a Bilibili video at the right episode**
+  Follow a link to a specific part or episode and start watching there. You can import the other parts or the full collection as a playlist, or just play the linked video.

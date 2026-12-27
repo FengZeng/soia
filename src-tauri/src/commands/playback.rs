@@ -1805,50 +1805,11 @@ mod tests {
     }
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct RuntimeVersions {
-    soia_version: String,
-    mpv_version: Option<String>,
-    ffmpeg_version: Option<String>,
-}
-
-fn normalize_mpv_version(value: Option<String>) -> Option<String> {
-    value.map(|raw| raw.trim().to_string()).and_then(|trimmed| {
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed.strip_prefix("mpv ").unwrap_or(&trimmed).to_string())
-        }
-    })
-}
-
-fn normalize_generic_version(value: Option<String>) -> Option<String> {
-    value.map(|raw| raw.trim().to_string()).and_then(|trimmed| {
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed)
-        }
-    })
-}
-
 #[tauri::command]
 pub(crate) fn get_runtime_versions(
     state: tauri::State<'_, AppState>,
-) -> Result<RuntimeVersions, String> {
-    let (mpv_version, ffmpeg_version) = with_mpv(&state, |mpv_guard| {
-        Ok((
-            mpv_guard.get_property_string("mpv-version").ok(),
-            mpv_guard.get_property_string("ffmpeg-version").ok(),
-        ))
-    })?;
-
-    Ok(RuntimeVersions {
-        soia_version: env!("CARGO_PKG_VERSION").to_string(),
-        mpv_version: normalize_mpv_version(mpv_version),
-        ffmpeg_version: normalize_generic_version(ffmpeg_version),
-    })
+) -> crate::runtime_versions::RuntimeVersions {
+    state.runtime_versions.clone()
 }
 
 fn resolve_local_media_path(path: &str) -> Option<PathBuf> {
