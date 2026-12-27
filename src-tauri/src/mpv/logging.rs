@@ -78,24 +78,25 @@ pub(super) fn failure_line(generation: Option<u64>, elapsed_ms: Option<u128>, co
     format!("Playback failed generation={generation} elapsed_ms={elapsed} error={code} reason={reason}{suffix}")
 }
 
-// FFmpeg can alternate the same diagnostic and help text for every affected
-// keyframe. Keep the first occurrence and count exact repeats per input.
+// FFmpeg can repeat diagnostics for every keyframe, and cplayer can report
+// video EOF on every tick while audio drains. Keep the first line per input.
 #[derive(Default)]
-struct DecoderWarnings {
+struct RepeatedMessages {
     keys: RandomState,
-    entries: Vec<WarningEntry>,
+    entries: Vec<MessageEntry>,
     deadline: Option<Instant>,
     revision: usize,
 }
 
-struct WarningEntry {
+struct MessageEntry {
     fingerprint: u64,
+    level: String,
     prefix: String,
     text: String,
     repeats: usize,
 }
 
-impl DecoderWarnings {
+impl RepeatedMessages {
     const WINDOW: Duration = Duration::from_secs(120);
     const CAPACITY: usize = 16;
     const MAX_BYTES: usize = 2048;
@@ -112,16 +113,17 @@ impl DecoderWarnings {
     }
 
     fn record(&mut self, level: &str, prefix: &str, text: &str, now: Instant, emit: &impl Fn(&str, &str, &str)) {
-        if level != "warn" || !(prefix == "ffmpeg" || prefix.starts_with("ffmpeg/"))
-            || prefix.len() + text.len() > Self::MAX_BYTES
-        {
+        let decoder_warning = level == "warn" && (prefix == "ffmpeg" || prefix.starts_with("ffmpeg/"));
+        let video_eof = matches!(level, "v" | "debug" | "trace")
+            && prefix == "cplayer" && text == "video EOF (status=4)";
+        if !(decoder_warning || video_eof) || prefix.len() + text.len() > Self::MAX_BYTES {
             emit(level, prefix, text);
             return;
         }
         self.discard_stale();
         // Different URLs can redact to the same origin. Compare the original
         // input with a per-reader random key, and retain only sanitized strings.
-        let fingerprint = self.keys.hash_one((prefix, text));
+        let fingerprint = self.keys.hash_one((level, prefix, text));
         if let Some(entry) = self.entries.iter_mut().find(|entry| entry.fingerprint == fingerprint) {
             entry.repeats += 1;
             return;
@@ -129,10 +131,12 @@ impl DecoderWarnings {
         let prefix = crate::logging::sanitize(prefix);
         let text = crate::logging::sanitize(text);
         emit(level, &prefix, &text);
-        if self.entries.len() < Self::CAPACITY && prefix.len() + text.len() <= Self::MAX_BYTES {
+        // Reserve room for the fixed EOF message even after a burst of distinct warnings.
+        if (video_eof || self.entries.len() < Self::CAPACITY) && prefix.len() + text.len() <= Self::MAX_BYTES {
             self.deadline.get_or_insert(now + Self::WINDOW);
-            self.entries.push(WarningEntry {
+            self.entries.push(MessageEntry {
                 fingerprint,
+                level: level.to_owned(),
                 prefix: prefix.into_owned(),
                 text: text.into_owned(),
                 repeats: 0,
@@ -144,7 +148,7 @@ impl DecoderWarnings {
         self.discard_stale();
         for entry in self.entries.drain(..) {
             if entry.repeats > 0 {
-                emit("warn", &entry.prefix, &format!("repeats={} {}", entry.repeats, entry.text));
+                emit(&entry.level, &entry.prefix, &format!("repeats={} {}", entry.repeats, entry.text));
             }
         }
         self.deadline = None;
@@ -213,7 +217,7 @@ unsafe fn read_logs(ctx: *mut c_void, stop: &AtomicBool, emit: impl Fn(&str, &st
     // Drain already queued diagnostics on exit, but bound the work even if a
     // still-playing source produces a continuous stream of trace messages.
     let mut drain_budget = 1024;
-    let mut warnings = DecoderWarnings::default();
+    let mut messages = RepeatedMessages::default();
     loop {
         let stopping = stop.load(Ordering::Acquire);
         if stopping {
@@ -225,16 +229,16 @@ unsafe fn read_logs(ctx: *mut c_void, stop: &AtomicBool, emit: impl Fn(&str, &st
         let timeout = if stopping {
             0.0
         } else {
-            warnings.deadline.map_or(-1.0, |end| end.saturating_duration_since(Instant::now()).as_secs_f64())
+            messages.deadline.map_or(-1.0, |end| end.saturating_duration_since(Instant::now()).as_secs_f64())
         };
         let Some(event) = (unsafe { mpv_wait_event(ctx, timeout).as_ref() }) else { break };
         let now = Instant::now();
-        if warnings.deadline.is_some_and(|end| now >= end) {
-            warnings.flush(&emit);
+        if messages.deadline.is_some_and(|end| now >= end) {
+            messages.flush(&emit);
         }
         match event.event_id {
             mpv_event_id::MPV_EVENT_NONE if stopping => break,
-            mpv_event_id::MPV_EVENT_START_FILE | mpv_event_id::MPV_EVENT_END_FILE => warnings.flush(&emit),
+            mpv_event_id::MPV_EVENT_START_FILE | mpv_event_id::MPV_EVENT_END_FILE => messages.flush(&emit),
             // libmpv delivers shutdown ahead of any remaining log messages.
             mpv_event_id::MPV_EVENT_SHUTDOWN => stop.store(true, Ordering::Release),
             mpv_event_id::MPV_EVENT_LOG_MESSAGE => {
@@ -249,17 +253,47 @@ unsafe fn read_logs(ctx: *mut c_void, stop: &AtomicBool, emit: impl Fn(&str, &st
                 let prefix = unsafe { CStr::from_ptr(msg.prefix) }.to_string_lossy();
                 let text = unsafe { CStr::from_ptr(msg.text) }.to_string_lossy();
                 let text = text.trim_end_matches(['\r', '\n']);
-                warnings.record(&level, &prefix, text, now, &emit);
+                messages.record(&level, &prefix, text, now, &emit);
             }
             _ => {}
         }
     }
-    warnings.flush(&emit);
+    messages.flush(&emit);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_eof_keeps_the_first_debug_line_and_counts_repeats_at_the_same_level() {
+        let now = Instant::now();
+        let mut messages = RepeatedMessages::default();
+        let lines = std::cell::RefCell::new(Vec::new());
+        let emit = |level: &str, prefix: &str, text: &str| {
+            lines.borrow_mut().push(format!("{level} {prefix} {text}"));
+        };
+        let eof = "video EOF (status=4)";
+        for _ in 0..1278 {
+            messages.record("debug", "cplayer", eof, now, &emit);
+        }
+        assert_eq!(lines.borrow().len(), 1);
+        for _ in 0..2 {
+            messages.record("warn", "cplayer", eof, now, &emit);
+            messages.record("debug", "cplayer", "video EOF (status=3)", now, &emit);
+        }
+        messages.flush(&emit);
+        messages.record("debug", "cplayer", eof, now, &emit);
+        assert_eq!(*lines.borrow(), [
+            "debug cplayer video EOF (status=4)",
+            "warn cplayer video EOF (status=4)",
+            "debug cplayer video EOF (status=3)",
+            "warn cplayer video EOF (status=4)",
+            "debug cplayer video EOF (status=3)",
+            "debug cplayer repeats=1277 video EOF (status=4)",
+            "debug cplayer video EOF (status=4)",
+        ]);
+    }
 
     #[test]
     fn counts_interleaved_warnings_per_decoder_and_resets_between_files() {
@@ -273,7 +307,7 @@ mod tests {
         );
         let safe_help = help.replace("videolan.org/upload/", "videolan.org");
         let now = Instant::now();
-        let mut warnings = DecoderWarnings::default();
+        let mut warnings = RepeatedMessages::default();
         let lines = std::cell::RefCell::new(Vec::new());
         let emit = |_: &str, prefix: &str, text: &str| lines.borrow_mut().push(format!("{prefix} {text}"));
         for _ in 0..7 {
@@ -282,7 +316,7 @@ mod tests {
         }
         warnings.record("warn", "ffmpeg/audio", help, now, &emit);
         assert_eq!(lines.borrow().len(), 3);
-        assert_eq!(warnings.deadline, Some(now + DecoderWarnings::WINDOW));
+        assert_eq!(warnings.deadline, Some(now + RepeatedMessages::WINDOW));
         warnings.flush(&emit);
         assert!(warnings.deadline.is_none());
         warnings.record("warn", "ffmpeg/video", late_sei, now, &emit);
@@ -299,7 +333,7 @@ mod tests {
     #[test]
     fn distinguishes_private_urls_without_storing_or_emitting_their_secrets() {
         let now = Instant::now();
-        let mut warnings = DecoderWarnings::default();
+        let mut warnings = RepeatedMessages::default();
         let lines = std::cell::RefCell::new(Vec::new());
         let emit = |_: &str, _: &str, text: &str| lines.borrow_mut().push(text.to_owned());
         for path in ["one", "two", "two", "one", "two"] {
@@ -318,7 +352,7 @@ mod tests {
     #[test]
     fn changed_filters_discard_repeat_counts_on_next_warning_or_flush() {
         let now = Instant::now();
-        let mut warnings = DecoderWarnings::default();
+        let mut warnings = RepeatedMessages::default();
         let lines = std::cell::RefCell::new(Vec::new());
         let emit = |_: &str, _: &str, text: &str| lines.borrow_mut().push(text.to_owned());
         for _ in 0..2 {
@@ -330,7 +364,7 @@ mod tests {
         for _ in 0..2 {
             warnings.record("warn", "ffmpeg", "first", later, &emit);
         }
-        assert_eq!(warnings.deadline, Some(later + DecoderWarnings::WINDOW));
+        assert_eq!(warnings.deadline, Some(later + RepeatedMessages::WINDOW));
         warnings.revision = warnings.revision.wrapping_sub(1);
         warnings.flush(&emit);
         assert_eq!(*lines.borrow(), ["first", "first"]);
@@ -339,10 +373,10 @@ mod tests {
     #[test]
     fn errors_other_modules_and_overflow_are_never_coalesced() {
         let now = Instant::now();
-        let mut warnings = DecoderWarnings::default();
+        let mut warnings = RepeatedMessages::default();
         let count = std::cell::Cell::new(0);
         let emit = |_: &str, _: &str, _: &str| count.set(count.get() + 1);
-        let long = "x".repeat(DecoderWarnings::MAX_BYTES);
+        let long = "x".repeat(RepeatedMessages::MAX_BYTES);
         for _ in 0..2 {
             warnings.record("error", "ffmpeg/video", "error", now, &emit);
             warnings.record("warn", "cplayer", "warning", now, &emit);
@@ -350,14 +384,14 @@ mod tests {
         }
         assert_eq!(count.get(), 6);
         assert!(warnings.entries.is_empty());
-        for i in 0..DecoderWarnings::CAPACITY {
+        for i in 0..RepeatedMessages::CAPACITY {
             warnings.record("warn", "ffmpeg", &i.to_string(), now, &emit);
         }
         for _ in 0..2 {
             warnings.record("warn", "ffmpeg", "overflow", now, &emit);
         }
-        assert_eq!(warnings.entries.len(), DecoderWarnings::CAPACITY);
-        assert_eq!(count.get(), 8 + DecoderWarnings::CAPACITY);
+        assert_eq!(warnings.entries.len(), RepeatedMessages::CAPACITY);
+        assert_eq!(count.get(), 8 + RepeatedMessages::CAPACITY);
     }
 
     #[test]

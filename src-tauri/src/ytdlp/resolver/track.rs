@@ -11,21 +11,30 @@ fn ttl(expires_at: Option<i64>) -> String {
         end.saturating_sub(chrono::Utc::now().timestamp()).to_string())
 }
 
-pub(super) struct Attempt {
-    pub origin: Arc<cache::Origin>,
-    pub retried: bool,
-    client_hit: bool,
-    bypassed_cache: bool,
-    denied: OnceLock<()>,
+pub(super) enum Source {
+    LocalYoutube(String),
+    Remote { origin: Arc<cache::Origin>, client_hit: bool, bypassed_cache: bool },
+}
+
+pub(crate) struct Attempt {
+    pub(super) source: Source,
+    pub(super) retried: bool,
+    denied: OnceLock<u16>,
 }
 
 impl Attempt {
     pub(super) fn new(batch: &cache::Batch, retried: bool) -> Self {
-        Self { origin: batch.origin.clone(), retried, client_hit: batch.client_hit,
-            bypassed_cache: batch.bypassed_cache, denied: OnceLock::new() }
+        let source = Source::Remote {
+            origin: batch.origin.clone(), client_hit: batch.client_hit, bypassed_cache: batch.bypassed_cache,
+        };
+        Self { source, retried, denied: Default::default() }
     }
 
-    pub(super) fn denied(&self) -> bool { self.denied.get().is_some() }
+    pub(super) fn local_youtube(page: &str, retried: bool) -> Self {
+        Self { source: Source::LocalYoutube(page.to_owned()), retried, denied: OnceLock::new() }
+    }
+
+    pub(crate) fn denial_status(&self) -> Option<u16> { self.denied.get().copied() }
 }
 
 pub(crate) struct Track {
@@ -37,17 +46,22 @@ pub(crate) struct Track {
 }
 
 impl Track {
+    pub(super) fn local_youtube(attempt: Arc<Attempt>) -> Self {
+        Self { attempt, role: "media", expires_at: vec![], opened: AtomicBool::new(false) }
+    }
+
     pub(super) fn new(attempt: Arc<Attempt>, format: &Format, fallbacks: &[AudioFallback]) -> Self {
         let role = match format.kind.as_str() {
             "audio" => "audio", "video" => "video", "combined" => "combined",
             "manifest" => "manifest", _ => "unknown",
         };
         let host = Url::parse(&format.url).ok();
-        let origin = &attempt.origin;
-        log::info!("Selected resolver track request_id={} batch={} track={role} {} host={} ttl_s={} cache={} refresh={}",
-            origin.meta.request_id, origin.revision, format.diagnostics(),
-            host.as_ref().and_then(Url::host_str).unwrap_or("-"), ttl(format.expires_at),
-            if attempt.client_hit { "client" } else { origin.meta.cache }, attempt.bypassed_cache);
+        if let Source::Remote { origin, client_hit, bypassed_cache } = &attempt.source {
+            log::info!("Selected resolver track request_id={} batch={} track={role} {} host={} ttl_s={} cache={} refresh={}",
+                origin.meta.request_id, origin.revision, format.diagnostics(),
+                host.as_ref().and_then(Url::host_str).unwrap_or("-"), ttl(format.expires_at),
+                if *client_hit { "client" } else { origin.meta.cache }, bypassed_cache);
+        }
         let expires_at = std::iter::once(format.expires_at)
             .chain(fallbacks.iter().map(|f| f.expires_at)).collect();
         Self { attempt, role, expires_at, opened: AtomicBool::new(false) }
@@ -58,9 +72,14 @@ impl Track {
         if !matches!(status, 401 | 403 | 410) { return; }
         let a = &self.attempt;
         a.denied.get_or_init(|| {
-            let invalidated = cache::reject(&a.origin);
-            log::warn!("Resolver media denied request_id={} batch={} track={} status={} invalidated={} retry_eligible={}",
-                a.origin.meta.request_id, a.origin.revision, self.role, status, invalidated, !a.retried);
+            if let Source::Remote { origin, .. } = &a.source {
+                let invalidated = cache::reject(origin);
+                log::warn!("Resolver media denied request_id={} batch={} track={} status={} invalidated={} retry_eligible={}",
+                    origin.meta.request_id, origin.revision, self.role, status, invalidated, !a.retried);
+            } else {
+                log::warn!("YouTube media denied backend=local-yt-dlp status={status} retry_eligible={}", !a.retried);
+            }
+            status
         });
     }
 
@@ -71,15 +90,15 @@ impl Track {
     pub(crate) fn response(&self, status: Option<u16>, host: &str, redirects: Option<usize>,
         range: &str, elapsed: Duration, index: usize,
     ) {
+        let Source::Remote { origin, bypassed_cache, .. } = &self.attempt.source else { return; };
         let level = if !status.is_some_and(|s| (200..300).contains(&s)) { log::Level::Warn }
             else if !self.opened.swap(true, Ordering::Relaxed) { log::Level::Info } else { log::Level::Debug };
-        let origin = &self.attempt.origin;
         log::log!(level, "Resolver track response request_id={} batch={} track={} status={} host={} redirects={} range={} elapsed_ms={} ttl_s={} refresh={} fallback={}",
             origin.meta.request_id, origin.revision, self.role,
             status.map_or_else(|| "transport_error".into(), |n| n.to_string()),
             host, redirects.map_or_else(|| "unknown".into(), |n| n.to_string()),
             range, elapsed.as_millis(), self.ttl(index),
-            self.attempt.bypassed_cache, index > 0);
+            bypassed_cache, index > 0);
     }
 }
 
@@ -95,12 +114,12 @@ impl Track {
         let origin = Arc::new(cache::Origin {
             key, revision: u64::MAX, meta: ResponseMeta { request_id: "-".into(), cache: "miss" },
         });
-        let attempt = Arc::new(Attempt { origin, client_hit: false, retried: false,
-            bypassed_cache: false, denied: OnceLock::new() });
+        let source = Source::Remote { origin, client_hit: false, bypassed_cache: false };
+        let attempt = Arc::new(Attempt { source, retried: false, denied: Default::default() });
         Arc::new(Self { attempt, role: "audio", expires_at: vec![None], opened: AtomicBool::new(false) })
     }
 
-    pub(crate) fn was_denied(&self) -> bool { self.attempt.denied() }
+    pub(crate) fn was_denied(&self) -> bool { self.attempt.denial_status().is_some() }
 }
 
 #[cfg(test)]

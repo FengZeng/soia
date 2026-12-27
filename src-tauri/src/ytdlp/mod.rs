@@ -370,7 +370,7 @@ pub(crate) async fn try_resolve(
     let resolve = async {
         match resolver {
             PageResolver::Remote(server) => resolver::resolve_media(server, raw_url, &settings.format).await,
-            _ => extract_media(app, raw_url, settings).await,
+            _ => extract_media(app, raw_url, settings, false).await,
         }
     };
     log_resolution("media", backend, raw_url, generation, resolve, |media| media.streams.len())
@@ -396,7 +396,9 @@ async fn page_resolver(
     }
 }
 
-async fn extract_media(app: &AppHandle, raw_url: &str, settings: YtdlpSettings) -> Result<ResolvedMedia, String> {
+async fn extract_media(
+    app: &AppHandle, raw_url: &str, settings: YtdlpSettings, retried: bool,
+) -> Result<ResolvedMedia, String> {
     let ytdl_path = configured_binary(&settings)?;
     let proxy_url = crate::network::proxy::current_proxy_key(app)?;
     let context = CastResolutionContext::new(&settings, proxy_url.clone());
@@ -413,16 +415,33 @@ async fn extract_media(app: &AppHandle, raw_url: &str, settings: YtdlpSettings) 
     } else {
         log::debug!("no cast descriptor was produced during playback resolution");
     }
-    let streams = select_local_streams(raw_url, &value);
+    local_playback_media(raw_url, &value, settings.format, retried)
+}
+
+fn local_playback_media(
+    raw_url: &str, value: &Value, prefs: YtdlpFormatSettings, retried: bool,
+) -> Result<ResolvedMedia, String> {
+    let mut streams = select_local_streams(raw_url, value);
     if streams.is_empty() {
         return Err("yt-dlp did not return a playable URL".to_string());
     }
+    let is_live_playback = is_live_media(value);
     Ok(ResolvedMedia {
-        retry: None,
+        retry: resolver::Retry::local_youtube(raw_url, &mut streams, prefs, is_live_playback, retried),
         streams,
-        title: extract_media_title(&value),
-        is_live_playback: is_live_media(&value),
+        title: extract_media_title(value),
+        is_live_playback,
     })
+}
+
+#[cfg(test)]
+pub(crate) fn youtube_test_media(video: &str, audio: &str, retried: bool) -> ResolvedMedia {
+    local_playback_media("https://www.youtube.com/watch?v=X0-3a2B_yZ1", &serde_json::json!({
+        "requested_formats": [
+            { "format_id":"299", "url":video, "protocol":"https", "vcodec":"avc1", "acodec":"none", "height":1080 },
+            { "format_id":"251", "url":audio, "protocol":"https", "vcodec":"none", "acodec":"opus" }
+        ]
+    }), Default::default(), retried).unwrap()
 }
 
 fn select_local_streams(raw_url: &str, value: &Value) -> Vec<ResolvedStream> {
@@ -1766,6 +1785,41 @@ mod tests {
         });
         let candidate = format_candidate(&format, &[]).expect("playable candidate");
         assert_eq!(candidate.available_at, Some(1_789_000_005));
+    }
+
+    #[test]
+    fn local_retry_only_tracks_youtube_recordings_and_resets_on_reopen() {
+        for (url, live) in [
+            ("https://youtu.be/X0-3a2B_yZ1", true),
+            ("https://www.youtube.com/playlist?list=PL1", false),
+            ("https://www.youtube.com.example/watch?v=test", false),
+            ("https://example.org/watch", false),
+        ] {
+            let value = json!({"url":"https://example.org/stream", "is_live":live});
+            let media = super::local_playback_media(url, &value, Default::default(), false).unwrap();
+            assert!(media.retry.is_none() && media.streams[0].resolver_track.is_none());
+        }
+
+        let load = |retried| super::youtube_test_media("https://example.org/v", "https://example.org/a", retried);
+        let first = load(false);
+        let retry = first.retry.unwrap();
+        assert!(!retry.is_remote() && !retry.retried());
+        let status = retry.youtube_attempt().unwrap();
+        let track = |i: usize| first.streams[i].resolver_track.as_ref().unwrap();
+        for code in [200, 206, 404, 416, 500] { track(0).final_status(code); }
+        assert!(!retry.was_denied());
+        track(1).final_status(403);
+        assert_eq!(status.denial_status(), Some(403));
+
+        let refreshed = load(true);
+        track(0).final_status(410);
+        assert_eq!(status.denial_status(), Some(403));
+        let retry = refreshed.retry.unwrap();
+        assert!(!retry.was_denied() && retry.retried());
+        refreshed.streams[0].resolver_track.as_ref().unwrap().final_status(401);
+        assert!(retry.was_denied() && retry.retried());
+        let reopened = load(false).retry.unwrap();
+        assert!(!reopened.retried() && !reopened.was_denied());
     }
 
     #[test]

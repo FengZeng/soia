@@ -469,7 +469,9 @@ async fn a_youtube_denial_retries_once_and_reopening_has_its_own_retry() {
     let late = resolve_media(server.clone(), page, &prefs).await.unwrap();
     let retry = first.retry.as_ref().unwrap();
     assert!(!retry.was_denied() && !retry.retried());
+    let watch = retry.youtube_attempt().unwrap();
     track(&first, 1).final_status(403);
+    assert_eq!(watch.denial_status(), Some(403));
     assert!(retry.was_denied() && !retry.retried());
 
     let next = super::selection::resolve_local(&server, page, &prefs, true).await.unwrap();
@@ -509,6 +511,7 @@ async fn cached_legacy_and_live_media_retain_one_refresh() {
         if client_hit { media = resolve_media(server, page, &Default::default()).await.unwrap(); }
         track(&media, 0).final_status(403);
         let retry = media.retry.unwrap();
+        assert_eq!(retry.youtube_attempt().is_some(), !live);
         assert!(retry.was_denied() && !retry.retried(), "{cache} live={live} client={client_hit}");
         task.await.unwrap();
     }

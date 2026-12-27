@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 pub(super) use selection::{resolve_media, resolve_cast};
 pub(crate) use selection::Retry;
-pub(crate) use track::Track;
+pub(crate) use track::{Attempt, Track};
 pub(crate) use client::public_page;
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

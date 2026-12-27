@@ -106,6 +106,7 @@ export const messages: Record<string, string> = {
     "No compatible media streams were found.": "没有找到兼容的媒体流。",
     "YtResolver could not read this playlist.": "YtResolver 无法读取此播放列表。",
     "Media resolved, but playback was denied. Check the player and YtResolver network routes.": "解析成功，但无法访问媒体。请检查播放器和 YtResolver 的网络出口。",
+    "YouTube denied access to the refreshed stream. Try reopening the video.": "刷新播放链接后仍无法访问 YouTube 媒体，请尝试重新打开视频。",
     "Could not open YtResolver media through the Soia media gateway.": "无法通过 Soia 本地媒体网关打开 YtResolver 解析的媒体。",
     "YtResolver could not extract this page.": "YtResolver 无法解析此网页。",
     "Video Download Tool (yt-dlp)": "视频下载工具（yt-dlp）",

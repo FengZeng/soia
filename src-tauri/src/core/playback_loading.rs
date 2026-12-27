@@ -91,6 +91,7 @@ pub(crate) struct PendingPlaybackLoad {
     pub key: String,
     pub deferred_start: Option<f64>,
     pub local_hls_live: Option<bool>,
+    pub youtube_attempt: Option<std::sync::Arc<crate::ytdlp::resolver::Attempt>>,
     // The relay learns the live status only after mpv requests the stream.
     pub receiver_live: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
@@ -496,7 +497,7 @@ mod tests {
     fn cast_receiver_skipped_and_delayed_mpv_entries_never_consume_a_new_load() {
         let mut queue = (1..=3).map(|generation| super::PendingPlaybackLoad {
             generation, entry_id: Some(generation as i64 + 10), key: format!("soia-receiver://{generation}"),
-            deferred_start: None, local_hls_live: None, receiver_live: Some(Default::default()),
+            deferred_start: None, local_hls_live: None, youtube_attempt: None, receiver_live: Some(Default::default()),
         }).collect();
         assert!(super::take_pending_load(&mut queue, Some(9)).is_none());
         assert_eq!(super::take_pending_load(&mut queue, Some(13)).unwrap().generation, 3);

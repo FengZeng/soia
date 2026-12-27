@@ -10,6 +10,7 @@ mod stream_https;
 mod ytdlp;
 
 pub(crate) use disc_image::{disc_image_protocol, probe_remote_disc_image, DiscImageProbe};
+pub(crate) use event_loop::notify_deferred_seek;
 #[cfg(target_os = "macos")]
 pub(crate) use ffi::SoiaUtils;
 pub(crate) use handle::MpvHandle;

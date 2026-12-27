@@ -1,5 +1,5 @@
 use super::cast_history::{CastHistory, SaveReason};
-use super::state::{CastMirror, PlaybackSnapshot};
+use super::state::{CastMirror, PlaybackSnapshot, PlaybackStatePublisher};
 use crate::casting::CastProtocolCommand;
 use crate::protocol::{
     CastPhaseDto, CastSnapshotDto, CommandEnvelopeDto, CommandResultDto, CoreErrorDto,
@@ -115,11 +115,7 @@ impl PlaybackService {
 
     /// Restore the receiver's final position when there is a local copy to seek.
     pub(crate) fn restore_local_after_cast(&self, state: &AppState, position: f64) -> Result<(), CoreErrorDto> {
-        if !state.playback_state.needs_cast_restore(position) {
-            return Ok(());
-        }
-        self.execute_local_queued(PlaybackCommandDto::SeekAbsolute { position })?;
-        self.execute_local_queued(PlaybackCommandDto::SetPaused { paused: true })
+        restore_cast_position(&state.playback_state, position, |command| self.execute_local_queued(command))
     }
 
     /// Replaces the presentation portion of the shared playback snapshot while a receiver owns
@@ -164,6 +160,8 @@ impl PlaybackService {
         } else if snapshot.cast_mirror == CastMirror::Inactive {
             snapshot.cast_mirror = CastMirror::Active;
         }
+        // A successful handoff leaves mpv paused even when the receiver plays.
+        snapshot.observe_local_pause(true);
         snapshot.is_playing = matches!(cast.phase, CastPhaseDto::Playing);
         snapshot.is_buffering = matches!(cast.phase, CastPhaseDto::Buffering);
         snapshot.download_speed_bps = 0.0;
@@ -243,6 +241,7 @@ impl PlaybackService {
         let mirror = std::mem::take(&mut snapshot.cast_mirror);
         // Stop and desktop opens retire this identity, even for the same URL.
         if returning_generation != Some(snapshot.mpv_generation) {
+            snapshot.youtube = None;
             return;
         }
         // A reserved receiver navigation cannot commit after disconnect.
@@ -367,13 +366,27 @@ impl PlaybackService {
         if let (Some((kind, _)), Some(key)) = (selection, selection_snapshot.playback_key.as_deref()) {
             state.track_selection.cancel_restore(key, kind);
         }
-        let (response_sender, response_receiver) = mpsc::sync_channel(1);
-        self.sender
-            .send(QueuedCommand { command: envelope.command, response: response_sender })
-            .map_err(|error| CoreErrorDto::ExecutionFailed { message: error.to_string() })?;
-        let applied = response_receiver
-            .recv()
-            .map_err(|error| CoreErrorDto::ExecutionFailed { message: error.to_string() })?;
+        let applied = match dispatch_local_command(&state.playback_state, &command, || {
+            self.execute_local_queued(envelope.command)
+        }) {
+            Ok(Some((generation, snapshot))) => {
+                crate::commands::playback::emit_playback_snapshot(app, &snapshot);
+                // A deferred seek has no mpv restart to finish the UI's seek
+                // indicator. During extraction the replacement load will do it.
+                if !snapshot.source_loading && !matches!(command, PlaybackCommandDto::SetPaused { .. }) {
+                    if let Some(key) = snapshot.playback_key.as_deref() {
+                        crate::mpv::notify_deferred_seek(app, generation, key);
+                    }
+                }
+                let result = Ok(CommandResultDto {
+                    command_id: envelope.command_id.clone(),
+                    applied_snapshot_revision: snapshot.revision,
+                });
+                self.cache_result(&envelope.client_id, &envelope.command_id, result.clone());
+                return result;
+            }
+            result => result.map(|_| ()),
+        };
         if applied.is_ok() {
             if let Some((kind, track_id)) = selection {
                 let external_path = selection_snapshot.tracks.iter()
@@ -400,6 +413,7 @@ impl PlaybackService {
                         crate::cast_receiver::stopped_locally(app, state);
                         state.playback_load_coordinator.execute_if_current(generation, || {
                             let snapshot = state.playback_state.update(|snapshot| {
+                                snapshot.youtube = None;
                                 snapshot.is_playing = false;
                                 snapshot.is_buffering = false;
                                 snapshot.download_speed_bps = 0.0;
@@ -536,26 +550,65 @@ impl PlaybackService {
     }
 }
 
+fn restore_cast_position(
+    playback: &PlaybackStatePublisher, position: f64,
+    mut dispatch: impl FnMut(PlaybackCommandDto) -> Result<(), CoreErrorDto>,
+) -> Result<(), CoreErrorDto> {
+    if !playback.needs_cast_restore(position) { return Ok(()); }
+    // The restore seek may itself be denied. Record the local pause before
+    // dispatch, and avoid commanding an idle mirror if it already expired.
+    playback.observe_local_pause(true);
+    let seek = PlaybackCommandDto::SeekAbsolute { position };
+    if dispatch_local_command(playback, &seek, || dispatch(seek.clone()))?.is_none() {
+        dispatch(PlaybackCommandDto::SetPaused { paused: true })?;
+    }
+    Ok(())
+}
+
+fn validate_seek(command: &PlaybackCommandDto) -> Result<(), CoreErrorDto> {
+    match command {
+        PlaybackCommandDto::SeekAbsolute { position } if !position.is_finite() || *position < 0.0 =>
+            Err(CoreErrorDto::InvalidCommand { message: "seek position must be a non-negative finite number".into() }),
+        PlaybackCommandDto::SeekRelative { seconds } if !(-600.0..=600.0).contains(seconds) =>
+            Err(CoreErrorDto::InvalidCommand { message: "relative seek must be finite and within 600 seconds".into() }),
+        _ => Ok(()),
+    }
+}
+
+fn dispatch_local_command(
+    playback: &PlaybackStatePublisher,
+    command: &PlaybackCommandDto,
+    dispatch: impl FnOnce() -> Result<(), CoreErrorDto>,
+) -> Result<Option<(u64, crate::protocol::PlaybackSnapshotDto)>, CoreErrorDto> {
+    validate_seek(command)?;
+    match *command {
+        PlaybackCommandDto::SetPaused { paused } => {
+            if let Some((generation, snapshot)) = playback.set_refresh_paused(paused) {
+                // Before extraction starts a denied video may still have audio
+                // in its cache. Pause it, but never restart a retired entry.
+                if paused && !snapshot.source_loading {
+                    let _ = dispatch();
+                }
+                return Ok(Some((generation, snapshot)));
+            }
+            dispatch()?;
+            playback.observe_local_pause(paused);
+            // A denial may have arrived while mpv was handling this command.
+            Ok(playback.set_refresh_paused(paused))
+        }
+        PlaybackCommandDto::SeekAbsolute { position } => playback.dispatch_local_seek(|_| position, dispatch),
+        PlaybackCommandDto::SeekRelative { seconds } => playback.dispatch_local_seek(|base| base + seconds, dispatch),
+        _ => dispatch().map(|()| None),
+    }
+}
+
 fn cast_playback_control(command: &PlaybackCommandDto) -> Result<Option<CastProtocolCommand>, CoreErrorDto> {
+    validate_seek(command)?;
     let command = match command {
         PlaybackCommandDto::SetPaused { paused: true } => CastProtocolCommand::Pause,
         PlaybackCommandDto::SetPaused { paused: false } => CastProtocolCommand::Play,
-        PlaybackCommandDto::SeekAbsolute { position } => {
-            if !position.is_finite() || *position < 0.0 {
-                return Err(CoreErrorDto::InvalidCommand {
-                    message: "seek position must be a non-negative finite number".into(),
-                });
-            }
-            CastProtocolCommand::SeekAbsolute { position: *position }
-        }
-        PlaybackCommandDto::SeekRelative { seconds } => {
-            if !seconds.is_finite() || !(-600.0..=600.0).contains(seconds) {
-                return Err(CoreErrorDto::InvalidCommand {
-                    message: "relative seek must be finite and within 600 seconds".into(),
-                });
-            }
-            CastProtocolCommand::SeekRelative { seconds: *seconds }
-        }
+        PlaybackCommandDto::SeekAbsolute { position } => CastProtocolCommand::SeekAbsolute { position: *position },
+        PlaybackCommandDto::SeekRelative { seconds } => CastProtocolCommand::SeekRelative { seconds: *seconds },
         _ => return Ok(None),
     };
     Ok(Some(command))
@@ -670,6 +723,7 @@ fn execute_command(
     command: PlaybackCommandDto,
 ) -> Result<(), CoreErrorDto> {
     let command_error = |error: String| CoreErrorDto::ExecutionFailed { message: error };
+    validate_seek(&command)?;
     match command {
         PlaybackCommandDto::SetPaused { paused } => {
             if !paused && mpv.eof_reached() {
@@ -678,9 +732,6 @@ fn execute_command(
             mpv_command_checked(mpv, &["set", "pause", if paused { "yes" } else { "no" }]).map_err(command_error)
         }
         PlaybackCommandDto::SeekAbsolute { position } => {
-            if !position.is_finite() || position < 0.0 {
-                return Err(CoreErrorDto::InvalidCommand { message: "seek position must be a non-negative finite number".into() });
-            }
             let position = position.to_string();
             mpv_command_checked(mpv, &["seek", &position, "absolute"]).map_err(command_error)?;
             if mpv.eof_reached() {
@@ -689,9 +740,6 @@ fn execute_command(
             Ok(())
         }
         PlaybackCommandDto::SeekRelative { seconds } => {
-            if !seconds.is_finite() || !(-600.0..=600.0).contains(&seconds) {
-                return Err(CoreErrorDto::InvalidCommand { message: "relative seek must be finite and within 600 seconds".into() });
-            }
             let seconds = seconds.to_string();
             mpv_command_checked(mpv, &["seek", &seconds, "relative"]).map_err(command_error)
         }
@@ -739,10 +787,140 @@ mod playback_session_tests {
         validate_track_selection, PlaybackOutputTarget, PlaybackService, PlaybackSnapshot,
     };
     use crate::casting::CastProtocolCommand;
+    use crate::core::state::{PlaybackStatePublisher, YoutubePlayback};
     use crate::protocol::{
         CastPhaseDto, CastSnapshotDto, CommandEnvelopeDto, CoreErrorDto, MediaTrackDto, PlaybackCommandDto,
         PlaybackSnapshotDto,
     };
+
+    fn youtube_session() -> (PlaybackStatePublisher, crate::ytdlp::ResolvedMedia) {
+        let playback = PlaybackStatePublisher::new();
+        let media = crate::ytdlp::youtube_test_media("https://example.org/v", "https://example.org/a", false);
+        let attempt = media.retry.as_ref().unwrap().youtube_attempt().unwrap();
+        playback.update(|snapshot| {
+            snapshot.mpv_generation = 7;
+            snapshot.set_source("https://youtu.be/X0-3a2B_yZ1", None);
+            snapshot.youtube = Some(YoutubePlayback::new(attempt, true));
+            snapshot.position = 15.0;
+            snapshot.duration = 180.0;
+            snapshot.is_playing = true;
+        });
+        (playback, media)
+    }
+
+    #[test]
+    fn youtube_paused_seeks_after_false_eof_use_the_requested_timeline() {
+        use PlaybackCommandDto::{SeekAbsolute, SeekRelative};
+        let (playback, media) = youtube_session();
+        playback.observe_local_pause(true);
+        media.streams[0].resolver_track.as_ref().unwrap().final_status(403);
+        // The gateway may know about the denial before the event loop sees EOF.
+        let seek = |command| super::dispatch_local_command(&playback, &command, || panic!("expired mpv entry"));
+        let (generation, absolute) = seek(SeekAbsolute { position: 90.0 }).unwrap().unwrap();
+        assert_eq!((generation, absolute.position, absolute.buffered_position), (7, 90.0, 90.0));
+        playback.update(|snapshot| snapshot.set_youtube_refresh(Some(7)));
+        let (_, back) = seek(SeekRelative { seconds: -5.0 }).unwrap().unwrap();
+        assert_eq!((back.position, back.buffered_position), (85.0, 85.0));
+        assert!(back.revision > absolute.revision && !back.is_playing && !back.source_loading);
+        for invalid in [
+            SeekAbsolute { position: -1.0 }, SeekAbsolute { position: f64::NAN },
+            SeekRelative { seconds: 601.0 }, SeekRelative { seconds: f64::INFINITY },
+        ] {
+            assert!(matches!(seek(invalid), Err(CoreErrorDto::InvalidCommand { .. })));
+        }
+        assert_eq!(playback.youtube_controls(7).unwrap().seek_target, Some(85.0));
+        for (seconds, expected) in [(10.0, 95.0), (600.0, 180.0), (-600.0, 0.0)] {
+            let (_, moved) = seek(SeekRelative { seconds }).unwrap().unwrap();
+            assert_eq!((moved.position, moved.buffered_position), (expected, expected));
+        }
+        assert_eq!(playback.set_refresh_paused(false).unwrap().1.position, 0.0);
+    }
+
+    #[test]
+    fn youtube_denial_racing_a_seek_preserves_target_and_pauses_remaining_audio() {
+        use PlaybackCommandDto::{SeekAbsolute, SetPaused};
+        let (playback, media) = youtube_session();
+        let (_, waiting) = super::dispatch_local_command(&playback, &SeekAbsolute { position: 64.0 }, || {
+            media.streams[0].resolver_track.as_ref().unwrap().final_status(403);
+            Err(CoreErrorDto::ExecutionFailed { message: "file ended".into() })
+        }).unwrap().unwrap();
+        assert_eq!(waiting.position, 64.0);
+        let mut sent_pause = false;
+        let (_, paused) = super::dispatch_local_command(&playback, &SetPaused { paused: true }, || {
+            sent_pause = true;
+            Ok(())
+        }).unwrap().unwrap();
+        assert!(sent_pause && !paused.is_playing);
+        let no_mpv = || panic!("command sent to retired mpv entry");
+        let (_, playing) = super::dispatch_local_command(&playback, &SetPaused { paused: false }, no_mpv).unwrap().unwrap();
+        assert!(playing.is_playing && playing.position == 64.0);
+        playback.update(|snapshot| snapshot.source_loading = true);
+        let (_, paused) = super::dispatch_local_command(&playback, &SetPaused { paused: true }, no_mpv).unwrap().unwrap();
+        assert!(!paused.is_playing && paused.position == 64.0);
+    }
+
+    #[test]
+    fn youtube_healthy_or_rejected_seek_does_not_rewind_a_later_refresh() {
+        use PlaybackCommandDto::{SeekAbsolute, SeekRelative};
+        let (playback, media) = youtube_session();
+        let result = super::dispatch_local_command(&playback, &SeekRelative { seconds: 5.0 }, || Ok(()));
+        assert!(result.unwrap().is_none());
+        playback.finish_youtube_seek(6, 20.0);
+        playback.finish_youtube_seek(7, 18.0);
+        assert_eq!(playback.youtube_controls(7).unwrap().seek_target, Some(20.0));
+        playback.finish_youtube_seek(7, 20.0);
+        playback.update(|snapshot| snapshot.position = 63.5);
+        let failed = super::dispatch_local_command(&playback, &SeekAbsolute { position: 90.0 }, || {
+            Err(CoreErrorDto::ExecutionFailed { message: "seek failed".into() })
+        });
+        assert!(failed.is_err());
+        media.streams[1].resolver_track.as_ref().unwrap().final_status(410);
+        let current = playback.update(|snapshot| snapshot.set_youtube_refresh(Some(7)));
+        assert_eq!(current.position, 63.5);
+        assert!(playback.youtube_controls(7).unwrap().seek_target.is_none());
+    }
+
+    #[test]
+    fn youtube_denied_during_cast_or_restore_keeps_receiver_position_paused() {
+        for denied_while_casting in [false, true] {
+            let (playback, media) = youtube_session();
+            let cast = CastSnapshotDto { phase: CastPhaseDto::Playing, duration: 180.0, ..Default::default() };
+            let deny = || media.streams[0].resolver_track.as_ref().unwrap().final_status(403);
+            let handoff = playback.update(|snapshot| {
+                PlaybackService::apply_cast_presentation(snapshot, &cast, Some(42.0), false);
+            });
+            assert!(handoff.is_playing && !playback.youtube_controls(7).unwrap().auto_play);
+            if denied_while_casting {
+                deny();
+                let playing = playback.update(|snapshot| snapshot.set_youtube_refresh(Some(7)));
+                assert!(playing.is_playing && !playing.source_loading);
+                assert_eq!(playing.position, 42.0);
+            }
+            playback.update(|snapshot| PlaybackService::apply_cast_presentation(snapshot, &cast, Some(91.5), false));
+            let mut dispatched = Vec::new();
+            super::restore_cast_position(&playback, 91.5, |command| {
+                assert!(!denied_while_casting, "command sent to retired mirror");
+                if matches!(command, PlaybackCommandDto::SeekAbsolute { .. }) {
+                    let controls = playback.youtube_controls(7).unwrap();
+                    assert!(!controls.auto_play);
+                    assert_eq!(controls.seek_target, Some(91.5));
+                    deny();
+                }
+                dispatched.push(command);
+                Ok(())
+            }).unwrap();
+            assert_eq!(dispatched.len(), if denied_while_casting { 0 } else { 2 });
+            let local = playback.update(|snapshot| {
+                PlaybackService::release_cast_mirror(snapshot, Some(7), false);
+                snapshot.set_youtube_refresh(Some(7));
+            });
+            assert!(!local.is_playing && !local.source_loading);
+            assert_eq!((local.position, local.buffered_position), (91.5, 91.5));
+            assert!(!playback.youtube_controls(7).unwrap().auto_play);
+            let (_, resumed) = playback.set_refresh_paused(false).unwrap();
+            assert!(resumed.is_playing && resumed.position == 91.5);
+        }
+    }
 
     #[test]
     fn failed_cast_mirror_keeps_receiver_progress_until_local_retry_is_needed() {

@@ -241,15 +241,13 @@ pub(crate) fn publish_source_load_state(
     error: Option<String>,
 ) -> u64 {
     let snapshot = state.playback_state.update(|snapshot| {
+        snapshot.set_youtube_refresh(None);
         snapshot.source_loading = loading;
         snapshot.source_loading_key = loading_key;
         snapshot.source_load_error = error;
     });
-    let revision = snapshot.revision;
-    if let Err(error) = app.emit("playback-snapshot", snapshot) {
-        log::warn!("failed to emit source load snapshot: {error}");
-    }
-    revision
+    emit_playback_snapshot(app, &snapshot);
+    snapshot.revision
 }
 
 /// Caller holds the generation guard. The revision also identifies snapshots which arrived first.
@@ -271,7 +269,14 @@ fn publish_source_load_attempt_started(
     request_id: Option<&str>,
     continuation_of: Option<u64>,
 ) {
-    let revision = publish_source_load_state(app, state, true, Some(playback_key.to_string()), None);
+    let snapshot = state.playback_state.update(|snapshot| {
+        snapshot.set_youtube_refresh(continuation_of);
+        snapshot.source_loading = true;
+        snapshot.source_loading_key = Some(playback_key.to_string());
+        snapshot.source_load_error = None;
+    });
+    let revision = snapshot.revision;
+    emit_playback_snapshot(app, &snapshot);
     let payload = PlaybackLoadStartedPayload {
         generation,
         playback_key: playback_key.to_string(),
@@ -947,6 +952,15 @@ impl PreparedSourceLoad {
         self
     }
 
+    // Local controls share the admission lock with commit. The original mpv
+    // generation still owns the user's intent until the new load is committed.
+    fn controls_at_commit(&self, playback: &crate::core::state::PlaybackStatePublisher, position: f64) -> (bool, f64) {
+        match self.continuation_of.and_then(|previous| playback.youtube_controls(previous)) {
+            Some(controls) => (controls.auto_play, controls.seek_target.unwrap_or(position)),
+            None => (self.auto_play, position),
+        }
+    }
+
     fn start_at_commit(
         &self,
         read_history: impl FnOnce(&str) -> crate::store::play_history::PlaybackResume,
@@ -1209,11 +1223,16 @@ pub(crate) fn commit_source_load_locked(
                 crate::store::play_history::PlaybackResume { position: skip, was_live: false }
             })
     });
+    let (auto_play, resume_position) = source.controls_at_commit(&state.playback_state, resume_position);
     let PreparedSourceLoad {
-        generation, source_key, request_id, auto_play, prepared, effective_title, playlist_id,
+        generation, source_key, request_id, prepared, effective_title, playlist_id,
         continuation_of, local_hls_live, receiver, ..
     } = source;
-    let download_fallback = ((prepared.is_local_download || prepared.resolver_retry.is_some()) && cast.is_none()).then(|| {
+    // A paused YouTube mirror can outlive its signed URLs while casting.
+    let youtube_attempt = prepared.resolver_retry.as_ref().and_then(|retry| retry.youtube_attempt());
+    let allow_fallback = youtube_attempt.is_some()
+        || (cast.is_none() && (prepared.is_local_download || prepared.resolver_retry.is_some()));
+    let download_fallback = allow_fallback.then(|| {
         DownloadedPlaybackFallback {
             resolver_retry: prepared.resolver_retry,
             playback_key: source_key.clone(),
@@ -1223,6 +1242,7 @@ pub(crate) fn commit_source_load_locked(
             title: effective_title.clone(),
         }
     });
+    let youtube = youtube_attempt.clone().map(|attempt| crate::core::state::YoutubePlayback::new(attempt, auto_play));
     let mpv_load_options = prepared.mpv_load_options.clone();
     let receiving = crate::cast_receiver::is_receiver_key(&source_key);
     let track_preferences = if receiving { Default::default() } else {
@@ -1290,7 +1310,7 @@ pub(crate) fn commit_source_load_locked(
             }) {
                 Ok(entry_id) => {
                     pending_loads.push_back(PendingPlaybackLoad {
-                        generation, entry_id, key: source_key.clone(), deferred_start, local_hls_live,
+                        generation, entry_id, key: source_key.clone(), deferred_start, local_hls_live, youtube_attempt,
                         receiver_live: receiver.map(|options| options.live),
                     });
                     drop(pending_loads);
@@ -1307,6 +1327,7 @@ pub(crate) fn commit_source_load_locked(
                         .playback_playlist_id;
                     let snapshot = state.playback_state.update(|snapshot| {
                         if continuation_of.is_none() {
+                            snapshot.download_failed = false;
                             // Each receiver Play already has a fresh, opaque key. Reuse it so
                             // a delayed receiver command stays identifiable after local takeover.
                             snapshot.playback_session_id = Some(if receiving {
@@ -1317,8 +1338,8 @@ pub(crate) fn commit_source_load_locked(
                         }
                         snapshot.set_source(&source_key, effective_title.as_deref());
                         snapshot.mpv_generation = generation;
+                        snapshot.youtube = youtube;
                         snapshot.cast_mirror = crate::core::state::CastMirror::Inactive;
-                        snapshot.download_failed = continuation_of.is_some();
                         snapshot.playback_playlist_id = if receiving { None } else { playback_playlist_id };
                         snapshot.source_loading = false;
                         snapshot.source_loading_key = None;
@@ -1358,12 +1379,35 @@ pub(crate) fn commit_source_load_locked(
     load_result.unwrap_or_else(|| Ok(superseded_load_result()))
 }
 
-pub(crate) fn try_download_playback_fallback(
+pub(crate) enum PlaybackFailure {
+    Open,
+    Ended { position: Option<f64>, auto_play: bool },
+    Denied { position: Option<f64>, status: u16 },
+}
+
+impl PlaybackFailure {
+    fn apply(&self, fallback: &mut DownloadedPlaybackFallback) {
+        let position = match *self {
+            Self::Open => return,
+            Self::Ended { position, auto_play } => {
+                fallback.auto_play = auto_play;
+                position
+            }
+            Self::Denied { position, .. } => position,
+        };
+        // A damaged container can emit PLAYBACK_RESTART without delivering a time position.
+        if let Some(position) = position {
+            fallback.resume_position = position;
+        }
+    }
+}
+
+pub(crate) fn try_playback_fallback(
     app: &tauri::AppHandle,
     state: &AppState,
     generation: u64,
     playback_key: &str,
-    active_position_and_autoplay: Option<(Option<f64>, bool)>,
+    failure: PlaybackFailure,
 ) -> bool {
     if PlaybackService::current_output_target(state) != PlaybackOutputTarget::LocalMpv {
         return false;
@@ -1373,9 +1417,8 @@ pub(crate) fn try_download_playback_fallback(
     };
     if let Some(retry) = &fallback.resolver_retry {
         if !retry.was_denied() { return false; }
-        if retry.retried() {
-            state.playback_load_coordinator.record_resolution_error(generation,
-                "Media resolved, but playback was denied. Check the player and YtResolver network routes.".into());
+        if retry.retried() && !matches!(failure, PlaybackFailure::Denied { .. }) {
+            state.playback_load_coordinator.record_resolution_error(generation, retry.denial_message().into());
             return false;
         }
     } else {
@@ -1383,16 +1426,25 @@ pub(crate) fn try_download_playback_fallback(
             state.playback_state.mark_download_failed(playback_key);
         });
     }
-    if let Some((position, auto_play)) = active_position_and_autoplay {
-        // A damaged container can emit PLAYBACK_RESTART without delivering a time position.
-        if let Some(position) = position {
-            fallback.resume_position = position;
-        }
-        fallback.auto_play = auto_play;
-    }
+    failure.apply(&mut fallback);
+    // A denied stream is admitted by the event loop under playback_command_lock.
+    // Reserve the continuation before releasing it so a cast cannot take over
+    // between consuming the single retry and announcing the replacement load.
+    let started = if let PlaybackFailure::Denied { status, .. } = failure {
+        let Some(retry) = state.playback_load_coordinator.begin_download_retry(generation, playback_key, |retry| {
+            publish_source_load_attempt_started(
+                app, state, retry, playback_key, fallback.request_id.as_deref(), Some(generation),
+            );
+            log::warn!("Playback interrupted generation={generation} status={status} position={:.3}", fallback.resume_position);
+            if let Err(error) = with_mpv_state(state, |mpv| crate::mpv_command_checked(mpv, &["stop"])) {
+                log::warn!("Failed to stop interrupted playback: {error}");
+            }
+        }) else { return false; };
+        Some(retry)
+    } else { None };
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        retry_download_playback_online(&app, generation, fallback).await;
+        retry_download_playback_online(&app, generation, fallback, started).await;
     });
     true
 }
@@ -1401,11 +1453,12 @@ async fn retry_download_playback_online(
     app: &tauri::AppHandle,
     failed_generation: u64,
     fallback: DownloadedPlaybackFallback,
+    started: Option<u64>,
 ) {
     let state = app.state::<AppState>();
     let DownloadedPlaybackFallback { playback_key, request_id, resume_position, auto_play, title, resolver_retry } = fallback;
     let resume_position = if resolver_retry.as_ref().is_some_and(|r| r.live) { 0.0 } else { resume_position };
-    let generation = {
+    let generation = if let Some(generation) = started { generation } else {
         let _admission_lock = state.playback_command_lock.lock().await;
         if PlaybackService::current_output_target(&state) != PlaybackOutputTarget::LocalMpv {
             return;
@@ -1467,6 +1520,90 @@ async fn retry_download_playback_online(
 #[cfg(test)]
 mod tests {
     use super::{parse_skip_intro_seconds, LoadPlaybackSourcePayload, PlaybackLoadPreparedPayload, PlaybackLoadStartedPayload};
+
+    #[test]
+    fn interrupted_youtube_load_keeps_current_position_and_cannot_stop_a_newer_load() {
+        use super::{DownloadedPlaybackFallback, PlaybackFailure};
+        let coordinator = crate::core::playback_loading::PlaybackLoadCoordinator::new();
+        let key = "https://www.youtube.com/watch?v=X0-3a2B_yZ1";
+        let generation = coordinator.begin_target(key.to_owned());
+        let media = crate::ytdlp::youtube_test_media("https://example.org/v", "https://example.org/a", false);
+        let fallback = DownloadedPlaybackFallback {
+            resolver_retry: media.retry, playback_key: key.into(), request_id: None,
+            resume_position: 259.85, auto_play: false, title: None,
+        };
+        coordinator.commit_if_current(generation, Some(fallback), || Some(Ok(()))).unwrap().unwrap();
+        media.streams[0].resolver_track.as_ref().unwrap().final_status(403);
+        let mut fallback = coordinator.take_download_fallback(generation, key).unwrap();
+        PlaybackFailure::Denied { position: Some(529.25), status: 403 }.apply(&mut fallback);
+        assert_eq!(fallback.resume_position, 529.25);
+        assert!(!fallback.auto_play);
+        assert!(coordinator.take_download_fallback(generation, key).is_none());
+        coordinator.begin_target("next.mp4".into());
+        assert!(coordinator.begin_download_retry(generation, key, |_| panic!("stale stop")).is_none());
+    }
+
+    #[tokio::test]
+    async fn youtube_refresh_commits_the_latest_seek_and_pause_received_during_extraction() {
+        use crate::core::playback_loading::PlaybackLoadCoordinator;
+        use crate::core::state::{PlaybackStatePublisher, YoutubePlayback};
+
+        for resume_again in [false, true] {
+            let coordinator = PlaybackLoadCoordinator::new();
+            let playback = PlaybackStatePublisher::new();
+            let key = "https://youtu.be/X0-3a2B_yZ1";
+            let original = coordinator.begin_target(key.into());
+            let media = crate::ytdlp::youtube_test_media("https://example.org/v", "https://example.org/a", false);
+            playback.update(|snapshot| {
+                snapshot.mpv_generation = original;
+                snapshot.youtube = Some(YoutubePlayback::new(media.retry.unwrap().youtube_attempt().unwrap(), true));
+                snapshot.position = 170.0;
+                snapshot.duration = 180.0;
+                snapshot.is_playing = true;
+            });
+            assert!(playback.set_refresh_paused(true).is_none());
+            let retry = coordinator.begin_download_retry(original, key, |_| {
+                playback.update(|snapshot| {
+                    snapshot.set_youtube_refresh(Some(original));
+                    snapshot.source_loading = true;
+                });
+            }).unwrap();
+            let prepared = coordinator.run_until_current(retry, async {
+                let (_, paused) = playback.set_refresh_paused(true).unwrap();
+                assert!(!paused.is_playing);
+                assert_eq!(paused.position, 170.0);
+                let no_mpv = || -> Result<(), ()> { panic!("seek dispatched to idle mpv") };
+                let (_, seek) = playback.dispatch_local_seek(|_| 90.0, no_mpv).unwrap().unwrap();
+                assert!(seek.source_loading && !seek.is_playing && seek.revision > paused.revision);
+                let (_, latest) = playback.dispatch_local_seek(|base| base - 5.0, no_mpv).unwrap().unwrap();
+                assert_eq!(latest.position, 85.0);
+                // Idle notifications from the stopped player are not user commands.
+                playback.update(|snapshot| snapshot.is_playing = false);
+                if resume_again {
+                    let (_, playing) = playback.set_refresh_paused(false).unwrap();
+                    assert!(playing.is_playing && playing.revision > paused.revision);
+                    playback.dispatch_local_seek(|_| 0.0, no_mpv).unwrap();
+                }
+            }).await;
+            assert!(prepared.is_some());
+            let mut source = super::PreparedSourceLoad {
+                generation: retry, source_key: key.into(), request_id: None,
+                requested_start: Some(170.0), auto_play: !resume_again, prepared: prepared_source(),
+                local_hls_live: None, receiver: None, effective_title: None, playlist_id: None,
+                continuation_of: Some(original),
+            };
+            let target = if resume_again { 0.0 } else { 85.0 };
+            assert_eq!(source.controls_at_commit(&playback, 170.0), (resume_again, target));
+            assert_eq!(playback.current().is_playing, resume_again);
+            source.continuation_of = None;
+            assert_eq!(source.controls_at_commit(&playback, 170.0), (!resume_again, 170.0));
+            source.continuation_of = Some(retry);
+            assert_eq!(source.controls_at_commit(&playback, 170.0), (!resume_again, 170.0));
+            playback.update(|snapshot| snapshot.set_youtube_refresh(None));
+            assert!(playback.set_refresh_paused(false).is_none());
+            assert!(!playback.current().is_playing);
+        }
+    }
 
     #[test]
     fn started_events_bind_unprepared_requests_to_their_source_snapshot_revision() {

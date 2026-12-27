@@ -1,5 +1,5 @@
 use crate::protocol::{MediaTrackDto, PlaybackSnapshotDto, PROTOCOL_VERSION};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
@@ -22,6 +22,31 @@ pub(crate) fn cast_recovery_error(interrupted: bool) -> &'static str {
     }
 }
 
+// mpv may pause itself at a denied seek and becomes idle during extraction.
+// Neither event changes the user's play/pause intent for this local load.
+#[derive(Clone, Copy)]
+pub(crate) struct YoutubeControls {
+    pub auto_play: bool,
+    pub seek_target: Option<f64>,
+}
+
+#[derive(Clone)]
+pub(crate) struct YoutubePlayback {
+    controls: YoutubeControls,
+    attempt: Arc<crate::ytdlp::resolver::Attempt>,
+    refreshing: bool,
+}
+
+impl YoutubePlayback {
+    pub(crate) fn new(attempt: Arc<crate::ytdlp::resolver::Attempt>, auto_play: bool) -> Self {
+        Self { controls: YoutubeControls { auto_play, seek_target: None }, attempt, refreshing: false }
+    }
+
+    fn denied(&self) -> bool {
+        self.refreshing || self.attempt.denial_status().is_some()
+    }
+}
+
 /// Internal Core state. It intentionally remains separate from the protocol DTO so
 /// implementation details can evolve without becoming client contract.
 #[derive(Clone)]
@@ -35,6 +60,7 @@ pub(crate) struct PlaybackSnapshot {
     // The paused mpv copy belongs to this committed load, even while a
     // subsequent navigation is still resolving the next source.
     pub mpv_generation: u64,
+    pub youtube: Option<YoutubePlayback>,
     pub cast_mirror: CastMirror,
     pub title: Option<String>,
     pub duration: f64,
@@ -63,6 +89,7 @@ impl Default for PlaybackSnapshot {
             playback_playlist_id: None,
             download_failed: false,
             mpv_generation: 0,
+            youtube: None,
             cast_mirror: CastMirror::Inactive,
             title: None,
             duration: 0.0,
@@ -85,6 +112,38 @@ impl Default for PlaybackSnapshot {
 }
 
 impl PlaybackSnapshot {
+    pub(crate) fn observe_local_pause(&mut self, paused: bool) {
+        if let Some(playback) = &mut self.youtube {
+            playback.controls.auto_play = !paused;
+        }
+    }
+
+    pub(crate) fn refreshing_youtube(&self) -> bool {
+        self.youtube.as_ref().is_some_and(|playback| playback.refreshing)
+    }
+
+    pub(crate) fn set_youtube_refresh(&mut self, continuation_of: Option<u64>) {
+        if continuation_of.is_none() && self.refreshing_youtube() {
+            // A failed, cancelled or superseded recovery has no remaining entry.
+            self.youtube = None;
+            return;
+        }
+        if let Some(playback) = &mut self.youtube {
+            playback.refreshing = continuation_of == Some(self.mpv_generation);
+            if playback.refreshing && self.cast_mirror == CastMirror::Inactive {
+                // The retired player cannot report a meaningful playing state
+                // on failure or cancellation. Keep its last position for the UI.
+                self.is_playing = false;
+                self.is_buffering = false;
+                self.download_speed_bps = 0.0;
+                if let Some(target) = playback.controls.seek_target {
+                    self.position = target;
+                    self.buffered_position = target;
+                }
+            }
+        }
+    }
+
     pub(crate) fn set_source(&mut self, key: &str, title: Option<&str>) {
         // A paused local mirror may never publish a title for the new cast item.
         if self.playback_key.as_deref() != Some(key) || title.is_some() {
@@ -107,7 +166,9 @@ impl PlaybackSnapshot {
             duration: self.duration,
             position: self.position,
             buffered_position: self.buffered_position,
-            is_playing: self.is_playing,
+            is_playing: self.youtube.as_ref()
+                .filter(|playback| playback.refreshing && self.cast_mirror == CastMirror::Inactive)
+                .map_or(self.is_playing, |playback| playback.controls.auto_play),
             is_buffering: self.is_buffering,
             download_speed_bps: self.download_speed_bps,
             source_loading: self.source_loading,
@@ -143,6 +204,10 @@ impl PlaybackStatePublisher {
     pub(crate) fn update(&self, update: impl FnOnce(&mut PlaybackSnapshot)) -> PlaybackSnapshotDto {
         let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         update(&mut state.1);
+        self.publish_locked(&mut state)
+    }
+
+    fn publish_locked(&self, state: &mut (u64, PlaybackSnapshot)) -> PlaybackSnapshotDto {
         state.0 = state.0.saturating_add(1);
         let snapshot = state.1.to_dto(state.0);
         self.sender.send_replace(snapshot.clone());
@@ -156,6 +221,68 @@ impl PlaybackStatePublisher {
 
     pub(crate) fn current(&self) -> PlaybackSnapshotDto {
         self.sender.borrow().clone()
+    }
+
+    pub(crate) fn youtube_controls(&self, generation: u64) -> Option<YoutubeControls> {
+        let state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.1.mpv_generation != generation { return None; }
+        Some(state.1.youtube.as_ref()?.controls)
+    }
+
+    pub(crate) fn observe_local_pause(&self, paused: bool) {
+        let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.1.observe_local_pause(paused);
+    }
+
+    pub(crate) fn set_refresh_paused(&self, paused: bool) -> Option<(u64, PlaybackSnapshotDto)> {
+        let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.1.youtube.as_mut().filter(|p| p.refreshing)?.controls.auto_play = !paused;
+        Some((state.1.mpv_generation, self.publish_locked(&mut state)))
+    }
+
+    // Record the request before dispatch. After a denied range mpv may only
+    // report the end of the file, even for a seek far from the end.
+    pub(crate) fn dispatch_local_seek<E>(
+        &self, target: impl FnOnce(f64) -> f64, dispatch: impl FnOnce() -> Result<(), E>,
+    ) -> Result<Option<(u64, PlaybackSnapshotDto)>, E> {
+        let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let snapshot = &mut state.1;
+        let Some(playback) = snapshot.youtube.as_mut() else {
+            drop(state);
+            return dispatch().map(|()| None);
+        };
+        let previous = playback.controls.seek_target;
+        let position = target(previous.unwrap_or(snapshot.position)).max(0.0);
+        playback.controls.seek_target = Some(if snapshot.duration > 0.0 {
+            position.min(snapshot.duration)
+        } else { position });
+        let generation = snapshot.mpv_generation;
+        if !playback.denied() {
+            drop(state);
+            let Err(error) = dispatch() else { return Ok(None); };
+            state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if state.1.mpv_generation != generation { return Err(error); }
+            let Some(playback) = &mut state.1.youtube else { return Err(error); };
+            // mpv can reject the seek itself if the gateway just failed.
+            if !playback.denied() {
+                playback.controls.seek_target = previous;
+                return Err(error);
+            }
+        }
+        // No mpv command can move the denied entry. Publish the requested
+        // timeline immediately and let the next load perform the actual seek.
+        state.1.set_youtube_refresh(Some(generation));
+        Ok(Some((generation, self.publish_locked(&mut state))))
+    }
+
+    pub(crate) fn finish_youtube_seek(&self, generation: u64, target: f64) {
+        let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.1.mpv_generation != generation { return; }
+        if let Some(playback) = &mut state.1.youtube {
+            if !playback.denied() && playback.controls.seek_target == Some(target) {
+                playback.controls.seek_target = None;
+            }
+        }
     }
 
     pub(crate) fn current_for_cast(&self) -> (PlaybackSnapshotDto, bool) {

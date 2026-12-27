@@ -1,8 +1,8 @@
 //! A v1 format is one track or manifest. Select a complete combination before
 //! handing it to the existing mpv and cast adapters.
-use super::{cache, client, track::{Attempt, Track}, Server};
+use super::{cache, client, track::{Attempt, Source, Track}, Server};
 use super::super::{AudioFallback, CastDuration, ResolvedCastStreams, ResolvedMedia,
-    ResolvedStream, YtdlpFormatSettings, YtdlpVideoCodec};
+    ResolvedStream, YoutubePage, YtdlpFormatSettings, YtdlpVideoCodec};
 use crate::playback_source::bilibili;
 use serde::Deserialize;
 use std::{cmp::Reverse, collections::HashMap, sync::Arc};
@@ -242,18 +242,61 @@ pub(crate) struct Retry {
 }
 
 impl Retry {
-    pub(crate) fn was_denied(&self) -> bool { self.attempt.denied() }
+    pub(in crate::ytdlp) fn local_youtube(
+        page: &str, streams: &mut [ResolvedStream], prefs: YtdlpFormatSettings, live: bool, retried: bool,
+    ) -> Option<Self> {
+        if live || !matches!(YoutubePage::parse(page), Some(YoutubePage::Video(_))) {
+            return None;
+        }
+        let attempt = Arc::new(Attempt::local_youtube(page, retried));
+        let track = Arc::new(Track::local_youtube(attempt.clone()));
+        for stream in streams {
+            stream.resolver_track = Some(track.clone());
+        }
+        Some(Self { attempt, prefs, live })
+    }
+
+    pub(crate) fn is_remote(&self) -> bool { matches!(self.attempt.source, Source::Remote { .. }) }
+
+    // mpv may drain a single track without reporting a file error. Watch the
+    // shared gateway result for the lifetime of this YouTube VOD entry only.
+    pub(crate) fn youtube_attempt(&self) -> Option<Arc<Attempt>> {
+        if self.live { return None; }
+        if let Source::Remote { origin, .. } = &self.attempt.source {
+            if !matches!(YoutubePage::parse(&origin.key.page), Some(YoutubePage::Video(_))) {
+                return None;
+            }
+        }
+        Some(self.attempt.clone())
+    }
+
+    pub(crate) fn was_denied(&self) -> bool { self.attempt.denial_status().is_some() }
 
     pub(crate) fn retried(&self) -> bool { self.attempt.retried }
 
-    pub(crate) async fn refresh(self, app: &tauri::AppHandle) -> Result<ResolvedMedia, String> {
-        let key = &self.attempt.origin.key;
-        let settings = super::super::settings::resolve(app);
-        if super::active(app, settings.binary.path.is_some())?.as_ref() != Some(&key.server) {
-            return Err("resolver:identity".into());
+    pub(crate) fn denial_message(&self) -> &'static str {
+        if self.is_remote() {
+            "Media resolved, but playback was denied. Check the player and YtResolver network routes."
+        } else {
+            "YouTube denied access to the refreshed stream. Try reopening the video."
         }
-        if !client::public_page(&key.page).await { return Err("resolver:target_forbidden".into()); }
-        resolve_local(&key.server, &key.page, &self.prefs, true).await
+    }
+
+    pub(crate) async fn refresh(self, app: &tauri::AppHandle) -> Result<ResolvedMedia, String> {
+        let mut settings = super::super::settings::resolve(app);
+        let active = super::active(app, settings.binary.path.is_some())?;
+        match &self.attempt.source {
+            Source::LocalYoutube(page) if active.is_none() => {
+                settings.format = self.prefs;
+                super::super::extract_media(app, page, settings, true).await
+            }
+            Source::Remote { origin, .. } if active.as_ref() == Some(&origin.key.server) => {
+                let key = &origin.key;
+                if !client::public_page(&key.page).await { return Err("resolver:target_forbidden".into()); }
+                resolve_local(&key.server, &key.page, &self.prefs, true).await
+            }
+            _ => Err("resolver:identity".into()),
+        }
     }
 }
 

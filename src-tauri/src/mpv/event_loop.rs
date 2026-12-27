@@ -6,6 +6,8 @@ use super::ffi::{
 use super::hdr_output::HdrOutputController;
 use super::logging::{failure_line, FileTiming};
 use super::series_match::SeriesMatcher;
+use super::ytdlp::StreamRecovery;
+use crate::commands::playback::{try_playback_fallback, PlaybackFailure};
 use crate::core::state::{cast_recovery_error, CastMirror};
 use crate::media_gateway::{PlaybackEntries, PlaybackEntryEnd};
 use crate::AppState;
@@ -184,6 +186,13 @@ fn notify_current_playback(
     }
 }
 
+pub(crate) fn notify_deferred_seek(app: &AppHandle, generation: u64, key: &str) {
+    let state = app.state::<AppState>();
+    state.playback_load_coordinator.execute_if_mpv_current(generation, || {
+        emit_event(app, "mpv-playback-restart", PlaybackEventIdentity { generation, playback_key: key.to_owned() });
+    });
+}
+
 #[derive(Serialize, Clone)]
 struct MediaTrack {
     id: i64,
@@ -359,7 +368,10 @@ fn publish_playback_snapshot(
     include_download_speed: bool,
     title: Option<Option<String>>,
 ) {
+    let mut retired = false;
     if !update_snapshot(app_handle, |snapshot| {
+        retired = snapshot.refreshing_youtube();
+        if retired { return; }
         snapshot.position = sanitize_non_negative_f64(position);
         snapshot.duration = sanitize_non_negative_f64(duration);
         snapshot.buffered_position = sanitize_non_negative_f64(buffered_position);
@@ -373,7 +385,7 @@ fn publish_playback_snapshot(
         if let Some(title) = title {
             snapshot.title = title;
         }
-    }) {
+    }) || retired {
         return;
     }
     let state: tauri::State<'_, AppState> = app_handle.state();
@@ -406,6 +418,17 @@ fn failed_playback_for_end_file<'a>(
     } else {
         None
     }
+}
+
+fn defer_denied_eof(app: &AppHandle, playback: Option<&(u64, String)>) {
+    let Some((generation, _)) = playback else { return; };
+    let state = app.state::<AppState>();
+    state.playback_load_coordinator.execute_if_current(*generation, || {
+        // At keep-open EOF mpv may accept "pause=no" without changing pause.
+        // Route the next Play directly to recovery without waiting for mpv.
+        let snapshot = state.playback_state.update(|snapshot| snapshot.set_youtube_refresh(Some(*generation)));
+        emit_event(app, "playback-snapshot", snapshot);
+    });
 }
 
 fn clear_source_load_error_for_playback(
@@ -962,6 +985,9 @@ pub(super) fn mpv_event_loop(
     let mut deferred_start = None;
     let mut local_hls_live = None;
     let mut receiver_live = None;
+    let mut stream_recovery = StreamRecovery::Inactive;
+    let mut denied_at_end = None;
+    let mut youtube_seek = None;
     let mut loaded_playback: Option<(u64, String)> = None;
     let mut redirected_playback: Option<(u64, String)> = None;
     let mut external_tracks = super::external_tracks::ExternalTrackLoader::default();
@@ -1123,6 +1149,34 @@ pub(super) fn mpv_event_loop(
                 continue;
             }
 
+            // A denied range can leave minutes of playable audio without a
+            // file error. Check before a queued EOF can advance the playlist.
+            // Consume a pending pause change before deciding whether to resume.
+            let pause_change = matches!((*event).event_id, mpv_event_id::MPV_EVENT_PROPERTY_CHANGE)
+                && (*event).reply_usrdata == PAUSE_ID;
+            if let Some((generation, key)) = loaded_playback.as_ref().filter(|_| {
+                is_current_file_loaded && !notify_start && !end_file_emitted_for_current_item
+            }).or(denied_at_end.as_ref()) {
+                let was_waiting = stream_recovery.waiting();
+                stream_recovery.check(has_observed_time_pos.then_some(last_time_pos), |status, position| {
+                    if pause_change { return None; }
+                    let state = app_handle.state::<AppState>();
+                    // Controls and cast handoff may themselves be waiting for an
+                    // mpv event. Keep the denial armed until admission is free.
+                    let _admission = state.playback_command_lock.try_lock().ok()?;
+                    let output = crate::core::playback_service::PlaybackService::current_output_target(&state);
+                    let controls = state.playback_state.youtube_controls(*generation);
+                    super::ytdlp::resume_local(output, controls, position, |position| {
+                        try_playback_fallback(&app_handle, &state, *generation, key,
+                            PlaybackFailure::Denied { position, status })
+                    })
+                });
+                if !was_waiting && stream_recovery.waiting() {
+                    defer_denied_eof(&app_handle, loaded_playback.as_ref());
+                }
+                if !stream_recovery.waiting() { denied_at_end = None; }
+            }
+
             if seek_speed_refresh_active {
                 let now = Instant::now();
                 if next_seek_speed_refresh_at.is_some_and(|refresh_at| now >= refresh_at) {
@@ -1163,6 +1217,8 @@ pub(super) fn mpv_event_loop(
                     let entry_id = (*event).data.cast::<MpvEventStartFile>().as_ref()
                         .map(|start| start.playlist_entry_id);
                     playback_entries.start(entry_id);
+                    denied_at_end = None;
+                    youtube_seek = None;
                     notify_start = false;
                     end_file_emitted_for_current_item = false;
                     eof_reached.store(false, Ordering::SeqCst);
@@ -1201,6 +1257,8 @@ pub(super) fn mpv_event_loop(
                     deferred_start = pending_load.as_ref().and_then(|load| load.deferred_start);
                     local_hls_live = pending_load.as_ref().and_then(|load| load.local_hls_live);
                     receiver_live = pending_load.as_mut().and_then(|load| load.receiver_live.take());
+                    stream_recovery = pending_load.as_mut().and_then(|load| load.youtube_attempt.take())
+                        .map_or(StreamRecovery::Inactive, StreamRecovery::Watching);
                     starting_playback = pending_load.map(|load| (load.generation, load.key));
                     if starting_playback.is_some() {
                         redirected_playback = None;
@@ -1296,10 +1354,12 @@ pub(super) fn mpv_event_loop(
                     let ready_ms = file_timing.ready(event_at);
                     seek_speed_refresh_active = false;
                     next_seek_speed_refresh_at = None;
-                    if let Some(eof) = playback_entries.restart(event_at, || read_eof_reached(event_client)) {
-                        eof_reached.store(eof, Ordering::SeqCst);
-                        if !eof {
-                            end_file_emitted_for_current_item = false;
+                    if !stream_recovery.blocks_eof() {
+                        if let Some(eof) = playback_entries.restart(event_at, || read_eof_reached(event_client)) {
+                            eof_reached.store(eof, Ordering::SeqCst);
+                            if !eof {
+                                end_file_emitted_for_current_item = false;
+                            }
                         }
                     }
                     // mpv can restart without a new pause notification when the value is unchanged.
@@ -1323,6 +1383,9 @@ pub(super) fn mpv_event_loop(
                         (elapsed_ms, paused)
                     });
                     let state: tauri::State<'_, AppState> = app_handle.state();
+                    if let Some((generation, target)) = youtube_seek.take() {
+                        state.playback_state.finish_youtube_seek(generation, target);
+                    }
                     if notify_file_loaded {
                         if let Some((generation, key)) = loaded_playback.as_ref().or(redirected_playback.as_ref()) {
                             state.playback_state.observe_cast_mirror(*generation, key, false);
@@ -1375,6 +1438,12 @@ pub(super) fn mpv_event_loop(
                 }
                 mpv_event_id::MPV_EVENT_SEEK => {
                     playback_entries.seek();
+                    // Pair this restart with the request visible at SEEK. An
+                    // unrelated or delayed restart must not clear a newer seek.
+                    youtube_seek = loaded_playback.as_ref().and_then(|(generation, _)| {
+                        let controls = app_handle.state::<AppState>().playback_state.youtube_controls(*generation)?;
+                        Some((*generation, controls.seek_target?))
+                    });
                     last_download_speed_bps = 0.0;
                     seek_speed_refresh_active = true;
                     next_seek_speed_refresh_at =
@@ -1425,7 +1494,9 @@ pub(super) fn mpv_event_loop(
                                 if (*prop_event).format == mpv_format::MPV_FORMAT_DOUBLE
                                     && !value_ptr.is_null()
                                 {
-                                    last_time_pos = *(value_ptr as *mut f64);
+                                    let position = *(value_ptr as *mut f64);
+                                    if denied_at_end.is_some() || !stream_recovery.accept_position(position, last_duration) { continue; }
+                                    last_time_pos = position;
                                     has_observed_time_pos = last_time_pos.is_finite() && last_time_pos >= 0.0;
                                     if freeze_buffered_pos_until_cache_refresh {
                                         let safe_time_pos =
@@ -1609,10 +1680,18 @@ pub(super) fn mpv_event_loop(
                                 }
                             }
                             EOF_REACHED_ID => {
+                                // Do not arm seek-to-zero on Play, release the gateway
+                                // tracks or advance the playlist for a denied seek.
                                 if (*prop_event).format == mpv_format::MPV_FORMAT_FLAG
                                     && !value_ptr.is_null()
                                 {
                                     let mut eof_reached_value = *(value_ptr as *mut c_int) != 0;
+                                    if stream_recovery.blocks_eof() {
+                                        if eof_reached_value && stream_recovery.waiting() {
+                                            defer_denied_eof(&app_handle, loaded_playback.as_ref());
+                                        }
+                                        continue;
+                                    }
                                     if is_current_file_loaded {
                                         eof_reached_value = playback_entries.observe_eof(
                                             eof_reached_value, || read_eof_reached(event_client),
@@ -2113,13 +2192,20 @@ pub(super) fn mpv_event_loop(
                         loaded_playback.as_ref(),
                         redirected_playback.as_ref(),
                     );
-                    let retrying_download = failed_playback.is_some_and(|identity| {
+                    // Some inputs send END_FILE instead of staying open at EOF.
+                    // Retain the denied entry only until Play, Stop or replacement.
+                    if stream_recovery.waiting() && matches!(reason, 0 | 4) {
+                        defer_denied_eof(&app_handle, loaded_playback.as_ref());
+                        denied_at_end = loaded_playback.clone();
+                    }
+                    let retrying_download = stream_recovery.recovering() || denied_at_end.is_some() || failed_playback.is_some_and(|identity| {
                         let state: tauri::State<'_, AppState> = app_handle.state();
-                        let resumed = (!notify_start && loaded_playback.as_ref() == Some(identity))
-                            .then_some((has_observed_time_pos.then_some(last_time_pos), !last_is_paused));
-                        crate::commands::playback::try_download_playback_fallback(
-                            &app_handle, &state, identity.0, &identity.1, resumed,
-                        )
+                        let failure = if !notify_start && loaded_playback.as_ref() == Some(identity) {
+                            PlaybackFailure::Ended {
+                                position: has_observed_time_pos.then_some(last_time_pos), auto_play: !last_is_paused,
+                            }
+                        } else { PlaybackFailure::Open };
+                        try_playback_fallback(&app_handle, &state, identity.0, &identity.1, failure)
                     });
                     if reason == 4 {
                         let generation = failed_playback.map(|(generation, _)| *generation);
@@ -2147,7 +2233,7 @@ pub(super) fn mpv_event_loop(
                             });
                         }
                     }
-                    eof_reached.store(reason == 0, Ordering::SeqCst);
+                    eof_reached.store(reason == 0 && !retrying_download, Ordering::SeqCst);
                     if reason == 0 && end_file_emitted_for_current_item {
                         debug!("Skipped duplicate end event");
                     } else if !retrying_download && inbound.is_none() {
@@ -2176,7 +2262,8 @@ pub(super) fn mpv_event_loop(
                     }
                     starting_playback = None;
                     loaded_playback = None;
-                    end_file_emitted_for_current_item = reason == 0;
+                    if denied_at_end.is_none() { stream_recovery = StreamRecovery::Inactive; }
+                    end_file_emitted_for_current_item = reason == 0 && !retrying_download;
                     is_rendering.store(false, Ordering::Relaxed);
                     wake_lock_manager.update(false);
                 }
@@ -2188,6 +2275,7 @@ pub(super) fn mpv_event_loop(
                     next_seek_speed_refresh_at = None;
                     starting_playback = None;
                     loaded_playback = None;
+                    if denied_at_end.is_none() { stream_recovery = StreamRecovery::Inactive; }
                     redirected_playback = None;
                     is_current_file_loaded = false;
                     if let Err(error) = crate::flush_pending_play_history_entry(&app_handle) {
@@ -2213,7 +2301,7 @@ pub(super) fn mpv_event_loop(
                 }
                 _ => {}
             }
-            if playback_entries.recheck_replay(Instant::now(), || read_eof_reached(event_client)) {
+            if !stream_recovery.blocks_eof() && playback_entries.recheck_replay(Instant::now(), || read_eof_reached(event_client)) {
                 // A seek past the same end must not synthesize a second EOF.
                 eof_reached.store(true, Ordering::SeqCst);
                 end_file_emitted_for_current_item = true;

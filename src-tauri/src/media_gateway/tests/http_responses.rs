@@ -41,6 +41,31 @@ async fn relay(method: &str, range: Option<&str>, reply: &str) -> String {
 }
 
 #[tokio::test]
+async fn youtube_video_reconnect_denial_reaches_playback_while_audio_is_still_readable() {
+    use crate::media_gateway::{listener::LOOPBACK_MEDIA_BASE_URL, registry::remove_media_sources, router::lookup_media_source};
+    LOOPBACK_MEDIA_BASE_URL.get_or_init(|| "http://127.0.0.1:39001".into());
+    let (video, _, video_server) = audio_origin(&[("high", "0-2", 206), ("high", "3-", 403)]).await;
+    let (audio, _, audio_server) = audio_origin(&[("high", "0-1", 206), ("high", "2-", 206)]).await;
+    let media = crate::ytdlp::youtube_test_media(video.as_str(), audio.as_str(), false);
+    let media = crate::mpv::adapt_resolved_media(media).unwrap();
+    let watch = media.retry.unwrap().youtube_attempt().unwrap();
+    let tokens: Vec<_> = media.url.split("/stream/").skip(1)
+        .map(|part| part.split(';').next().unwrap().to_owned()).collect();
+    assert_eq!(tokens.len(), 2);
+    let [video, audio] = [0, 1].map(|index| lookup_media_source(&format!("/stream/{}", tokens[index])).unwrap());
+    assert!(backend_response(&*video, "GET", Some("bytes=0-2")).await.contains("206 Partial Content"));
+    assert!(backend_response(&*audio, "GET", Some("bytes=0-1")).await.contains("206 Partial Content"));
+    assert_eq!(watch.denial_status(), None);
+    assert!(backend_response(&*video, "GET", Some("bytes=3-")).await.starts_with("HTTP/1.1 403 "));
+    assert_eq!(watch.denial_status(), Some(403));
+    assert!(backend_response(&*audio, "GET", Some("bytes=2-")).await.contains("206 Partial Content"));
+    assert_eq!(watch.denial_status(), Some(403));
+    remove_media_sources(tokens);
+    video_server.await.unwrap();
+    audio_server.await.unwrap();
+}
+
+#[tokio::test]
 async fn loopback_pins_the_first_playable_audio_for_concurrent_opens_and_seeks() {
     let (url, tracks, server) = audio_origin(&[
         ("high", "0-", 403), ("medium", "0-", 403), ("low", "0-", 206),

@@ -198,6 +198,7 @@ pub(crate) async fn prepare_direct_source(
 pub(crate) async fn retry_resolver_source(
     app: &tauri::AppHandle, url: String, retry: crate::ytdlp::resolver::Retry,
 ) -> Result<PreparedPlaybackSource, String> {
+    if retry.retried() { return Err(retry.denial_message().into()); }
     let media = retry.refresh(app).await.map_err(|e| crate::ytdlp::format_failure_message(&e))?;
     prepare_direct_source_result(url, Ok(Some(media)))
 }
