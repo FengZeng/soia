@@ -1,6 +1,7 @@
 use super::{Network, relay::{self, Relay}, soap::{self, Action, Call, Fault, Reply}};
 use crate::protocol::{PlaybackCommandDto as Command, PlaybackSnapshotDto};
 use std::net::Ipv4Addr;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use url::Url;
@@ -10,6 +11,9 @@ const WAIT_FOR_PLAY: Duration = Duration::from_secs(30);
 const RETAIN_RESULT: Duration = Duration::from_secs(60);
 const STALL_LIMIT: Duration = Duration::from_secs(30);
 const NOT_IMPLEMENTED: &str = "NOT_IMPLEMENTED";
+const POLL_LOG_INTERVAL: Duration = Duration::from_secs(30);
+const POLL_LOG_TAIL_SECS: f64 = 10.0;
+pub(super) const NEXT_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(super) struct Media {
     pub original: String,
@@ -89,14 +93,36 @@ impl Media {
 pub(super) trait Player {
     fn snapshot(&self) -> PlaybackSnapshotDto;
     fn busy(&self) -> bool;
-    fn load(&self, key: &str, media: &Media) -> Result<(Relay, u64), Fault>;
+    fn load(&self, key: &str, media: &Media, speed: f64) -> Result<(Relay, u64), Fault>;
     fn command(&self, command: Command) -> Result<(), Fault>;
+}
+
+// Sample steady playback independently for each SOAP action. Keep every
+// poll around EOF so we can see which replies preceded Stop or a new URI.
+#[derive(Default)]
+struct PollLog<T> {
+    count: u64,
+    last: Option<(T, Instant)>,
+}
+
+impl<T: PartialEq> PollLog<T> {
+    fn record(&mut self, value: T, detailed: bool) -> bool {
+        self.count += 1;
+        if !detailed && self.last.as_ref().is_some_and(|(last, at)| {
+            *last == value && at.elapsed() < POLL_LOG_INTERVAL
+        }) {
+            return false;
+        }
+        self.last = Some((value, Instant::now()));
+        true
+    }
 }
 
 pub(super) struct Session {
     pub network: Network,
     owner: Ipv4Addr,
     media: Media,
+    inherit_speed: bool,
     pub key: String,
     pub generation: u64,
     buffering_since: Option<Instant>,
@@ -109,9 +135,12 @@ pub(super) struct Session {
     paused: Option<bool>,
     result: Option<End>,
     since: Instant,
+    transport_polls: PollLog<&'static str>,
+    position_polls: PollLog<Option<u64>>,
+    next: Option<Arc<soap::DeliveryReceipt>>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum End { Natural, Stopped, Error }
 
 impl Session {
@@ -132,6 +161,68 @@ impl Session {
     pub fn expired(&self) -> bool {
         let limit = if self.result.is_some() { RETAIN_RESULT } else { WAIT_FOR_PLAY };
         !self.active() && self.since.elapsed() >= limit
+    }
+
+    pub fn navigation(&self) -> Option<relay::ReceiverNavigation> {
+        self.relay.as_ref().filter(|_| self.ready).map(Relay::navigation)
+    }
+
+    fn can_advance(&self, snapshot: &PlaybackSnapshotDto) -> bool {
+        snapshot.playback_key.as_deref() == Some(&self.key)
+            && self.navigation().is_some_and(|nav| nav.can_advance(snapshot.duration, snapshot.source_loading))
+    }
+
+    // The sender owns the playlist. Report the tail only to that controller,
+    // without seeking mpv or changing the local progress or history.
+    pub fn request_next(&mut self, snapshot: &PlaybackSnapshotDto) -> Option<Arc<soap::DeliveryReceipt>> {
+        if self.next.is_some() {
+            log::debug!("DLNA receiver next ignored generation={} reason=pending", self.generation);
+            return None;
+        }
+        if !self.can_advance(snapshot) {
+            log::debug!("DLNA receiver next unavailable generation={} ready={} live={} duration_s={:.3}",
+                self.generation, self.ready, self.live(), snapshot.duration);
+            return None;
+        }
+        let receipt = Arc::new(soap::DeliveryReceipt::new(NEXT_TIMEOUT));
+        self.next = Some(receipt.clone());
+        log::info!("DLNA receiver next requested generation={} position_s={:.3} duration_s={:.3} timeout_ms={}",
+            self.generation, snapshot.position, snapshot.duration, NEXT_TIMEOUT.as_millis());
+        Some(receipt)
+    }
+
+    pub fn cancel_next(&mut self, reason: &str) {
+        if let Some(next) = self.next.take() {
+            log::debug!("DLNA receiver next cancelled generation={} reason={reason}", self.generation);
+            next.cancel();
+        }
+    }
+
+    pub fn complete_next(&mut self, player: &impl Player, receipt: &Arc<soap::DeliveryReceipt>) {
+        let Some(next) = self.next.take_if(|n| Arc::ptr_eq(n, receipt)) else { return; };
+        // Admission may have been held past the deadline after a timely write.
+        let Some(elapsed) = next.delivered_after() else {
+            log::info!("DLNA receiver next timeout generation={} elapsed_ms={} playback_unchanged=true",
+                self.generation, next.elapsed().as_millis());
+            return;
+        };
+        let snapshot = player.snapshot();
+        if !self.can_advance(&snapshot) {
+            log::debug!("DLNA receiver next cancelled generation={} reason=playback_changed", self.generation);
+            return;
+        }
+        if player.command(Command::Stop).is_err() {
+            log::warn!("DLNA receiver next failed generation={} reason=stop_failed", self.generation);
+            return;
+        }
+        log::info!("DLNA receiver next position sent generation={} elapsed_ms={} awaiting_sender=true",
+            self.generation, elapsed.as_millis());
+        self.finish(0, snapshot.duration);
+    }
+
+    fn pending_next(&self, snapshot: &PlaybackSnapshotDto) -> Option<&Arc<soap::DeliveryReceipt>> {
+        // A poll queued ahead of completion must not undo an on-time tail report.
+        self.next.as_ref().filter(|next| !next.timed_out() && self.can_advance(snapshot))
     }
 
     pub fn stall_reason(&mut self, buffering: bool) -> Option<String> {
@@ -158,17 +249,22 @@ impl Session {
     }
 
     pub fn finish(&mut self, reason: i32, duration: f64) {
+        self.cancel_next("ended");
         if self.live() {
             self.media.duration = None;
         } else if self.ready && duration.is_finite() && duration > 0.0 {
             self.media.duration = Some(duration);
         }
-        self.result = Some(match reason {
+        let result = match reason {
             0 if !self.ready || self.live() || self.relay.as_ref().and_then(Relay::failed_request).is_some() => End::Error,
             0 => End::Natural,
             4 => End::Error,
             _ => End::Stopped,
-        });
+        };
+        log::debug!("DLNA receiver finish generation={} reason={reason} result={result:?} active={} duration={} transport_polls={} position_polls={}",
+            self.generation, self.active(), time(self.media.duration.unwrap_or_default()),
+            self.transport_polls.count, self.position_polls.count);
+        self.result = Some(result);
         self.relay = None;
         self.ready = false;
         self.buffering_since = None;
@@ -179,8 +275,20 @@ impl Session {
         self.since = Instant::now();
     }
 
+    pub fn stop_locally(&mut self, duration: f64) {
+        // Stop also ends speed inheritance in the gap after EOF. Preserve
+        // a completed item's result for any controller still polling it.
+        self.inherit_speed = false;
+        if self.reserved() { self.finish(2, duration); }
+    }
+
     fn live(&self) -> bool {
         self.relay.as_ref().is_some_and(|r| r.live.load(Ordering::Relaxed))
+    }
+
+    #[cfg(test)]
+    pub fn set_live_for_test(&self) {
+        self.relay.as_ref().unwrap().live.store(true, Ordering::Relaxed);
     }
 
     fn seek_to(&mut self, player: &impl Player, position: f64) -> Result<(), Fault> {
@@ -210,6 +318,8 @@ impl Session {
             snapshot.is_playing != paused || at.elapsed() >= Duration::from_secs(3)
         }) { self.pending_pause = None; }
         if !self.active() { "STOPPED" }
+        // Some controllers only ask for position while the receiver reports PLAYING.
+        else if self.pending_next(snapshot).is_some() { "PLAYING" }
         else if !self.ready || self.seeking.is_some() || self.pending_pause.is_some() || snapshot.is_buffering { "TRANSITIONING" }
         else if snapshot.is_playing { "PLAYING" }
         else { "PAUSED_PLAYBACK" }
@@ -221,18 +331,32 @@ impl Session {
             else if self.ready && snapshot.duration > 0.0 { Some(snapshot.duration) }
             else { self.media.duration };
         let total = duration.map(time).unwrap_or_else(|| time(0.0));
+        let detailed = self.next.is_some() || self.result.is_some() || (self.ready && duration.is_some_and(|d| {
+            d > 0.0 && d - snapshot.position <= POLL_LOG_TAIL_SECS
+        }));
         match call.action() {
             Play if !self.active() => {
                 self.key = format!("soia-receiver://{}", uuid::Uuid::new_v4());
                 self.result = None;
-                let (relay, generation) = player.load(&self.key, &self.media).inspect_err(|_| self.finish(4, 0.0))?;
+                // DLNA Play Speed=1 is the normal transport mode. The user's local
+                // playback rate survives Stop in the Core snapshot.
+                let speed = if self.inherit_speed && snapshot.speed.is_finite() && snapshot.speed > 0.0 {
+                    snapshot.speed
+                } else { 1.0 };
+                let (relay, generation) = player.load(&self.key, &self.media, speed)
+                    .inspect_err(|_| self.finish(4, 0.0))?;
+                log::debug!("DLNA receiver load generation={generation} playback_speed={speed} inherit_speed={}", self.inherit_speed);
+                self.inherit_speed = true;
                 self.generation = generation;
                 self.relay = Some(relay);
                 self.since = Instant::now();
+                self.transport_polls = PollLog::default();
+                self.position_polls = PollLog::default();
             }
             Play | Pause => {
                 if !self.active() { return Err(701); }
                 let paused = call.action() == Pause;
+                if paused { self.cancel_next("pause"); }
                 if self.ready {
                     player.command(Command::SetPaused { paused })?;
                     self.pending_pause = Some((paused, Instant::now()));
@@ -247,20 +371,41 @@ impl Session {
                 let position = parse_time(&call.args["Target"])?;
                 if self.live() || (self.ready && !self.seekable) { return Err(710); }
                 if duration.is_some_and(|d| position > d + 0.5) { return Err(711); }
+                self.cancel_next("seek");
                 if self.ready { self.seek_to(player, position)?; }
                 else { self.seek = Some(position); }
             }
-            GetTransportInfo => return Ok(vec![self.phase(snapshot).into(),
-                if self.result == Some(End::Error) { "ERROR_OCCURRED" } else { "OK" }.into(), "1".into()]),
+            GetTransportInfo => {
+                let state = self.phase(snapshot);
+                let status = if self.result == Some(End::Error) { "ERROR_OCCURRED" } else { "OK" };
+                if self.transport_polls.record(state, detailed) {
+                    log::debug!("DLNA receiver GetTransportInfo generation={} poll={} state={state} status={status} speed=1",
+                        self.generation, self.transport_polls.count);
+                }
+                return Ok(vec![state.into(), status.into(), "1".into()]);
+            }
             GetPositionInfo => {
-                let position = match self.result {
-                    Some(End::Natural) => total.clone(),
-                    // Zero after a manual stop is ambiguous to senders near the tail.
-                    Some(End::Stopped) => NOT_IMPLEMENTED.into(),
-                    _ if self.ready => time(snapshot.position),
-                    _ => time(self.seek.unwrap_or(0.0)),
+                let position = if let Some(next) = self.pending_next(snapshot) {
+                    // Never move a controller backwards if already in the final second.
+                    let tail = time((snapshot.duration - 1.0).max(snapshot.position.min(snapshot.duration)));
+                    call.delivery.on_sent(next.clone());
+                    log::debug!("DLNA receiver next reporting tail generation={} RelTime={tail} TrackDuration={total}",
+                        self.generation);
+                    tail
+                } else {
+                    match self.result {
+                        Some(End::Natural) => total.clone(),
+                        // Zero after a manual stop is ambiguous to senders near the tail.
+                        Some(End::Stopped) => NOT_IMPLEMENTED.into(),
+                        _ if self.ready => time(snapshot.position),
+                        _ => time(self.seek.unwrap_or(0.0)),
+                    }
                 };
                 let absolute = if self.result == Some(End::Natural) { "END_OF_MEDIA".into() } else { position.clone() };
+                if self.position_polls.record(duration.map(|d| d as u64), detailed) {
+                    log::debug!("DLNA receiver GetPositionInfo generation={} poll={} TrackDuration={total} RelTime={position} AbsTime={absolute}",
+                        self.generation, self.position_polls.count);
+                }
                 return Ok(vec!["1".into(), total, self.media.metadata.clone(), self.media.original.clone(),
                     position, absolute, "2147483647".into(), "2147483647".into()]);
             }
@@ -308,25 +453,37 @@ pub(super) fn execute(
         GetTransportSettings => Ok(vec!["NORMAL".into(), NOT_IMPLEMENTED.into()]),
         GetVolume => Ok(vec![snapshot.volume.clamp(0.0, 100.0).round().to_string()]),
         GetMute => Ok(vec![u8::from(snapshot.muted).to_string()]),
-        GetTransportInfo if owned.is_none() => Ok(vec!["NO_MEDIA_PRESENT".into(), "OK".into(), "1".into()]),
+        GetTransportInfo if owned.is_none() => {
+            log::debug!("DLNA receiver GetTransportInfo owner=false state=NO_MEDIA_PRESENT status=OK speed=1");
+            Ok(vec!["NO_MEDIA_PRESENT".into(), "OK".into(), "1".into()])
+        }
         GetCurrentTransportActions if owned.is_none() => Ok(vec![String::new()]),
         GetMediaInfo if owned.is_none() => Ok(media_info(None, time(0.0))),
-        GetPositionInfo if owned.is_none() => Ok(vec!["0".into(), time(0.0), "".into(), "".into(),
-            NOT_IMPLEMENTED.into(), NOT_IMPLEMENTED.into(), "2147483647".into(), "2147483647".into()]),
+        GetPositionInfo if owned.is_none() => {
+            log::debug!("DLNA receiver GetPositionInfo owner=false TrackDuration=0:00:00 RelTime={NOT_IMPLEMENTED} AbsTime={NOT_IMPLEMENTED}");
+            Ok(vec!["0".into(), time(0.0), "".into(), "".into(),
+                NOT_IMPLEMENTED.into(), NOT_IMPLEMENTED.into(), "2147483647".into(), "2147483647".into()])
+        }
         SetAVTransportURI => {
             let media = media.ok_or(402u16)?;
+            // Some senders issue Stop between items, others replace the URI directly.
+            // An expired session or another controller starts at normal speed.
+            let inherit_speed = owned.is_some_and(|s| s.inherit_speed);
             let other_controller = session.as_ref().is_some_and(|s| {
                 !s.owned_by(network, peer) && s.reserved()
             });
             if snapshot.source_loading || other_controller { return Err(701); }
-            if session.as_ref().is_some_and(Session::active) {
+            if let Some(current) = session.as_mut().filter(|s| s.active()) {
                 player.command(Command::Stop)?;
+                current.cancel_next("replaced");
             } else if player.busy() { return Err(701); }
             *session = Some(Session {
-                owner: peer, network, media, key: String::new(), relay: None,
+                owner: peer, network, media, inherit_speed, key: String::new(), relay: None,
                 generation: 0, buffering_since: None, seeking: None, pending_pause: None,
                 ready: false, seekable: false, seek: None, paused: None,
                 result: None, since: Instant::now(),
+                transport_polls: PollLog::default(), position_polls: PollLog::default(),
+                next: None,
             });
             Ok(vec![])
         }

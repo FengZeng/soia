@@ -28,6 +28,7 @@ pub(crate) fn cast_recovery_error(interrupted: bool) -> &'static str {
 pub(crate) struct PlaybackSnapshot {
     pub playback_session_id: Option<String>,
     pub playback_key: Option<String>,
+    pub receiver_navigation: Option<crate::cast_receiver::ReceiverNavigation>,
     pub playback_playlist_id: Option<String>,
     // Do not offer a failed local copy to the receiver while mpv retries online.
     pub download_failed: bool,
@@ -58,6 +59,7 @@ impl Default for PlaybackSnapshot {
         Self {
             playback_session_id: None,
             playback_key: None,
+            receiver_navigation: None,
             playback_playlist_id: None,
             download_failed: false,
             mpv_generation: 0,
@@ -88,6 +90,7 @@ impl PlaybackSnapshot {
         if self.playback_key.as_deref() != Some(key) || title.is_some() {
             self.title = title.map(str::to_owned);
         }
+        self.receiver_navigation = None;
         self.playback_key = Some(key.to_owned());
     }
 
@@ -97,6 +100,8 @@ impl PlaybackSnapshot {
             revision,
             playback_session_id: self.playback_session_id.clone(),
             playback_key: self.playback_key.clone(),
+            receiver_can_next: self.receiver_navigation.as_ref()
+                .is_some_and(|nav| nav.can_advance(self.duration, self.source_loading)),
             playback_playlist_id: self.playback_playlist_id.clone(),
             title: self.title.clone(),
             duration: self.duration,

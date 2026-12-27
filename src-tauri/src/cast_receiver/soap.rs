@@ -5,6 +5,9 @@ use axum::body::{to_bytes, Body};
 use axum::http::{header, Request, Response, StatusCode};
 use roxmltree::{Document, Node, ParsingOptions};
 use std::collections::BTreeMap;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+use tokio::sync::Notify;
 
 const ENVELOPE: &str = "http://schemas.xmlsoap.org/soap/envelope/";
 const MAX_XML: usize = 64 * 1024;
@@ -106,9 +109,60 @@ pub(super) fn scpd(service: &str) -> String {
 
 pub(super) type Fault = u16;
 pub(super) type Reply = Result<Vec<String>, Fault>;
+
+// Several polls can be in flight for the same request. Only the first
+// successful HTTP write determines whether the response met the deadline.
+pub(super) struct DeliveryReceipt {
+    requested: Instant,
+    deadline: Instant,
+    sent_at: OnceLock<Instant>,
+    wake: Notify,
+}
+
+impl DeliveryReceipt {
+    pub fn new(timeout: Duration) -> Self {
+        let requested = Instant::now();
+        Self { requested, deadline: requested + timeout, sent_at: OnceLock::new(), wake: Notify::new() }
+    }
+
+    pub async fn wait(&self) {
+        let _ = tokio::time::timeout_at(self.deadline.into(), self.wake.notified()).await;
+    }
+
+    pub fn cancel(&self) { self.wake.notify_one(); }
+
+    pub fn timed_out(&self) -> bool {
+        Instant::now() >= self.deadline && self.delivered_after().is_none()
+    }
+
+    pub fn elapsed(&self) -> Duration { self.requested.elapsed() }
+
+    pub fn delivered_after(&self) -> Option<Duration> {
+        self.sent_at.get().copied().filter(|at| *at < self.deadline).map(|at| at - self.requested)
+    }
+}
+
+// Each HTTP connection carries one SOAP reply.
+#[derive(Clone, Default)]
+pub(super) struct Delivery(Arc<OnceLock<Arc<DeliveryReceipt>>>);
+
+impl Delivery {
+    pub fn on_sent(&self, receipt: Arc<DeliveryReceipt>) {
+        let _ = self.0.set(receipt);
+    }
+
+    pub fn sent(self) {
+        if let Some(receipt) = self.0.get() {
+            receipt.sent_at.get_or_init(Instant::now);
+            receipt.wake.notify_one();
+        }
+    }
+}
+
 pub(super) struct Call {
     spec: &'static Spec,
     pub args: BTreeMap<String, String>,
+    pub delivery: Delivery,
 }
 
 pub(super) fn document(text: &str) -> Result<Document<'_>, Fault> {
@@ -127,7 +181,7 @@ fn only_element<'a, 'b>(node: Node<'a, 'b>) -> Result<Node<'a, 'b>, Fault> {
 impl Call {
     pub fn action(&self) -> Action { self.spec.action }
 
-    pub fn parse(service: &str, header: &str, text: &str) -> Result<Self, Fault> {
+    pub fn parse(service: &str, header: &str, text: &str, delivery: Delivery) -> Result<Self, Fault> {
         let (namespace, action) = header.trim().trim_matches('"').split_once('#').ok_or(401u16)?;
         let spec = SPECS.iter().find(|s| s.service == service && s.name == action).ok_or(401u16)?;
         if namespace != service_type(service) { return Err(401); }
@@ -161,7 +215,7 @@ impl Call {
         if args.get("ConnectionID").is_some_and(|v| v != "0") { return Err(706); }
         if args.get("Speed").is_some_and(|v| v != "1") { return Err(717); }
         if args.get("Unit").is_some_and(|v| v != "REL_TIME") { return Err(710); }
-        Ok(Self { spec, args })
+        Ok(Self { spec, args, delivery })
     }
 
     fn response(spec: &Spec, values: Vec<String>) -> Response<Body> {
@@ -198,14 +252,14 @@ fn fault(code: Fault) -> Response<Body> {
 }
 
 pub(super) async fn respond(
-    service: &str, request: Request<Body>,
+    service: &str, request: Request<Body>, delivery: &Delivery,
     execute: impl AsyncFnOnce(Call) -> Reply,
 ) -> Response<Body> {
     let (parts, body) = request.into_parts();
     let Ok(bytes) = to_bytes(body, MAX_XML).await else { return fault(402); };
     let Ok(xml) = std::str::from_utf8(&bytes) else { return fault(402); };
     let Some(action) = parts.headers.get("soapaction").and_then(|v| v.to_str().ok()) else { return fault(401); };
-    let call = match Call::parse(service, action, xml) {
+    let call = match Call::parse(service, action, xml, delivery.clone()) {
         Ok(call) => call,
         Err(code) => {
             log::debug!("DLNA receiver rejected {service} request during parsing: UPnP {code}");

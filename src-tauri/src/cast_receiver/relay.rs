@@ -304,6 +304,21 @@ impl Origin {
     }
 }
 
+// Read-only state for playback snapshots. It never owns the relay task or
+// needs the receiver lock while mpv is publishing progress.
+#[derive(Clone)]
+pub(crate) struct ReceiverNavigation {
+    live: Arc<AtomicBool>,
+    stats: RelayState,
+}
+
+impl ReceiverNavigation {
+    pub(crate) fn can_advance(&self, duration: f64, loading: bool) -> bool {
+        !loading && duration.is_finite() && duration >= 1.0
+            && !self.live.load(Ordering::Relaxed) && self.stats.failed_request().is_none()
+    }
+}
+
 pub(super) struct Relay {
     pub url: String,
     pub live: Arc<AtomicBool>,
@@ -312,6 +327,10 @@ pub(super) struct Relay {
 }
 
 impl Relay {
+    pub fn navigation(&self) -> ReceiverNavigation {
+        ReceiverNavigation { live: self.live.clone(), stats: self.stats.clone() }
+    }
+
     pub fn failed_request(&self) -> Option<usize> {
         self.stats.failed_request()
     }

@@ -12,7 +12,8 @@ mod desktop;
 #[cfg(target_os = "android")]
 mod android;
 
-pub(crate) use control::{ended, ready, stopped_locally, take_over};
+pub(crate) use control::{ended, navigate, ready, stopped_locally, take_over};
+pub(crate) use relay::ReceiverNavigation;
 use crate::store::ui_state_store::{self, UiState};
 use crate::AppState;
 use server::{Network, Server};
@@ -140,7 +141,8 @@ impl State {
 
     fn retire_session(&mut self) {
         self.revision = self.revision.wrapping_add(1);
-        if let Some(session) = self.session.take().filter(|s| s.active()) {
+        if let Some(mut session) = self.session.take().filter(|s| s.active()) {
+            session.cancel_next("retired");
             self.retired = Some(session.key);
         }
     }
@@ -211,6 +213,12 @@ impl Receiver {
 
     pub(crate) fn refresh(&self) {
         self.0.refresh.notify_one();
+    }
+
+    pub(crate) fn cancel_next(&self) {
+        if let Some(session) = self.state().session.as_mut() {
+            session.cancel_next("local_control");
+        }
     }
 
     pub(crate) fn is_self(&self, udn: &str) -> bool {

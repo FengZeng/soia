@@ -764,6 +764,8 @@ useAppStartupBindings({
         />
 
         <PlayerControls
+            :playback-key="player.state.media.url"
+            :receiver-can-next="player.state.playback.receiverCanNext"
             :is-playing="player.state.playback.isPlaying"
             :current-time="player.state.playback.currentTime"
             :duration="player.state.playback.duration"

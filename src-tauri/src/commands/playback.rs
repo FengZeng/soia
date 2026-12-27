@@ -922,6 +922,11 @@ fn collapse_home_playlist_source_label(value: &str) -> String {
     format!("~{}", &rest[separator..])
 }
 
+pub(crate) struct ReceiverLoadOptions {
+    pub live: Arc<AtomicBool>,
+    pub speed: f64,
+}
+
 pub(crate) struct PreparedSourceLoad {
     generation: u64,
     source_key: String,
@@ -930,7 +935,7 @@ pub(crate) struct PreparedSourceLoad {
     auto_play: bool,
     prepared: crate::playback_source::load::PreparedPlaybackSource,
     local_hls_live: Option<bool>,
-    receiver_live: Option<Arc<AtomicBool>>,
+    receiver: Option<ReceiverLoadOptions>,
     effective_title: Option<String>,
     playlist_id: Option<String>,
     continuation_of: Option<u64>,
@@ -1138,7 +1143,7 @@ async fn prepare_source_load_inner(
         auto_play: payload.auto_play,
         prepared,
         local_hls_live,
-        receiver_live: None,
+        receiver: None,
         effective_title,
         playlist_id: payload.playback_playlist_id,
         continuation_of: None,
@@ -1165,7 +1170,7 @@ fn automatic_start(
 /// submitted to mpv with the controller's original network address.
 pub(crate) fn load_receiver(
     app: &tauri::AppHandle, state: &AppState, key: &str, title: &str, local_url: &str,
-    receiver_live: Arc<AtomicBool>,
+    receiver: ReceiverLoadOptions,
 ) -> Result<u64, String> {
     let generation = begin_source_load_if_not_cancelled(
         app, state, key, None, state.playback_load_coordinator.cancellation_revision(),
@@ -1174,7 +1179,7 @@ pub(crate) fn load_receiver(
         generation, source_key: key.to_owned(), request_id: None,
         requested_start: Some(0.0), auto_play: true,
         effective_title: Some(title.to_owned()), playlist_id: None,
-        continuation_of: None, local_hls_live: None, receiver_live: Some(receiver_live),
+        continuation_of: None, local_hls_live: None, receiver: Some(receiver),
         prepared: crate::playback_source::load::PreparedPlaybackSource {
             playback_url: local_url.to_owned(), title: Some(title.to_owned()),
             is_live_playback: false, resolution_error: None, is_local_download: false, resolver_retry: None,
@@ -1206,7 +1211,7 @@ pub(crate) fn commit_source_load_locked(
     });
     let PreparedSourceLoad {
         generation, source_key, request_id, auto_play, prepared, effective_title, playlist_id,
-        continuation_of, local_hls_live, receiver_live, ..
+        continuation_of, local_hls_live, receiver, ..
     } = source;
     let download_fallback = ((prepared.is_local_download || prepared.resolver_retry.is_some()) && cast.is_none()).then(|| {
         DownloadedPlaybackFallback {
@@ -1261,8 +1266,10 @@ pub(crate) fn commit_source_load_locked(
             let mut pending_loads = state.pending_playback_loads.lock().unwrap_or_else(|p| p.into_inner());
             let dispatch_started = Instant::now();
             Some(match with_mpv_state(state, |mpv_guard| {
+                let speed = receiver.as_ref().map(|options| options.speed)
+                    .unwrap_or_else(|| state.playback_state.current().speed);
                 let load_options = crate::core::playback_loading::PlaybackLoadOptions::from_optional(
-                    Some(resume_position), Some(auto_play), Some(if receiving { 1.0 } else { state.playback_state.current().speed }),
+                    Some(resume_position), Some(auto_play), Some(speed),
                 )?;
                 mpv_set_option_string_checked(
                     mpv_guard,
@@ -1283,7 +1290,8 @@ pub(crate) fn commit_source_load_locked(
             }) {
                 Ok(entry_id) => {
                     pending_loads.push_back(PendingPlaybackLoad {
-                        generation, entry_id, key: source_key.clone(), deferred_start, local_hls_live, receiver_live,
+                        generation, entry_id, key: source_key.clone(), deferred_start, local_hls_live,
+                        receiver_live: receiver.map(|options| options.live),
                     });
                     drop(pending_loads);
                     {
@@ -1299,7 +1307,13 @@ pub(crate) fn commit_source_load_locked(
                         .playback_playlist_id;
                     let snapshot = state.playback_state.update(|snapshot| {
                         if continuation_of.is_none() {
-                            snapshot.playback_session_id = Some(uuid::Uuid::now_v7().to_string());
+                            // Each receiver Play already has a fresh, opaque key. Reuse it so
+                            // a delayed receiver command stays identifiable after local takeover.
+                            snapshot.playback_session_id = Some(if receiving {
+                                source_key.clone()
+                            } else {
+                                uuid::Uuid::now_v7().to_string()
+                            });
                         }
                         snapshot.set_source(&source_key, effective_title.as_deref());
                         snapshot.mpv_generation = generation;
@@ -1443,7 +1457,7 @@ async fn retry_download_playback_online(
         auto_play,
         prepared,
         local_hls_live: None,
-        receiver_live: None,
+        receiver: None,
         effective_title,
         playlist_id: None,
         continuation_of: Some(failed_generation),
@@ -1529,7 +1543,7 @@ mod tests {
             generation: 2, source_key: "episode.mp4".into(), request_id: None,
             requested_start: None, auto_play: true, prepared: prepared_source(),
             local_hls_live: None,
-            receiver_live: None,
+            receiver: None,
             effective_title: None, playlist_id: None, continuation_of: None,
         };
         assert_eq!(load.start_at_commit(read_history), (100.0, None));

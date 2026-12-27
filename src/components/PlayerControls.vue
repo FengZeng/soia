@@ -4,11 +4,14 @@ import type { MediaTrack } from "../types/media";
 import type { SubtitleTarget } from "../composables/useSubtitleState";
 import { useCasting } from "../composables/useCasting";
 import { tauriCastingClient } from "../core-client/tauriCastingClient";
+import { isReceiverKey } from "../utils/playbackDisplay";
 import SeekBar from "./player-controls/SeekBar.vue";
 import LeftControls from "./player-controls/LeftControls.vue";
 import RightControls from "./player-controls/RightControls.vue";
 
 const props = defineProps<{
+    playbackKey: string;
+    receiverCanNext: boolean;
     isPlaying: boolean;
     currentTime: number;
     duration: number;
@@ -287,8 +290,8 @@ onUnmounted(() => {
                         :passthrough-active="audioPassthroughActive && !isCasting()"
                         :playback-disabled="playbackDisabled()"
                         :playback-disabled-reason="playbackDisabledReason()"
-                        :navigation-disabled="false"
-                        :navigation-disabled-reason="undefined"
+                        :receiving="isReceiverKey(playbackKey)"
+                        :receiver-can-next="receiverCanNext"
                         :volume-disabled="volumeDisabled()"
                         :volume-disabled-reason="volumeDisabledReason()"
                         :mute-disabled="isCasting()"

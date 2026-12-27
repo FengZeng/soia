@@ -148,25 +148,33 @@ async fn serve(
                 let (stream, source) = incoming?;
                 if !network.contains(source) { continue; }
                 let std::net::IpAddr::V4(peer) = source.ip() else { continue; };
-                let service = service_fn(move |request: hyper::Request<hyper::body::Incoming>| async move {
-                    let path = request.uri().path();
-                    if request.method() == Method::POST {
-                        if let Some(id) = description::SERVICES.iter().find(|id| path == format!("/{id}/control")) {
-                            let response = soap::respond(id, request.map(Body::new), async |call| {
-                                handler(network, peer, call).await
-                            }).await;
-                            return Ok(response);
-                        }
-                    }
-                    description::respond(request, &xml.read().unwrap_or_else(|p| p.into_inner()))
-                });
-                let connection = http1::Builder::new().keep_alive(false).max_buf_size(16 * 1024)
-                    .serve_connection(TokioIo::new(stream), service);
-                connections.push(timeout(Duration::from_secs(5), connection));
+                connections.push(timeout(Duration::from_secs(5), serve_connection(stream, network, peer, xml, handler)));
             }
             _ = connections.next(), if !connections.is_empty() => {}
         }
     }
+}
+
+async fn serve_connection(
+    stream: tokio::net::TcpStream, network: Network, peer: Ipv4Addr,
+    xml: &RwLock<String>, handler: &control::Handler,
+) {
+    let delivery = soap::Delivery::default();
+    let service = service_fn(|request: hyper::Request<hyper::body::Incoming>| async {
+        let path = request.uri().path();
+        if request.method() == Method::POST {
+            if let Some(id) = description::SERVICES.iter().find(|id| path == format!("/{id}/control")) {
+                let response = soap::respond(id, request.map(Body::new), &delivery, async |call| {
+                    handler(network, peer, call).await
+                }).await;
+                return Ok(response);
+            }
+        }
+        description::respond(request, &xml.read().unwrap_or_else(|p| p.into_inner()))
+    });
+    let result = http1::Builder::new().keep_alive(false).max_buf_size(16 * 1024)
+        .serve_connection(TokioIo::new(stream), service).await;
+    if result.is_ok() { delivery.sent(); }
 }
 
 #[cfg(test)]

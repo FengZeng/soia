@@ -390,6 +390,11 @@ impl PlaybackService {
             }
         }
         let result = applied.and_then(|()| {
+                if matches!(&command, PlaybackCommandDto::SetPaused { paused: true }
+                    | PlaybackCommandDto::SeekAbsolute { .. } | PlaybackCommandDto::SeekRelative { .. })
+                    && selection_snapshot.playback_key.as_deref().is_some_and(crate::cast_receiver::is_receiver_key) {
+                    state.cast_receiver.cancel_next();
+                }
                 if matches!(&command, PlaybackCommandDto::Stop) {
                     if let Some(generation) = stop_generation {
                         crate::cast_receiver::stopped_locally(app, state);

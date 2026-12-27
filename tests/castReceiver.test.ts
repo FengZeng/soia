@@ -5,6 +5,86 @@ import * as vue from "vue";
 import { compileScript, parse } from "vue/compiler-sfc";
 import { createRenderer, descendants, element, load, source } from "./vueRenderer.ts";
 
+test("receiver controls allow next for timed media and keep local navigation unchanged", async () => {
+  const filename = "LeftControls.vue";
+  const { descriptor } = parse(source("components/player-controls/" + filename), { filename });
+  const script = compileScript(descriptor, { id: "receiver-controls", inlineTemplate: true });
+  const controls = (load(script.content, { vue }) as { default: vue.Component }).default;
+  const media = vue.reactive({ receiving: true, receiverCanNext: true, duration: 120, isLivePlayback: false });
+  const root = element("root");
+  let next = 0;
+  const app = createRenderer(element("body")).createApp(() => vue.h(controls, {
+    ...media, isPlaying: true, currentTime: 10, volume: 50, badges: [],
+    passthroughActive: false, formatTime: String, onNextTrack: () => { next++; },
+  }));
+  app.mount(root);
+  const buttons = () => descendants(root).filter(node => node.tag === "button").map(node => node.props);
+  assert.equal(buttons()[0].disabled, true);
+  assert.equal(buttons()[2].disabled, false);
+  (buttons()[2].onClick as () => void)();
+  assert.equal(next, 1);
+  media.receiverCanNext = false;
+  await vue.nextTick();
+  assert.equal(buttons()[2].disabled, true);
+  media.isLivePlayback = true;
+  await vue.nextTick();
+  assert.equal(buttons()[2].disabled, true);
+  assert.match(String(buttons()[2].title), /live streams/);
+  media.isLivePlayback = false;
+  media.duration = 0;
+  await vue.nextTick();
+  assert.equal(buttons()[2].disabled, true);
+  media.receiving = false;
+  await vue.nextTick();
+  assert.equal(buttons()[0].disabled, false);
+  assert.equal(buttons()[2].disabled, false);
+  app.unmount();
+});
+
+test("web remote follows receiver capability even with a positive live duration", async () => {
+  const filename = "RemotePlaybackPanel.vue";
+  const { descriptor } = parse(source("remote/" + filename), { filename });
+  const script = compileScript(descriptor, { id: "remote-playback", inlineTemplate: true });
+  const coreClientKey = Symbol();
+  const panel = (load(script.content, {
+    vue: { ...vue, vModelText: {}, vModelSelect: {} },
+    "../components/player-controls/SeekBar.vue": { default: () => null },
+    "../core-client/coreClientKey": { coreClientKey },
+    "../features/playback/playbackController": load(source("features/playback/playbackController.ts"), {}),
+    "../features/playback/playbackDerivedState": load(source("features/playback/playbackDerivedState.ts"), {}),
+    "../utils/playbackDisplay": load(source("utils/playbackDisplay.ts"), {}),
+    "../utils/trackDisplay": {},
+    "./remoteCoreClient": { remoteConnectionState: vue.ref("connected") },
+    "./useRemotePlaybackErrors": load(source("remote/useRemotePlaybackErrors.ts"), { vue }),
+  }) as { default: vue.Component }).default;
+  const initial = {
+    playbackKey: "soia-receiver://first", receiverCanNext: false, duration: 120, revision: 1,
+    sourceLoading: false, tracks: [], position: 1, speed: 1, volume: 50, isPlaying: true,
+  };
+  let publish!: (state: typeof initial) => void;
+  const root = element("root");
+  const app = createRenderer(element("body")).createApp(panel);
+  app.provide(coreClientKey, {
+    getSnapshot: async () => initial,
+    subscribe(listener: typeof publish) { publish = listener; return () => {}; },
+  });
+  app.mount(root);
+  await settle();
+  const disabled = (label: string) =>
+    descendants(root).find(node => node.props["aria-label"] === label)?.props.disabled;
+  assert.equal(disabled("Next item"), true);
+  assert.equal(disabled("Previous item"), true);
+  publish({ ...initial, revision: 2, receiverCanNext: true });
+  await vue.nextTick();
+  assert.equal(disabled("Next item"), false);
+  assert.equal(disabled("Previous item"), true);
+  publish({ ...initial, revision: 3, playbackKey: "local.mp4" });
+  await vue.nextTick();
+  assert.equal(disabled("Next item"), false);
+  assert.equal(disabled("Previous item"), false);
+  app.unmount();
+});
+
 const settings = load(source("mock/settings.ts"), { "../constants/theme": load(source("constants/theme.ts"), {}) });
 const i18n = load(source("i18n/index.ts"), {
   vue, "../mock/settings": settings,

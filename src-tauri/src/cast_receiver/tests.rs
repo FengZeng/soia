@@ -214,6 +214,17 @@ async fn loopback_discovery_and_shutdown() {
         assert_eq!(sample.ended_naturally, reason == 0);
         crate::commands::casting::assert_receiver_autoplay(&sample, reason == 0);
     }
+    // Exercise a real HTTP write and the sender's subsequent EOF detection.
+    adapter.load(&session, &media, CastLoadGuard::UNGUARDED).await.unwrap().unwrap();
+    player.ready(true);
+    player.state.lock().unwrap().duration = 90.0;
+    let signal = player.request_next().unwrap();
+    let sample = adapter.status(&session).await.unwrap();
+    assert_eq!(sample.position, Some(89.0));
+    timeout(Duration::from_secs(1), signal.wait()).await.unwrap();
+    assert_eq!(player.snapshot().position, 12.0);
+    player.complete_next(&signal);
+    assert!(adapter.status(&session).await.unwrap().ended_naturally);
     let sending = receiver.try_outbound().unwrap();
     expect_notification(&observer, &device.udn, "byebye").await;
     drop(observer);
@@ -267,16 +278,25 @@ impl TestPlayer {
     fn ready(&self, seekable: bool) {
         self.session.lock().unwrap().as_mut().unwrap().ready(self, seekable).unwrap();
     }
+
+    fn request_next(&self) -> Option<Arc<soap::DeliveryReceipt>> {
+        self.session.lock().unwrap().as_mut().unwrap().request_next(&self.snapshot())
+    }
+
+    fn complete_next(&self, receipt: &Arc<soap::DeliveryReceipt>) {
+        self.session.lock().unwrap().as_mut().unwrap().complete_next(self, receipt);
+    }
 }
 
 impl Player for TestPlayer {
     fn snapshot(&self) -> PlaybackSnapshotDto { self.state.lock().unwrap().clone() }
     fn busy(&self) -> bool { self.snapshot().playback_key.is_some() }
 
-    fn load(&self, key: &str, media: &transport::Media) -> Result<(relay::Relay, u64), soap::Fault> {
+    fn load(&self, key: &str, media: &transport::Media, speed: f64) -> Result<(relay::Relay, u64), soap::Fault> {
         let mut state = self.state.lock().unwrap();
         state.playback_key = Some(key.into());
         state.title = Some(media.title.clone());
+        state.speed = speed;
         state.is_playing = true;
         let generation = self.generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         relay::Relay::start(media.url.clone(), media.hls()).map(|relay| (relay, generation))
@@ -289,7 +309,9 @@ impl Player for TestPlayer {
             Command::SeekAbsolute { position } => state.position = position,
             Command::SetVolume { volume } => state.volume = volume,
             Command::SetMuted { muted } => state.muted = muted,
-            Command::Stop => *state = Default::default(),
+            Command::SetSpeed { speed } => state.speed = speed,
+            // Core clears the media identity and timeline but retains the mpv rate.
+            Command::Stop => *state = PlaybackSnapshotDto { speed: state.speed, ..Default::default() },
             _ => panic!("unexpected command"),
         }
         Ok(())
@@ -305,13 +327,22 @@ const ID: &str = "<InstanceID>0</InstanceID>";
 
 impl TestPlayer {
     async fn soap(&self, peer: Ipv4Addr, service: &str, action: &str, args: &str) -> Result<String, u16> {
+        let delivery = soap::Delivery::default();
+        let xml = self.prepare_reply(peer, service, action, args, &delivery).await?;
+        delivery.sent();
+        Ok(xml)
+    }
+
+    async fn prepare_reply(
+        &self, peer: Ipv4Addr, service: &str, action: &str, args: &str, delivery: &soap::Delivery,
+    ) -> Result<String, u16> {
         use axum::{body::{to_bytes, Body}, http::Request};
         let namespace = description::service_type(service);
         let xml = format!(r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:{action} xmlns:u="{namespace}">{args}</u:{action}></s:Body></s:Envelope>"#);
         let request = Request::post("/").header("SOAPAction", format!("\"{namespace}#{action}\""))
             .body(Body::from(xml)).unwrap();
         let network = Network { ip: Ipv4Addr::new(192, 0, 2, 1), prefix: 24 };
-        let response = soap::respond(service, request, async |call| self.execute(network, peer, call)).await;
+        let response = soap::respond(service, request, delivery, async |call| self.execute(network, peer, call)).await;
         let status = response.status();
         let body = to_bytes(response.into_body(), 256 * 1024).await.unwrap();
         let xml = String::from_utf8(body.to_vec()).unwrap();
@@ -337,6 +368,211 @@ impl TestPlayer {
 const ITEM: &str = "<CurrentURI>http://192.0.2.9/v.mp4?a=1&amp;b=secret</CurrentURI>";
 const SPEED: &str = "<Speed>1</Speed>";
 const SEEK: &str = "<Unit>REL_TIME</Unit><Target>0:00:12.50</Target>";
+
+async fn receiver_playing() -> TestPlayer {
+    let player = TestPlayer::default();
+    player.av("SetAVTransportURI", ITEM).await.unwrap();
+    player.av("Play", SPEED).await.unwrap();
+    player.ready(true);
+    player.state.lock().unwrap().duration = 120.75;
+    player.state.lock().unwrap().position = 30.0;
+    player
+}
+
+#[tokio::test]
+async fn receiver_next_only_reports_the_tail_to_the_owner_then_accepts_the_next_item() {
+    let player = receiver_playing().await;
+    player.command(Command::SetSpeed { speed: 1.5 }).unwrap();
+    player.av("Pause", "").await.unwrap();
+    let signal = player.request_next().unwrap();
+    assert!(player.request_next().is_none());
+    assert!(player.av("GetTransportInfo", "").await.unwrap().contains(">PLAYING<"));
+    let other = player.soap(OTHER, AV, "GetPositionInfo", ID).await.unwrap();
+    assert!(!other.contains("0:01:59"));
+    assert!(timeout(Duration::from_millis(10), signal.wait()).await.is_err());
+    let position = player.av("GetPositionInfo", "").await.unwrap();
+    assert!(position.contains("<RelTime>0:01:59</RelTime><AbsTime>0:01:59</AbsTime>"));
+    timeout(Duration::from_secs(1), signal.wait()).await.unwrap();
+    assert_eq!(player.snapshot().position, 30.0);
+    assert!(!player.snapshot().is_playing);
+    player.complete_next(&signal);
+    assert!(!player.busy());
+    let stopped = player.av("GetTransportInfo", "").await.unwrap();
+    assert!(stopped.contains(">STOPPED<") && stopped.contains(">OK<"));
+    assert!(player.av("GetPositionInfo", "").await.unwrap().contains(">END_OF_MEDIA<"));
+    player.av("Stop", "").await.unwrap();
+    player.av("SetAVTransportURI", &ITEM.replace("v.mp4", "next.mp4")).await.unwrap();
+    player.av("Play", SPEED).await.unwrap();
+    player.ready(true);
+    player.complete_next(&signal);
+    assert!(player.snapshot().is_playing);
+    assert_eq!(player.snapshot().speed, 1.5);
+    assert!(player.av("GetPositionInfo", "").await.unwrap().contains("next.mp4"));
+}
+
+#[tokio::test]
+async fn receiver_keeps_the_latest_local_speed_across_sender_transitions() {
+    let player = receiver_playing().await;
+    for (index, speed) in [1.25, 1.75, 0.75, 1.0].into_iter().enumerate() {
+        player.command(Command::SetSpeed { speed }).unwrap();
+        match index {
+            0 => {
+                // Actual EOF followed by the controller's cleanup Stop.
+                player.session.lock().unwrap().as_mut().unwrap().finish(0, 120.0);
+                player.command(Command::Stop).unwrap();
+                player.av("Stop", "").await.unwrap();
+            }
+            1 => { player.av("Stop", "").await.unwrap(); }
+            _ => {} // Direct URI replacement.
+        }
+        player.av("SetAVTransportURI", &ITEM.replace("v.mp4", &format!("{index}.mp4"))).await.unwrap();
+        player.av("Play", SPEED).await.unwrap();
+        player.ready(true);
+        assert_eq!(player.snapshot().speed, speed);
+        assert!(player.av("GetTransportInfo", "").await.unwrap().contains("<CurrentSpeed>1</CurrentSpeed>"));
+    }
+}
+
+#[tokio::test]
+async fn receiver_local_stop_between_items_clears_speed_but_preserves_eof() {
+    let player = receiver_playing().await;
+    player.command(Command::SetSpeed { speed: 1.5 }).unwrap();
+    player.session.lock().unwrap().as_mut().unwrap().finish(0, 120.0);
+    player.command(Command::Stop).unwrap();
+    player.session.lock().unwrap().as_mut().unwrap().stop_locally(0.0);
+    assert!(player.av("GetPositionInfo", "").await.unwrap().contains(">END_OF_MEDIA<"));
+    player.av("SetAVTransportURI", ITEM).await.unwrap();
+    player.av("Play", SPEED).await.unwrap();
+    assert_eq!(player.snapshot().speed, 1.0);
+}
+
+#[tokio::test]
+async fn receiver_starts_at_normal_speed_after_local_stop_or_controller_change() {
+    let player = TestPlayer::default();
+    player.command(Command::SetSpeed { speed: 2.0 }).unwrap();
+    player.av("SetAVTransportURI", ITEM).await.unwrap();
+    player.av("Play", SPEED).await.unwrap();
+    assert_eq!(player.snapshot().speed, 1.0);
+    player.ready(true);
+    player.command(Command::SetSpeed { speed: 1.5 }).unwrap();
+    player.command(Command::Stop).unwrap();
+    player.session.lock().unwrap().as_mut().unwrap().stop_locally(120.0);
+    player.av("SetAVTransportURI", ITEM).await.unwrap();
+    player.av("Play", SPEED).await.unwrap();
+    assert_eq!(player.snapshot().speed, 1.0);
+    player.ready(true);
+    player.command(Command::SetSpeed { speed: 1.75 }).unwrap();
+    player.av("Stop", "").await.unwrap();
+    player.soap(OTHER, AV, "SetAVTransportURI", &format!("{ID}{ITEM}")).await.unwrap();
+    player.soap(OTHER, AV, "Play", &format!("{ID}{SPEED}")).await.unwrap();
+    assert_eq!(player.snapshot().speed, 1.0);
+}
+
+#[tokio::test]
+async fn receiver_next_uses_the_first_write_time_even_when_admission_is_delayed() {
+    let timely = receiver_playing().await;
+    let early = timely.request_next().unwrap();
+    let second = soap::Delivery::default();
+    timely.prepare_reply(OWNER, AV, "GetPositionInfo", ID, &second).await.unwrap();
+    assert!(timely.av("GetPositionInfo", "").await.unwrap().contains("<RelTime>0:01:59</RelTime>"));
+    early.wait().await;
+    let sent = early.delivered_after().unwrap();
+
+    // Another controller polls in time but the HTTP write itself is delayed.
+    let delayed = receiver_playing().await;
+    let late = delayed.request_next().unwrap();
+    let reply = soap::Delivery::default();
+    delayed.prepare_reply(OWNER, AV, "GetPositionInfo", ID, &reply).await.unwrap();
+    late.wait().await;
+    reply.sent();
+    assert!(late.timed_out());
+    assert!(late.delivered_after().is_none());
+    assert!(delayed.av("GetPositionInfo", "").await.unwrap().contains("<RelTime>0:00:30</RelTime>"));
+    delayed.complete_next(&late);
+    assert!(delayed.snapshot().is_playing);
+
+    // Both deadlines have passed by the time playback admission becomes available.
+    assert!(early.elapsed() >= transport::NEXT_TIMEOUT);
+    assert!(!early.timed_out());
+    second.sent();
+    assert!(timely.av("GetPositionInfo", "").await.unwrap().contains("<RelTime>0:01:59</RelTime>"));
+    assert_eq!(early.delivered_after(), Some(sent));
+    timely.complete_next(&early);
+    assert!(!timely.busy());
+    assert!(timely.av("GetPositionInfo", "").await.unwrap().contains(">END_OF_MEDIA<"));
+}
+
+#[tokio::test]
+async fn receiver_next_timeout_and_late_delivery_cannot_stop_playback() {
+    let player = receiver_playing().await;
+    let old = player.request_next().unwrap();
+    let abandoned = soap::Delivery::default();
+    player.prepare_reply(OWNER, AV, "GetPositionInfo", ID, &abandoned).await.unwrap();
+    player.complete_next(&old);
+    assert!(player.av("GetPositionInfo", "").await.unwrap().contains("<RelTime>0:00:30</RelTime>"));
+    let signal = player.request_next().unwrap();
+    abandoned.sent();
+    player.complete_next(&old);
+    assert!(player.snapshot().is_playing);
+    let after_seek = soap::Delivery::default();
+    player.prepare_reply(OWNER, AV, "GetPositionInfo", ID, &after_seek).await.unwrap();
+    player.av("Seek", SEEK).await.unwrap();
+    after_seek.sent();
+    player.complete_next(&signal);
+    assert_eq!(player.snapshot().position, 12.5);
+    let signal = player.request_next().unwrap();
+    player.av("Stop", "").await.unwrap();
+    player.complete_next(&signal);
+    assert!(player.av("GetPositionInfo", "").await.unwrap().contains("<AbsTime>NOT_IMPLEMENTED</AbsTime>"));
+}
+
+#[tokio::test]
+async fn receiver_next_capability_tracks_readiness_duration_and_live_changes() {
+    let player = TestPlayer::default();
+    player.av("SetAVTransportURI", ITEM).await.unwrap();
+    player.av("Play", SPEED).await.unwrap();
+    let publisher = crate::core::state::PlaybackStatePublisher::new();
+    let key = player.snapshot().playback_key.unwrap();
+    let navigation = || player.session.lock().unwrap().as_ref().unwrap().navigation();
+    let loading = publisher.update(|s| {
+        s.set_source(&key, None);
+        s.duration = 120.0;
+        s.receiver_navigation = navigation();
+    });
+    assert!(!loading.receiver_can_next);
+    player.ready(true);
+    assert!(publisher.update(|s| s.receiver_navigation = navigation()).receiver_can_next);
+    assert!(!publisher.update(|s| s.source_loading = true).receiver_can_next);
+    assert!(!publisher.update(|s| {
+        s.source_loading = false;
+        s.duration = 0.0;
+    }).receiver_can_next);
+    assert!(publisher.update(|s| s.duration = 120.0).receiver_can_next);
+    // A live stream can expose a positive DVR window after the initial load.
+    player.session.lock().unwrap().as_ref().unwrap().set_live_for_test();
+    let live = publisher.update(|s| s.position = 30.0);
+    assert_eq!(live.duration, 120.0);
+    assert!(!live.receiver_can_next);
+    assert!(!publisher.update(|s| s.set_source("local.mp4", None)).receiver_can_next);
+}
+
+#[tokio::test]
+async fn receiver_next_rejects_loading_unknown_duration_and_live_media() {
+    let player = TestPlayer::default();
+    player.av("SetAVTransportURI", ITEM).await.unwrap();
+    player.av("Play", SPEED).await.unwrap();
+    player.state.lock().unwrap().duration = 120.0;
+    assert!(player.request_next().is_none());
+    player.ready(true);
+    for duration in [0.0, f64::NAN, f64::INFINITY] {
+        player.state.lock().unwrap().duration = duration;
+        assert!(player.request_next().is_none());
+    }
+    player.state.lock().unwrap().duration = 120.0;
+    player.session.lock().unwrap().as_ref().unwrap().set_live_for_test();
+    assert!(player.request_next().is_none());
+    assert!(player.snapshot().is_playing);
+}
 
 #[tokio::test]
 async fn soap_round_trips_didl_and_tracks_the_local_player() {
@@ -429,9 +665,9 @@ async fn rejects_invalid_soap_without_mutation_and_keeps_uri_private() {
 fn rejects_dtd_and_spoofed_actions() {
     assert!(soap::document(r#"<!DOCTYPE a [<!ENTITY test "bad">]><a>&test;</a>"#).is_err());
     let header = "urn:schemas-upnp-org:service:AVTransport:1#Stop";
-    assert!(matches!(soap::Call::parse(RC, header, ""), Err(401)));
+    assert!(matches!(soap::Call::parse(RC, header, "", Default::default()), Err(401)));
     let xml = r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:Play xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"/></s:Body></s:Envelope>"#;
-    assert!(matches!(soap::Call::parse(AV, header, xml), Err(401)));
+    assert!(matches!(soap::Call::parse(AV, header, xml, Default::default()), Err(401)));
 }
 
 #[tokio::test]
@@ -449,6 +685,59 @@ async fn end_reason_and_last_duration_survive_mpv_becoming_idle() {
         assert!(info.contains("<TrackDuration>0:00:50</TrackDuration>"));
         assert!(info.contains(&format!("<RelTime>{position}</RelTime>")));
     }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+#[tokio::test]
+async fn receiver_poll_logs_capture_the_tail_and_distinguish_stop_after_eof() {
+    // Isolate the process-wide logger and exercise the real SOAP responses.
+    const CHILD: &str = "SOIA_TEST_RECEIVER_POLL_LOG";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["receiver_poll_logs_capture_the_tail_and_distinguish_stop_after_eof", "--nocapture"])
+            .env(CHILD, "1").env("RUST_LOG", "soia_lib::cast_receiver=debug").output().unwrap();
+        let log = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{log}");
+        for action in ["GetTransportInfo", "GetPositionInfo"] {
+            assert!(!log.contains(&format!("{action} generation=1 poll=2 ")), "{log}");
+            for poll in [1, 3, 4, 5, 6] {
+                assert!(log.contains(&format!("{action} generation=1 poll={poll} ")), "{log}");
+            }
+        }
+        for expected in [
+            "state=PLAYING status=OK", "TrackDuration=0:02:00 RelTime=0:01:58 AbsTime=0:01:58",
+            "finish generation=1 reason=0 result=Natural active=true",
+            "state=STOPPED status=OK", "RelTime=0:02:00 AbsTime=END_OF_MEDIA",
+            "finish generation=1 reason=2 result=Stopped active=false",
+            "RelTime=NOT_IMPLEMENTED AbsTime=NOT_IMPLEMENTED",
+        ] {
+            assert!(log.contains(expected), "{log}");
+        }
+        assert!(!log.contains("secret") && !log.contains("192.0.2.9") && !log.contains("DIDL-Lite"));
+        return;
+    }
+
+    crate::logging::init();
+    let player = TestPlayer::default();
+    let metadata = soap::escape("<DIDL-Lite><item><title>secret</title></item></DIDL-Lite>");
+    player.av("SetAVTransportURI", &format!("{ITEM}<CurrentURIMetaData>{metadata}</CurrentURIMetaData>")).await.unwrap();
+    player.av("Play", SPEED).await.unwrap();
+    player.ready(true);
+    let poll = async || {
+        player.av("GetTransportInfo", "").await.unwrap();
+        player.av("GetPositionInfo", "").await.unwrap();
+    };
+    player.state.lock().unwrap().duration = 120.0;
+    for position in [5.0, 6.0, 117.0, 118.0] {
+        player.state.lock().unwrap().position = position;
+        poll().await;
+    }
+    player.session.lock().unwrap().as_mut().unwrap().finish(0, 120.0);
+    *player.state.lock().unwrap() = Default::default();
+    poll().await;
+    player.av("Stop", "").await.unwrap();
+    poll().await;
+    log::logger().flush();
 }
 
 #[tokio::test]

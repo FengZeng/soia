@@ -21,9 +21,10 @@ impl Player for Core<'_> {
             }).unwrap_or(true)
     }
 
-    fn load(&self, key: &str, media: &Media) -> Result<(Relay, u64), Fault> {
+    fn load(&self, key: &str, media: &Media, speed: f64) -> Result<(Relay, u64), Fault> {
         let relay = Relay::start(media.url.clone(), media.hls())?;
-        let generation = crate::commands::playback::load_receiver(self.0, self.1, key, &media.title, &relay.url, relay.live.clone())
+        let options = crate::commands::playback::ReceiverLoadOptions { live: relay.live.clone(), speed };
+        let generation = crate::commands::playback::load_receiver(self.0, self.1, key, &media.title, &relay.url, options)
             .map_err(|_| 501u16)?;
         Ok((relay, generation))
     }
@@ -49,6 +50,7 @@ fn clear_snapshot(app: &AppHandle, state: &AppState) {
         s.is_playing = false;
         s.is_buffering = false;
         s.playback_key = None;
+        s.receiver_navigation = None;
         s.playback_session_id = None;
         s.title = None;
         s.position = 0.0;
@@ -81,12 +83,45 @@ pub(crate) fn stopped_locally(app: &AppHandle, state: &AppState) {
     let mut receiver = state.cast_receiver.state();
     receiver.revision = receiver.revision.wrapping_add(1);
     let snapshot = state.playback_state.current();
-    if let Some(session) = receiver.session.as_mut().filter(|s| s.reserved()) {
-        session.finish(2, snapshot.duration);
+    if let Some(session) = receiver.session.as_mut() {
+        session.stop_locally(snapshot.duration);
     }
     if snapshot.playback_key.as_deref().is_some_and(super::is_receiver_key) {
         clear_snapshot(app, state);
     }
+}
+
+// Called under playback admission, before normal navigation reserves a new
+// generation and takes playback away from the receiver.
+pub(crate) fn navigate(app: &AppHandle, state: &AppState, next: bool, snapshot: &PlaybackSnapshotDto) -> bool {
+    let mut receiver = state.cast_receiver.state();
+    if !snapshot.playback_key.as_deref().is_some_and(super::is_receiver_key) {
+        // Absorb repeated clicks during the gap between Stop and the new Play.
+        return snapshot.playback_key.is_none() && receiver.session.as_ref().is_some_and(|s| !s.expired());
+    }
+    let Some(session) = receiver.session.as_mut() else { return true; };
+    let generation = session.generation;
+    if !next || state.playback_load_coordinator.current() != generation {
+        return true;
+    }
+    let Some(receipt) = session.request_next(snapshot) else { return true; };
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        // Neither playback admission nor the session lock is held while the
+        // controller polls. Stop, local opens and replacement URIs can win.
+        receipt.wait().await;
+        let state = app.state::<AppState>();
+        let _admission = state.playback_command_lock.lock().await;
+        let mut receiver = state.cast_receiver.state();
+        if let Some(session) = receiver.session.as_mut().filter(|s| s.generation == generation) {
+            if state.playback_load_coordinator.current() == generation {
+                session.complete_next(&Core(&app, &state), &receipt);
+            } else {
+                session.cancel_next("superseded");
+            }
+        }
+    });
+    true
 }
 
 pub(super) fn handler(app: AppHandle) -> Handler {
@@ -157,11 +192,14 @@ pub(crate) fn ready(app: AppHandle, generation: u64, key: String, seekable: bool
         let player = Core(&app, &state);
         if let Some(session) = receiver.session.as_mut().filter(|s| s.matches(generation, &key)) {
             let snapshot = player.snapshot();
-            if state.playback_load_coordinator.current() == generation
-                && snapshot.playback_key.as_deref() == Some(&key)
-                && session.ready(&player, seekable).is_err() {
+            if state.playback_load_coordinator.current() != generation
+                || snapshot.playback_key.as_deref() != Some(&key) { return; }
+            if session.ready(&player, seekable).is_err() {
                 session.finish(4, snapshot.duration);
                 let _ = player.command(Command::Stop);
+            } else {
+                let snapshot = state.playback_state.update(|s| s.receiver_navigation = session.navigation());
+                crate::commands::playback::emit_playback_snapshot(&app, &snapshot);
             }
         }
     });

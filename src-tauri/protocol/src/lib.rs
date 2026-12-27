@@ -389,6 +389,7 @@ pub struct PlaybackSnapshotDto {
     pub revision: u64,
     pub playback_session_id: Option<String>,
     pub playback_key: Option<String>,
+    pub receiver_can_next: bool,
     pub playback_playlist_id: Option<String>,
     pub title: Option<String>,
     pub duration: f64,
@@ -678,10 +679,12 @@ mod tests {
     fn serializes_playback_session_fields_in_camel_case() {
         let snapshot = PlaybackSnapshotDto {
             playback_session_id: Some("session-b".to_string()),
+            receiver_can_next: true,
             ..PlaybackSnapshotDto::default()
         };
         let snapshot_json = serde_json::to_value(snapshot).unwrap();
         assert_eq!(snapshot_json["playbackSessionId"], "session-b");
+        assert_eq!(snapshot_json["receiverCanNext"], true);
 
         let error = CoreErrorDto::StalePlaybackSession {
             message: "playback session has changed".to_string(),

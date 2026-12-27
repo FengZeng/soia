@@ -390,9 +390,11 @@ async fn handle_websocket_text(
         Ok(WebSocketClientMessage::Navigation { id, action }) => {
             let envelope = navigation_action_to_envelope(&action, id.as_deref(), legacy_client_id);
             match envelope {
-                Ok(envelope) => {
+                Ok(mut envelope) => {
                     let command_id = Some(envelope.command_id.clone());
                     let app_state: tauri::State<'_, AppState> = state.app_handle.state();
+                    // Legacy navigation carries no session. Bind it before waiting for admission.
+                    envelope.playback_session_id = app_state.playback_state.current().playback_session_id;
                     match crate::commands::navigation::execute_navigation_envelope(
                         &state.app_handle,
                         &app_state,

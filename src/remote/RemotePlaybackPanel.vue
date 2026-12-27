@@ -13,11 +13,13 @@ import {
     playbackProgressPercent,
 } from "../features/playback/playbackDerivedState";
 import { formatLanguageCodeTitle } from "../utils/trackDisplay";
+import { isReceiverKey } from "../utils/playbackDisplay";
 import { remoteConnectionState } from "./remoteCoreClient";
 import { useRemotePlaybackErrors } from "./useRemotePlaybackErrors";
 
 const state = ref<PlaybackSnapshotDto>({
-    protocolVersion: 6, revision: 0, playbackSessionId: null, playbackKey: null, playbackPlaylistId: null, title: null,
+    protocolVersion: 6, revision: 0, playbackSessionId: null, playbackKey: null, receiverCanNext: false,
+    playbackPlaylistId: null, title: null,
     duration: 0, position: 0, bufferedPosition: 0, isPlaying: false,
     isBuffering: false, downloadSpeedBps: 0, sourceLoading: false,
     sourceLoadingKey: null, sourceLoadError: null, speed: 1, volume: 100,
@@ -34,6 +36,8 @@ const pendingSeek = ref<number | null>(null);
 const sourceUrl = ref("");
 const playbackRates = [2, 1.75, 1.5, 1.25, 1, 0.75, 0.5, 0.25];
 const canControl = computed(() => remoteConnectionState.value === "connected");
+const receiving = computed(() => isReceiverKey(state.value.playbackKey ?? ""));
+const canNext = computed(() => canControl.value && (!receiving.value || state.value.receiverCanNext));
 const durationLabel = computed(() => formatTime(state.value.duration));
 const displayedPosition = computed(() => displayedPlaybackPosition(state.value, pendingSeek.value));
 const progressPercent = computed(() => playbackProgressPercent(state.value.duration, displayedPosition.value));
@@ -162,11 +166,11 @@ onBeforeUnmount(() => stopPlaybackController?.());
             <div class="time"><span>{{ formatTime(displayedPosition) }}</span><span>{{ durationLabel }}</span></div>
         </div>
         <div class="transport">
-            <button :disabled="!canControl" aria-label="Previous item" @click="command({ type: 'previous' })"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18V6h2v12H6zm3.5-6 8.5 6V6l-8.5 6z" /></svg></button>
+            <button :disabled="!canControl || receiving" aria-label="Previous item" @click="command({ type: 'previous' })"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18V6h2v12H6zm3.5-6 8.5 6V6l-8.5 6z" /></svg></button>
             <button :disabled="!canControl" aria-label="Back 5 seconds" @click="command({ type: 'seekRelative', seconds: -5 })"><svg viewBox="0 -960 960 960" aria-hidden="true"><path d="M339.5-108.5q-65.5-28.5-114-77t-77-114Q120-365 120-440h80q0 117 81.5 198.5T480-160q117 0 198.5-81.5T760-440q0-117-81.5-198.5T480-720h-6l62 62-56 58-160-160 160-160 56 58-62 62h6q75 0 140.5 28.5t114 77q48.5 48.5 77 114T840-440q0 75-28.5 140.5t-77 114q-48.5 48.5-114 77T480-80q-75 0-140.5-28.5ZM380-320v-60h120v-40H380v-140h180v60H440v40h80q17 0 28.5 11.5T560-420v60q0 17-11.5 28.5T520-320H380Z" /></svg></button>
             <button class="play" :disabled="!canControl" :aria-label="state.isPlaying ? 'Pause' : 'Play'" @click="command({ type: 'setPaused', paused: state.isPlaying })"><svg v-if="state.isPlaying" viewBox="0 0 24 24" aria-hidden="true"><path d="M14,19H18V5H14M6,19H10V5H6V19Z" /></svg><svg v-else viewBox="0 0 24 24" aria-hidden="true"><path d="M8,5.14V19.14L19,12.14L8,5.14Z" /></svg></button>
             <button :disabled="!canControl" aria-label="Forward 5 seconds" @click="command({ type: 'seekRelative', seconds: 5 })"><svg viewBox="0 -960 960 960" aria-hidden="true"><path d="M339.5-108.5q-65.5-28.5-114-77t-77-114Q120-365 120-440t28.5-140.5q28.5-65.5 77-114t114-77Q405-800 480-800h6l-62-62 56-58 160 160-160 160-56-58 62-62h-6q-117 0-198.5 81.5T200-440q0 117 81.5 198.5T480-160q117 0 198.5-81.5T760-440h80q0 75-28.5 140.5t-77 114q-48.5 48.5-114 77T480-80q-75 0-140.5-28.5ZM380-320v-60h120v-40H380v-140h180v60H440v40h80q17 0 28.5 11.5T560-420v60q0 17-11.5 28.5T520-320H380Z" /></svg></button>
-            <button :disabled="!canControl" aria-label="Next item" @click="command({ type: 'next' })"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16 6v12h2V6h-2zm-1.5 6L6 18V6l8.5 6z" /></svg></button>
+            <button :disabled="!canNext" aria-label="Next item" @click="command({ type: 'next' })"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16 6v12h2V6h-2zm-1.5 6L6 18V6l8.5 6z" /></svg></button>
         </div>
         <div class="volume">
             <button :disabled="!canControl" :aria-label="state.muted ? 'Unmute' : 'Mute'" @click="command({ type: 'setMuted', muted: !state.muted })"><svg v-if="state.muted" viewBox="0 0 24 24" aria-hidden="true"><path d="M16.5 12c0-1.77-1.02-3.29-2.5-4.03v2.21l2.45 2.45c.03-.2.05-.41.05-.63Zm2.5 0c0 .94-.2 1.82-.54 2.64l1.51 1.51A8.8 8.8 0 0 0 21 12c0-4.28-2.99-7.86-7-8.77v2.06c2.89.86 5 3.54 5 6.71ZM4.27 3 3 4.27 7.73 9H3v6h4l5 5v-6.73l4.25 4.25A8.9 8.9 0 0 1 14 18.7v2.06a10.7 10.7 0 0 0 3.69-1.81L19.73 21 21 19.73 4.27 3ZM12 4 9.91 6.09 12 8.18V4Z" /></svg><svg v-else viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9v6h4l5 5V4L7 9H3Zm13.5 3A4.5 4.5 0 0 0 14 7.97v8.05A4.5 4.5 0 0 0 16.5 12ZM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77Z" /></svg></button>

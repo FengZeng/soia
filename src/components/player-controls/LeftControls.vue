@@ -12,8 +12,8 @@ const props = defineProps<{
     passthroughActive: boolean;
     playbackDisabled?: boolean;
     playbackDisabledReason?: string;
-    navigationDisabled?: boolean;
-    navigationDisabledReason?: string;
+    receiving: boolean;
+    receiverCanNext: boolean;
     volumeDisabled?: boolean;
     volumeDisabledReason?: string;
     muteDisabled?: boolean;
@@ -29,6 +29,14 @@ const emit = defineEmits<{
     (e: "toggle-muted"): void;
 }>();
 
+const previousDisabledReason = computed(() =>
+    props.receiving ? "Previous is unavailable during DLNA reception" : undefined);
+const nextDisabledReason = computed(() => {
+    if (!props.receiving || props.receiverCanNext) return undefined;
+    if (props.isLivePlayback) return "Next is unavailable for live streams";
+    if (!Number.isFinite(props.duration) || props.duration < 1) return "Waiting for the media duration";
+    return "Next is unavailable for this DLNA stream";
+});
 const volumePercent = computed(() => Math.max(0, Math.min(100, props.volume)));
 const volumeIconPath = computed(() => {
     if (volumePercent.value <= 0) {
@@ -47,11 +55,11 @@ const onVolumeInput = (event: Event) => {
     <div class="controls-left">
         <button
             class="icon-button icon-button--player icon-button--lg"
-            :disabled="props.navigationDisabled"
-            :aria-description="props.navigationDisabledReason"
-            :data-disabled-reason="props.navigationDisabled ? props.navigationDisabledReason : undefined"
+            :disabled="!!previousDisabledReason"
+            :aria-description="previousDisabledReason"
+            :data-disabled-reason="previousDisabledReason"
             @click="emit('prev-track')"
-            :title="props.navigationDisabledReason || 'Previous'"
+            :title="previousDisabledReason || 'Previous'"
         >
             <svg viewBox="0 0 24 24" fill="currentColor">
                 <path d="M6 18V6h2v12H6zm3.5-6 8.5 6V6l-8.5 6z" />
@@ -77,11 +85,11 @@ const onVolumeInput = (event: Event) => {
         </button>
         <button
             class="icon-button icon-button--player icon-button--lg"
-            :disabled="props.navigationDisabled"
-            :aria-description="props.navigationDisabledReason"
-            :data-disabled-reason="props.navigationDisabled ? props.navigationDisabledReason : undefined"
+            :disabled="!!nextDisabledReason"
+            :aria-description="nextDisabledReason"
+            :data-disabled-reason="nextDisabledReason"
             @click="emit('next-track')"
-            :title="props.navigationDisabledReason || 'Next'"
+            :title="nextDisabledReason || (receiving ? 'Next (requires autoplay on the sending device)' : 'Next')"
         >
             <svg viewBox="0 0 24 24" fill="currentColor">
                 <path d="M16 6v12h2V6h-2zm-1.5 6L6 18V6l8.5 6z" />

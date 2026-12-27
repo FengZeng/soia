@@ -101,6 +101,14 @@ async fn admit_navigation<T>(
     begin()
 }
 
+// Local and outbound navigation can advance a queued playlist target. Inbound
+// navigation belongs to a single Play, including retries after reconnection.
+fn navigation_session_matches(requested: Option<&str>, current: Option<&str>) -> bool {
+    let receiving = requested.is_some_and(crate::cast_receiver::is_receiver_key)
+        || current.is_some_and(crate::cast_receiver::is_receiver_key);
+    !receiving || requested == current
+}
+
 /// Only target selection is serialized. Extractor/network preparation does not block Stop.
 pub(crate) async fn execute_navigation_envelope(
     app: &tauri::AppHandle,
@@ -153,10 +161,20 @@ async fn execute_navigation_once(
             (generation, Ok(Some(plan)), casting)
         }
         PlaybackCommandDto::Previous | PlaybackCommandDto::Next => {
+            let next = matches!(&envelope.command, PlaybackCommandDto::Next);
             let admitted = admit_navigation(&state.playback_command_lock, || {
                 let trigger = trigger.filter(|trigger| trigger.is_current(state))?;
+                let snapshot = state.playback_state.current();
+                if !navigation_session_matches(
+                    envelope.playback_session_id.as_deref(), snapshot.playback_session_id.as_deref(),
+                ) {
+                    return None;
+                }
                 let output = PlaybackService::current_output_target(state);
                 let casting = matches!(output, PlaybackOutputTarget::Cast { .. });
+                if !casting && crate::cast_receiver::navigate(app, state, next, &snapshot) {
+                    return None;
+                }
                 let (generation, epoch) = state.playback_load_coordinator
                     .begin_navigation_if_not_cancelled(cancellation_revision, casting)?;
                 let key = state.playback_load_coordinator.navigation_target(epoch).flatten()
@@ -168,7 +186,7 @@ async fn execute_navigation_once(
             let Some((generation, epoch, trigger, output)) = admitted else {
                 return cache_superseded_navigation(state, envelope);
             };
-            let direction = if matches!(&envelope.command, PlaybackCommandDto::Next) { 1 } else { -1 };
+            let direction = if next { 1 } else { -1 };
             let casting = matches!(output, PlaybackOutputTarget::Cast { .. });
             (generation, resolve_direction_plan(
                 app, state, direction, generation, epoch, trigger, &output,
@@ -584,6 +602,19 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::Poll;
     use tokio::sync::oneshot;
+
+    #[test]
+    fn cast_receiver_navigation_cannot_cross_playback_sessions() {
+        use super::navigation_session_matches as accepts;
+        let receiver = Some("soia-receiver://first");
+        assert!(accepts(receiver, receiver));
+        for other in [None, Some("local"), Some("outbound"), Some("soia-receiver://second")] {
+            assert!(!accepts(receiver, other));
+            assert!(!accepts(other, receiver));
+        }
+        assert!(accepts(Some("local-a"), Some("local-b")));
+        assert!(accepts(None, Some("outbound")));
+    }
 
     struct DeferredReceiver {
         load_started: Mutex<Option<oneshot::Sender<()>>>,

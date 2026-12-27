@@ -18,6 +18,7 @@ type PlayerState = {
     title: string;
   };
   playback: {
+    receiverCanNext: boolean;
     isPlaying: boolean;
     isBuffering: boolean;
     downloadSpeedBps: number;
@@ -75,6 +76,7 @@ export const usePlaybackController = (coreClient: CoreClient): PlayerApi => {
       title: "",
     },
     playback: {
+      receiverCanNext: false,
       isPlaying: false,
       isBuffering: false,
       downloadSpeedBps: 0,

@@ -146,6 +146,7 @@ export const useAppEventBindings = ({
     ];
 
     const applyPlaybackSnapshot = (snapshot: PlaybackSnapshotDto) => {
+        player.state.playback.receiverCanNext = snapshot.receiverCanNext;
         player.state.playback.currentTime = snapshot.position;
         player.state.playback.duration = snapshot.duration;
         player.state.playback.bufferedTime =
