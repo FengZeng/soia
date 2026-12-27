@@ -10,6 +10,44 @@ use std::sync::Arc;
 use std::thread::{Builder, JoinHandle};
 use std::time::{Duration, Instant};
 
+#[derive(Default)]
+pub(super) struct YoutubeBufferLog {
+    next_sample: Option<Instant>,
+    video_secs: Option<f64>,
+    audio_secs: Option<f64>,
+    buffering: bool,
+}
+
+impl YoutubeBufferLog {
+    pub(super) fn enabled() -> bool {
+        log::log_enabled!(log::Level::Trace)
+    }
+
+    pub(super) fn update(&mut self, state: &serde_json::Value) {
+        let duration = |kind| {
+            state.get("ts-per-stream")?.as_array()?.iter()
+                .find(|entry| entry.get("type").and_then(|v| v.as_str()) == Some(kind))?
+                .get("cache-duration")?.as_f64().filter(|v| v.is_finite() && *v >= 0.0)
+        };
+        self.video_secs = duration("video");
+        self.audio_secs = duration("audio");
+    }
+
+    pub(super) fn sample(&mut self, now: Instant, generation: u64, position: f64, buffering: bool,
+        entries: &crate::media_gateway::PlaybackEntries,
+    ) {
+        if self.buffering == buffering && self.next_sample.is_some_and(|deadline| now < deadline) {
+            return;
+        }
+        self.next_sample = Some(now + Duration::from_secs(2));
+        self.buffering = buffering;
+        let (video, audio) = entries.youtube_kbps();
+        let metric = |value: Option<f64>| value.map_or_else(|| "-".into(), |n| format!("{n:.2}"));
+        log::trace!("YouTube buffer generation={generation} pos_s={position:.3} buffering={buffering} video_s={} audio_s={} video_kbps={} audio_kbps={}",
+            metric(self.video_secs), metric(self.audio_secs), metric(video), metric(audio));
+    }
+}
+
 // START_FILE begins a separate sample for each redirect or retry. Keep the
 // original start through PLAYBACK_RESTART so a later failure still has a time.
 #[derive(Default)]
@@ -264,6 +302,26 @@ unsafe fn read_logs(ctx: *mut c_void, stop: &AtomicBool, emit: impl Fn(&str, &st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn youtube_samples_distinguish_empty_cache_from_unknown_and_log_stall_transitions() {
+        let mut buffer = YoutubeBufferLog::default();
+        buffer.update(&serde_json::json!({"ts-per-stream": [
+            {"type":"audio","cache-duration":0}, {"type":"video","cache-duration":12.5}
+        ]}));
+        assert_eq!((buffer.video_secs, buffer.audio_secs), (Some(12.5), Some(0.0)));
+        buffer.update(&serde_json::json!({"ts-per-stream": [{"type":"audio","cache-duration":-1}]}));
+        assert_eq!((buffer.video_secs, buffer.audio_secs), (None, None));
+        let now = Instant::now();
+        let entries = crate::media_gateway::PlaybackEntries::default();
+        buffer.sample(now, 1, 2.0, false, &entries);
+        let next = buffer.next_sample;
+        let later = now + Duration::from_millis(500);
+        buffer.sample(later, 1, 2.5, false, &entries);
+        assert_eq!(buffer.next_sample, next);
+        buffer.sample(later, 1, 2.5, true, &entries);
+        assert_eq!(buffer.next_sample, Some(later + Duration::from_secs(2)));
+    }
 
     #[test]
     fn video_eof_keeps_the_first_debug_line_and_counts_repeats_at_the_same_level() {

@@ -1,4 +1,5 @@
 mod hls;
+mod youtube;
 
 use self::hls::{playlist_base, rewrite_playlist_for_endpoint};
 use super::MediaSourceBackend;
@@ -29,6 +30,7 @@ pub(in crate::media_gateway) struct HttpMediaSourceBackend {
     upstream: HttpUpstream,
     pub(in crate::media_gateway) available_at: Option<i64>,
     audio: Option<AudioChoices>,
+    youtube: Option<youtube::Track>,
     download_speed_meter: DownloadSpeedMeterHandle,
     cast_endpoint: Option<CastMediaEndpoint>,
     loopback_playlist: OnceLock<hls::LoopbackPlaylist>,
@@ -55,6 +57,7 @@ impl HttpMediaSourceBackend {
             available_at: options.available_at,
             upstream: HttpUpstream::new(url, options),
             audio: None,
+            youtube: None,
             download_speed_meter: new_download_speed_meter(),
             cast_endpoint: None,
             loopback_playlist: OnceLock::new(),
@@ -68,6 +71,16 @@ impl HttpMediaSourceBackend {
                 fallbacks: tracks.iter().map(|track| self.upstream.audio_fallback(track)).collect(),
                 selected: Default::default(),
             });
+        }
+        self
+    }
+
+    pub(in crate::media_gateway) fn with_youtube_vod(mut self) -> Self {
+        if self.audio.is_none() && self.cast_endpoint.is_none() {
+            self.youtube = youtube::Track::from_url(&self.upstream.url);
+            if self.youtube.is_none() {
+                debug!("YouTube VOD using standard relay: no eligible GoogleVideo track");
+            }
         }
         self
     }
@@ -91,8 +104,9 @@ impl HttpMediaSourceBackend {
     async fn fetch(
         &self,
         app_handle: Option<&AppHandle>,
+        method: &str,
         range: Option<&str>,
-    ) -> Result<(&HttpUpstream, Client, Response), String> {
+    ) -> Result<(&HttpUpstream, Client, Response, Option<youtube::Plan<'_>>), String> {
         let mut upstream = &self.upstream;
         let mut available_at = self.available_at;
         let mut index = 0;
@@ -112,6 +126,12 @@ impl HttpMediaSourceBackend {
         }
         wait_until_source_available(upstream.url.as_str(), available_at).await;
         let client = build_client(app_handle, upstream.tls_certificate.as_deref(), upstream.public_only)?;
+        if let Some(plan) = self.youtube.as_ref().and_then(|track| track.plan(method, range)) {
+            let (response, plan) = plan.open(&client, upstream, range).await?;
+            upstream.observe_final_status(&response);
+            return Ok((upstream, client, response, plan));
+        }
+
         let mut response = Self::fetch_track(&client, upstream, range, index).await?;
         if let Some((mut selected, fallbacks)) = selection {
             if starts_at_zero(range) {
@@ -135,7 +155,7 @@ impl HttpMediaSourceBackend {
             }
         }
         upstream.observe_final_status(&response);
-        Ok((upstream, client, response))
+        Ok((upstream, client, response, None))
     }
 
     pub(in crate::media_gateway) fn for_cast(
@@ -161,6 +181,10 @@ impl MediaSourceBackend for HttpMediaSourceBackend {
 
     fn download_speed_meter(&self) -> &DownloadSpeedMeterHandle {
         &self.download_speed_meter
+    }
+
+    fn youtube_track(&self) -> Option<&'static str> {
+        self.youtube.as_ref().map(|track| track.kind)
     }
 
     fn playlist_children(&self) -> Vec<String> {
@@ -193,7 +217,7 @@ async fn handle_http_stream_source(
     let download_speed_recorder = DownloadSpeedRecorder::new(backend.download_speed_meter.clone());
     debug!("fetch {}", safe_origin(remote_url));
 
-    let (upstream, client, mut response) = match backend.fetch(app_handle, range).await {
+    let (upstream, client, mut response, youtube) = match backend.fetch(app_handle, method, range).await {
         Ok(upstream) => upstream,
         Err(error) => {
             warn!(
@@ -254,6 +278,10 @@ async fn handle_http_stream_source(
         )
         .await?;
         return stream.write_all(&body).await.map_err(|error| error.to_string());
+    }
+
+    if let Some(plan) = youtube {
+        return plan.stream(stream, &client, upstream, response, &download_speed_recorder).await;
     }
 
     let mut prefix = Vec::new();

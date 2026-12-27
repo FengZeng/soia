@@ -4,7 +4,7 @@ use super::ffi::{
     mpv_node, mpv_observe_property, mpv_wait_event, MpvEventEndFile, MpvEventProperty, MpvEventStartFile,
 };
 use super::hdr_output::HdrOutputController;
-use super::logging::{failure_line, FileTiming};
+use super::logging::{failure_line, FileTiming, YoutubeBufferLog};
 use super::series_match::SeriesMatcher;
 use super::ytdlp::StreamRecovery;
 use crate::commands::playback::{try_playback_fallback, PlaybackFailure};
@@ -986,6 +986,7 @@ pub(super) fn mpv_event_loop(
     let mut local_hls_live = None;
     let mut receiver_live = None;
     let mut stream_recovery = StreamRecovery::Inactive;
+    let mut youtube_buffer = YoutubeBufferLog::default();
     let mut denied_at_end = None;
     let mut youtube_seek = None;
     let mut loaded_playback: Option<(u64, String)> = None;
@@ -1177,6 +1178,13 @@ pub(super) fn mpv_event_loop(
                 if !stream_recovery.waiting() { denied_at_end = None; }
             }
 
+            let trace_youtube = matches!(stream_recovery, StreamRecovery::Watching(_)) && YoutubeBufferLog::enabled();
+            if trace_youtube && !last_is_paused && !eof_reached.load(Ordering::Relaxed) {
+                if let Some((generation, _)) = &loaded_playback {
+                    youtube_buffer.sample(event_at, *generation, last_time_pos, last_is_buffering, &playback_entries);
+                }
+            }
+
             if seek_speed_refresh_active {
                 let now = Instant::now();
                 if next_seek_speed_refresh_at.is_some_and(|refresh_at| now >= refresh_at) {
@@ -1259,6 +1267,7 @@ pub(super) fn mpv_event_loop(
                     receiver_live = pending_load.as_mut().and_then(|load| load.receiver_live.take());
                     stream_recovery = pending_load.as_mut().and_then(|load| load.youtube_attempt.take())
                         .map_or(StreamRecovery::Inactive, StreamRecovery::Watching);
+                    youtube_buffer = YoutubeBufferLog::default();
                     starting_playback = pending_load.map(|load| (load.generation, load.key));
                     if starting_playback.is_some() {
                         redirected_playback = None;
@@ -1438,6 +1447,7 @@ pub(super) fn mpv_event_loop(
                 }
                 mpv_event_id::MPV_EVENT_SEEK => {
                     playback_entries.seek();
+                    youtube_buffer = YoutubeBufferLog::default();
                     // Pair this restart with the request visible at SEEK. An
                     // unrelated or delayed restart must not clear a newer seek.
                     youtube_seek = loaded_playback.as_ref().and_then(|(generation, _)| {
@@ -1781,6 +1791,9 @@ pub(super) fn mpv_event_loop(
                                 {
                                     let node = value_ptr as *mut mpv_node;
                                     let json_cache_state = parse_node(node);
+                                    if trace_youtube {
+                                        youtube_buffer.update(&json_cache_state);
+                                    }
                                     last_seekable_ranges = parse_seekable_ranges(&json_cache_state);
                                     last_download_speed_bps =
                                         crate::media_gateway::download_speed_bps();

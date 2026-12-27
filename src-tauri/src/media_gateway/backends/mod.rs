@@ -28,6 +28,8 @@ pub(crate) trait MediaSourceBackend: Send + Sync {
 
     fn download_speed_meter(&self) -> &DownloadSpeedMeterHandle;
 
+    fn youtube_track(&self) -> Option<&'static str> { None }
+
     /// Loopback URLs published in the most recent successful playlist response.
     fn playlist_children(&self) -> Vec<String> { Vec::new() }
 

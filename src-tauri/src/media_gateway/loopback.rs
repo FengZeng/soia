@@ -13,8 +13,10 @@ use url::Url;
 
 pub(crate) fn create_loopback_media_urls(
     streams: &[crate::ytdlp::ResolvedStream],
-    public_only: bool,
+    retry: Option<&crate::ytdlp::resolver::Retry>,
 ) -> Option<Vec<String>> {
+    let public_only = retry.is_some_and(|retry| retry.is_remote());
+    let youtube_vod = retry.and_then(|retry| retry.youtube_attempt()).is_some();
     let mut tracks: Vec<Arc<dyn MediaSourceBackend>> = Vec::with_capacity(streams.len());
     for stream in streams {
         let options = HttpSourceOptions {
@@ -23,6 +25,7 @@ pub(crate) fn create_loopback_media_urls(
         };
         let backend = HttpMediaSourceBackend::new(parse_http_url(&stream.url)?, options)
             .with_audio_fallbacks(&stream.audio_fallbacks);
+        let backend = if youtube_vod { backend.with_youtube_vod() } else { backend };
         tracks.push(Arc::new(backend));
     }
     let base = LOOPBACK_MEDIA_BASE_URL.get()?;

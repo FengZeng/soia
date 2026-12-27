@@ -77,6 +77,24 @@ pub(crate) enum PlaybackEntryEnd {
 }
 
 impl PlaybackEntries {
+    // In the same order as mpv's video/audio diagnostics. An absent track
+    // is different from a track with no recent bytes (e.g. during a stall).
+    pub(crate) fn youtube_kbps(&self) -> (Option<f64>, Option<f64>) {
+        let mut rates = (None, None);
+        let Some(entry_id) = self.current else { return rates; };
+        let Ok(sources) = ACTIVE_MEDIA_SOURCES.lock() else { return rates; };
+        let Some(current) = sources.as_ref().filter(|s| s.entry_id == entry_id) else { return rates; };
+        for backend in &current.active {
+            let rate = match backend.youtube_track() {
+                Some("video") => &mut rates.0,
+                Some("audio") => &mut rates.1,
+                _ => continue,
+            };
+            *rate = backend.download_speed_meter().lock().ok().map(|meter| meter.speed_bps() * 0.008);
+        }
+        rates
+    }
+
     pub(crate) fn hls_live_status(&self) -> Option<bool> {
         let entry_id = self.current?;
         let sources = ACTIVE_MEDIA_SOURCES.lock().ok()?;
