@@ -176,8 +176,14 @@ export const usePlaybackFlow = ({
     let completedLoadGeneration: number | null = null;
     let receiverAcceptedGeneration: number | null = null;
     let latestSourceLoadState: SourceLoadState | null = null;
-    let currentPreparedGeneration: number | null = null;
-    let currentPreparedKey: string | null = null;
+    const preparedLoad = ref<PlaybackLoadPreparedPayload>();
+    const seekPreview = computed(() => {
+        const load = preparedLoad.value;
+        if (!load?.seekPreview || load.playbackKey !== player.state.media.url || player.state.media.isLivePlayback) {
+            return undefined;
+        }
+        return { generation: load.generation, ...load.seekPreview };
+    });
     const cancelledSourceKeys = new Set<string>();
     let highestPlaybackGeneration = -1;
     let cancelledGeneration = -1;
@@ -388,8 +394,7 @@ export const usePlaybackFlow = ({
         currentLoadKey = null;
         minimumSourceRevision = null;
         completedLoadGeneration = null;
-        currentPreparedGeneration = null;
-        currentPreparedKey = null;
+        preparedLoad.value = undefined;
         cancelledSourceKeys.clear();
         failedLoadRetry = null;
         clearLoadError();
@@ -405,7 +410,7 @@ export const usePlaybackFlow = ({
     };
 
     const rememberCancelledSources = (key: string | null, generation: number | null) => {
-        for (const source of [key, currentLoadKey, currentPreparedKey, loadingUrl.value, player.state.media.url, ...(pendingLoadRequest?.sourceKeys ?? [])]) {
+        for (const source of [key, currentLoadKey, preparedLoad.value?.playbackKey, loadingUrl.value, player.state.media.url, ...(pendingLoadRequest?.sourceKeys ?? [])]) {
             if (source) cancelledSourceKeys.add(source);
         }
         if (generation !== null) {
@@ -433,8 +438,7 @@ export const usePlaybackFlow = ({
         currentLoadKey = null;
         minimumSourceRevision = null;
         completedLoadGeneration = null;
-        currentPreparedGeneration = null;
-        currentPreparedKey = null;
+        preparedLoad.value = undefined;
         failedLoadRetry = null;
         finishLoading();
         clearLoadError();
@@ -475,7 +479,7 @@ export const usePlaybackFlow = ({
         if (!applySourceLoadState(state, player.state.media.url)) return;
         if (pendingLoadRequest) {
             failedLoadRetry = pendingLoadRequest.hasPreparedLoad ? null : pendingLoadRequest.retry;
-        } else if (currentPreparedGeneration !== null) {
+        } else if (preparedLoad.value) {
             failedLoadRetry = null;
         }
         // A command result may arrive after mpv has already failed to open it.
@@ -530,8 +534,7 @@ export const usePlaybackFlow = ({
                 failedLoadRetry = null;
             }
             currentLoadGeneration = generation;
-            currentPreparedGeneration = null;
-            currentPreparedKey = null;
+            preparedLoad.value = undefined;
             completedLoadGeneration = null;
             minimumSourceRevision = null;
             pendingResume.value = null;
@@ -552,7 +555,7 @@ export const usePlaybackFlow = ({
                 if (part) pendingLoadRequest.retry = () => playSource(playbackKey, preferredTitleByUrl.get(part));
             }
         }
-        if (currentPreparedGeneration !== generation) {
+        if (preparedLoad.value?.generation !== generation) {
             setEventSource(playbackKey, !!isLocalRequest);
             if (isLoading.value) loadingUrl.value = playbackKey;
         }
@@ -561,7 +564,8 @@ export const usePlaybackFlow = ({
         }
     };
 
-    const onPlaybackLoadPrepared = ({ playbackKey, resumePosition, requestId, generation, continuationOf, castAccepted }: PlaybackLoadPreparedPayload) => {
+    const onPlaybackLoadPrepared = (load: PlaybackLoadPreparedPayload) => {
+        const { playbackKey, resumePosition, requestId, generation, continuationOf, castAccepted } = load;
         if (isRetiredLoadGeneration(generation) || isUnrelatedContinuation(generation, continuationOf)) return;
         const isLocalRequest = requestId?.startsWith(`${playlistSourceClientId}-`);
         if (isLocalRequest) {
@@ -592,8 +596,7 @@ export const usePlaybackFlow = ({
         highestPlaybackGeneration = Math.max(highestPlaybackGeneration, generation);
         currentLoadGeneration = generation;
         currentLoadKey = playbackKey;
-        currentPreparedGeneration = generation;
-        currentPreparedKey = playbackKey;
+        preparedLoad.value = load;
         setEventSource(playbackKey, !!isLocalRequest);
         loadingUrl.value = playbackKey;
         pendingResume.value = { url: playbackKey, position: resumePosition, ...(castAccepted && { castAccepted }) };
@@ -607,8 +610,8 @@ export const usePlaybackFlow = ({
 
     const acceptPlaybackEvent = (identity: PlaybackEventIdentity | null | undefined) => {
         if (
-            identity == null || identity.generation !== currentPreparedGeneration ||
-            identity.playbackKey !== currentPreparedKey
+            identity == null || !preparedLoad.value || identity.generation !== preparedLoad.value.generation ||
+            identity.playbackKey !== preparedLoad.value.playbackKey
         ) return false;
         completedLoadGeneration = identity.generation;
         if (identity.receiverLive !== undefined && isReceiverKey(identity.playbackKey)) {
@@ -859,8 +862,7 @@ export const usePlaybackFlow = ({
         currentLoadKey = null;
         minimumSourceRevision = null;
         completedLoadGeneration = null;
-        currentPreparedGeneration = null;
-        currentPreparedKey = null;
+        preparedLoad.value = undefined;
         failedLoadRetry = null;
         clearLoadError();
         player.state.media.url = value;
@@ -902,8 +904,7 @@ export const usePlaybackFlow = ({
         currentLoadKey = null;
         minimumSourceRevision = null;
         completedLoadGeneration = null;
-        currentPreparedGeneration = null;
-        currentPreparedKey = null;
+        preparedLoad.value = undefined;
         failedLoadRetry = null;
         clearLoadError();
         finishLoading();
@@ -972,6 +973,7 @@ export const usePlaybackFlow = ({
         loadingUrl,
         pendingResume,
         castMirrorPending,
+        seekPreview,
         canSeek,
         historyLiveStatus,
         hideHistory,

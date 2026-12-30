@@ -11,8 +11,11 @@ test("seek bar previews the hovered time by default and respects an explicit opt
   const seekBar = (load(script.content, { vue }) as { default: vue.Component }).default;
   const options = vue.reactive<{ showHoverTooltip?: boolean; disabled?: boolean }>({});
   const root = element("root");
+  let preview: number | null = null;
   const app = createRenderer(element("body")).createApp(() => vue.h(seekBar, {
     ...options, duration: 120, progressPercent: 10, bufferedPercent: 20, formatTime: String,
+  }, {
+    preview: ({ ratio }: { ratio: number | null }) => { preview = ratio; },
   }));
   app.mount(root);
   t.after(() => app.unmount());
@@ -26,17 +29,32 @@ test("seek bar previews the hovered time by default and respects an explicit opt
 
   await hover(100);
   assert.equal(tooltip()?.text, "30");
+  assert.equal(preview, 0.25);
   await hover(200);
   assert.equal(tooltip()?.text, "90");
+  assert.equal(preview, 0.75);
   (area.props.onMouseleave as () => void)();
   await vue.nextTick();
   assert.equal(tooltip(), undefined);
+  assert.equal(preview, null);
 
   options.disabled = true;
   await hover(100);
   assert.equal(tooltip(), undefined);
+  assert.equal(preview, null);
   options.disabled = false;
   options.showHoverTooltip = false;
   await hover(100);
   assert.equal(tooltip(), undefined);
+  assert.equal(preview, null);
+
+  options.showHoverTooltip = true;
+  Object.assign(area, { setPointerCapture() {} });
+  await vue.nextTick();
+  (area.props.onPointerdown as (event: unknown) => void)({
+    button: 0, pointerId: 1, clientX: 260, preventDefault() {},
+  });
+  await vue.nextTick();
+  assert.equal(preview, 1);
+  assert.equal(tooltip()?.text, "120");
 });

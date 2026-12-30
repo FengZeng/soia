@@ -1,16 +1,19 @@
 <script setup lang="ts">
 import { nextTick, onMounted, onUnmounted, ref } from "vue";
 import type { MediaTrack } from "../types/media";
+import type { SeekPreviewSource } from "../types/events";
 import type { SubtitleTarget } from "../composables/useSubtitleState";
 import { useCasting } from "../composables/useCasting";
 import { tauriCastingClient } from "../core-client/tauriCastingClient";
 import { isReceiverKey } from "../utils/playbackDisplay";
 import SeekBar from "./player-controls/SeekBar.vue";
+import SeekPreview from "./player-controls/SeekPreview.vue";
 import LeftControls from "./player-controls/LeftControls.vue";
 import RightControls from "./player-controls/RightControls.vue";
 
 const props = defineProps<{
     playbackKey: string;
+    seekPreview?: SeekPreviewSource;
     receiverCanNext: boolean;
     isPlaying: boolean;
     currentTime: number;
@@ -270,7 +273,16 @@ onUnmounted(() => {
                 :disabled="seekDisabled()"
                 :disabled-reason="seekDisabledReason()"
                 @seek="emit('seek', $event)"
-            />
+            >
+                <template #preview="{ ratio }">
+                    <SeekPreview
+                        v-if="seekPreview && !isCasting()"
+                        :key="seekPreview.generation"
+                        :source="seekPreview"
+                        :ratio="isHidden ? null : ratio"
+                    />
+                </template>
+            </SeekBar>
             <div ref="controlsViewportRef" class="controls-main-viewport">
                 <div
                     ref="controlsMainRef"

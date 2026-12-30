@@ -1,4 +1,5 @@
 use crate::protocol::{MediaTrackDto, PlaybackSnapshotDto, PROTOCOL_VERSION};
+use crate::ytdlp::storyboard::{PreviewLayout, PreviewTier, Storyboard};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
@@ -31,15 +32,36 @@ pub(crate) struct YoutubeControls {
 }
 
 #[derive(Clone)]
+struct PreviewSession {
+    board: Arc<Storyboard>,
+    // Dropping the session closes the channel. Readers hold just one URL
+    // and a receiver, so a pending download cannot keep the board alive.
+    lifetime: watch::Sender<()>,
+}
+
+#[derive(Clone)]
 pub(crate) struct YoutubePlayback {
     controls: YoutubeControls,
-    attempt: Arc<crate::ytdlp::resolver::Attempt>,
+    pub(crate) attempt: Arc<crate::ytdlp::resolver::Attempt>,
+    preview: Option<PreviewSession>,
     refreshing: bool,
 }
 
 impl YoutubePlayback {
     pub(crate) fn new(attempt: Arc<crate::ytdlp::resolver::Attempt>, auto_play: bool) -> Self {
-        Self { controls: YoutubeControls { auto_play, seek_target: None }, attempt, refreshing: false }
+        Self { controls: YoutubeControls { auto_play, seek_target: None }, attempt, preview: None, refreshing: false }
+    }
+
+    pub(crate) fn from_retry(retry: &mut crate::ytdlp::resolver::Retry, auto_play: bool) -> Option<Self> {
+        let mut playback = Self::new(retry.youtube_attempt()?, auto_play);
+        playback.preview = retry.storyboard.take().map(|board| PreviewSession {
+            board, lifetime: watch::channel(()).0,
+        });
+        Some(playback)
+    }
+
+    pub(crate) fn preview_layout(&self) -> Option<PreviewLayout> {
+        self.preview.as_ref().map(|preview| preview.board.layout())
     }
 
     fn denied(&self) -> bool {
@@ -227,6 +249,23 @@ impl PlaybackStatePublisher {
         let state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if state.1.mpv_generation != generation { return None; }
         Some(state.1.youtube.as_ref()?.controls)
+    }
+
+    pub(crate) fn preview_sheet(
+        &self, generation: u64, tier: PreviewTier, index: usize,
+    ) -> Option<(url::Url, watch::Receiver<()>)> {
+        let state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.1.mpv_generation != generation { return None; }
+        let preview = state.1.youtube.as_ref()?.preview.as_ref()?;
+        Some((preview.board.sheet(tier, index)?, preview.lifetime.subscribe()))
+    }
+
+    // Internal stops can leave the controls in use by a pending stream retry.
+    pub(crate) fn clear_seek_preview(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(playback) = &mut state.1.youtube {
+            playback.preview = None;
+        }
     }
 
     pub(crate) fn observe_local_pause(&self, paused: bool) {

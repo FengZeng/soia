@@ -309,9 +309,7 @@ async fn resolve_direction_plan(
         if !is_end_of_file && matches!(&output, PlaybackOutputTarget::LocalMpv) {
             let stopped = state.playback_load_coordinator.execute_if_current(generation, || {
                 crate::commands::playback::publish_source_load_started(app, state, generation, &key, None);
-                let mpv = state.mpv_player.lock().map_err(|error| error.to_string())?;
-                crate::mpv_command_checked(&mpv, &["stop"])?;
-                Ok::<(), String>(())
+                crate::commands::playback::stop_local_for_replacement(state)
             });
             if let Some(Err(message)) = stopped { return Err(CoreErrorDto::NavigationFailed { message }); }
         }

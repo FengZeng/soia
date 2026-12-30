@@ -765,6 +765,7 @@ useAppStartupBindings({
 
         <PlayerControls
             :playback-key="player.state.media.url"
+            :seek-preview="playbackFlow.seekPreview.value"
             :receiver-can-next="player.state.playback.receiverCanNext"
             :is-playing="player.state.playback.isPlaying"
             :current-time="player.state.playback.currentTime"

@@ -1362,6 +1362,24 @@ test("a local source failure retains identity for Stop to retire late playback n
   } finally { f.dispose(); }
 });
 
+test("seek previews follow prepared generations, including same-URL reload and cancellation", () => {
+  const f = fixture();
+  try {
+    const seekPreview = { width: 160, height: 90, rows: 5, columns: 5, frameCount: 41 };
+    const first = { generation: 1, playbackKey: sourceB, resumePosition: 0, seekPreview };
+    f.flow.onPlaybackLoadPrepared(first);
+    assert.deepEqual(f.flow.seekPreview.value, { generation: 1, ...seekPreview });
+    const next = { generation: 2, playbackKey: sourceB, requestId: null };
+    f.flow.onPlaybackLoadStarted({ ...next, revision: 2 });
+    f.flow.onPlaybackLoadPrepared(first);
+    assert.equal(f.flow.seekPreview.value, undefined);
+    f.flow.onPlaybackLoadPrepared({ ...next, resumePosition: 0, seekPreview });
+    assert.equal(f.flow.seekPreview.value?.generation, 2);
+    f.flow.onPlaybackLoadCancelled(next);
+    assert.equal(f.flow.seekPreview.value, undefined);
+  } finally { f.dispose(); }
+});
+
 test("an older external prepared event cannot overwrite a newer same-URL identity", async () => {
   const f = fixture();
   try {

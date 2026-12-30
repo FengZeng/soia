@@ -16,6 +16,7 @@ mod local_file_delivery;
 mod loopback;
 mod metrics;
 mod playback;
+mod preview;
 mod range;
 mod registry;
 mod router;
@@ -42,6 +43,7 @@ pub(crate) use loopback::{
 };
 pub(crate) use metrics::{new_download_speed_meter, DownloadSpeedMeter, DownloadSpeedMeterHandle};
 pub(crate) use playback::*;
+pub(crate) use preview::fetch_preview_sheet;
 pub(crate) use range::{is_identity_content_encoding, parse_content_range, set_parallel_range_enabled, strong_etag};
 
 pub(crate) type ProxyHeaders = Vec<(String, String)>;

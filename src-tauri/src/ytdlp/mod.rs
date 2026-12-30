@@ -13,8 +13,9 @@ mod bilibili_audio;
 pub(crate) mod downloads;
 mod error;
 mod executable;
-mod settings;
 pub(crate) mod resolver;
+mod settings;
+pub(crate) mod storyboard;
 mod youtube;
 
 pub(crate) use error::format_failure_message;
@@ -437,7 +438,7 @@ fn local_playback_media(
     }
     let is_live_playback = is_live_media(value);
     Ok(ResolvedMedia {
-        retry: resolver::Retry::local_youtube(raw_url, &mut streams, prefs, is_live_playback, retried),
+        retry: resolver::Retry::local_youtube(raw_url, &mut streams, prefs, is_live_playback, retried, value),
         streams,
         title: extract_media_title(value),
         is_live_playback,

@@ -5,7 +5,23 @@ export type PlaybackEventIdentity = {
   receiverLive?: boolean;
 };
 
+export type SeekPreviewGrid = {
+  width: number;
+  height: number;
+  columns: number;
+  rows: number;
+  frameCount: number;
+};
+
+type SeekPreviewLayout = SeekPreviewGrid & {
+  medium?: SeekPreviewGrid;
+  overview?: SeekPreviewGrid;
+};
+
+export type SeekPreviewSource = SeekPreviewLayout & { generation: number };
+
 export type PlaybackLoadPreparedPayload = PlaybackEventIdentity & {
+  seekPreview?: SeekPreviewLayout;
   resumePosition: number;
   castAccepted?: boolean;
   requestId?: string | null;

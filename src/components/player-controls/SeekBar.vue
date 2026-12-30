@@ -25,8 +25,12 @@ const activePointerId = ref<number | null>(null);
 const dragPercent = ref<number | null>(null);
 
 const showHoverTime = ref(false);
-const hoverTime = ref(0);
-const hoverPercent = ref(0);
+const hoverRatio = ref(0);
+const hoverTime = computed(() => hoverRatio.value * props.duration);
+const hoverPercent = computed(() => hoverRatio.value * 100);
+const tooltipVisible = computed(() =>
+    showHoverTime.value && props.showHoverTooltip && !props.disabled && props.duration > 0,
+);
 
 const clampRatio = (value: number) => Math.min(1, Math.max(0, value));
 
@@ -43,9 +47,7 @@ const updateHoverByClientX = (clientX: number) => {
         showHoverTime.value = false;
         return;
     }
-    const ratio = getRatioFromClientX(clientX);
-    hoverPercent.value = ratio * 100;
-    hoverTime.value = ratio * props.duration;
+    hoverRatio.value = getRatioFromClientX(clientX);
     if (isDragging.value) {
         dragPercent.value = hoverPercent.value;
     }
@@ -171,13 +173,15 @@ onUnmounted(() => {
         :data-disabled-reason="props.disabled ? props.disabledReason : undefined"
         :title="props.disabledReason"
         @pointerdown.prevent="onPointerDown"
+        @mouseenter="onMouseMove"
         @mousemove="onMouseMove"
         @mouseleave="onMouseLeave"
     >
+        <slot name="preview" :ratio="tooltipVisible ? hoverRatio : null" />
         <div
-            v-if="showHoverTime && props.showHoverTooltip && !props.disabled"
+            v-if="tooltipVisible"
             class="time-tooltip"
-            :style="{ left: hoverPercent + '%' }"
+            :style="{ '--hover-position': hoverPercent + '%' }"
         >
             {{ formatTime(hoverTime) }}
         </div>
@@ -210,6 +214,13 @@ onUnmounted(() => {
     cursor: pointer;
     position: relative;
     touch-action: none;
+}
+
+/* The extra hit area belongs to the seek bar without moving its visible track. */
+.progress-area:not(.always-show-scrubber):not(.is-disabled)::before {
+    content: "";
+    position: absolute;
+    inset: -16px 0 100%;
 }
 
 .progress-area.is-disabled {
@@ -315,6 +326,7 @@ onUnmounted(() => {
 .time-tooltip {
     position: absolute;
     bottom: 12px;
+    left: clamp(4ch, var(--hover-position), 100% - 4ch);
     transform: translateX(-50%);
     background: rgba(28, 28, 28, 0.85);
     color: #fff;
