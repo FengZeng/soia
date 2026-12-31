@@ -13,7 +13,8 @@ export type SeekPreviewGrid = {
   frameCount: number;
 };
 
-type SeekPreviewLayout = SeekPreviewGrid & {
+export type SeekPreviewLayout = SeekPreviewGrid & {
+  timestamps?: number[];
   medium?: SeekPreviewGrid;
   overview?: SeekPreviewGrid;
 };
@@ -22,6 +23,7 @@ export type SeekPreviewSource = SeekPreviewLayout & { generation: number };
 
 export type PlaybackLoadPreparedPayload = PlaybackEventIdentity & {
   seekPreview?: SeekPreviewLayout;
+  seekPreviewPending?: boolean;
   resumePosition: number;
   castAccepted?: boolean;
   requestId?: string | null;

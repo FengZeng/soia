@@ -241,7 +241,7 @@ impl PlaybackService {
         let mirror = std::mem::take(&mut snapshot.cast_mirror);
         // Stop and desktop opens retire this identity, even for the same URL.
         if returning_generation != Some(snapshot.mpv_generation) {
-            snapshot.youtube = None;
+            snapshot.retire_local_media();
             return;
         }
         // A reserved receiver navigation cannot commit after disconnect.
@@ -420,7 +420,7 @@ impl PlaybackService {
                         crate::cast_receiver::stopped_locally(app, state);
                         state.playback_load_coordinator.execute_if_current(generation, || {
                             let snapshot = state.playback_state.update(|snapshot| {
-                                snapshot.youtube = None;
+                                snapshot.retire_local_media();
                                 snapshot.is_playing = false;
                                 snapshot.is_buffering = false;
                                 snapshot.download_speed_bps = 0.0;

@@ -13,6 +13,7 @@ pub(crate) struct PreparedPlaybackSource {
     pub resolution_error: Option<String>,
     pub is_local_download: bool,
     pub resolver_retry: Option<crate::ytdlp::resolver::Retry>,
+    pub(crate) preview: Option<crate::ytdlp::storyboard::PreviewSource>,
 }
 
 fn local_file_path(source: &str) -> Option<PathBuf> {
@@ -175,6 +176,7 @@ async fn prepare_smb_source(
         resolution_error: None,
         is_local_download: false,
         resolver_retry: None,
+        preview: None,
     })
 }
 
@@ -215,25 +217,20 @@ fn prepare_direct_source_result(
         // Other URLs may still point to native media, including extensionless streams.
         Err(error) => (None, Some(error)),
     };
-    let playback_url = resolved_media
-        .as_ref()
-        .map(|resolved| resolved.url.clone())
-        .unwrap_or(url);
-    let title = resolved_media
-        .as_ref()
-        .and_then(|resolved| resolved.title.clone());
+    let (playback_url, title, is_live_playback, resolver_retry, preview) = match resolved_media {
+        Some(media) => (media.url, media.title, media.is_live_playback, media.retry, media.preview),
+        None => (url, None, false, None, None),
+    };
     Ok(PreparedPlaybackSource {
         playback_url,
         mpv_load_options: Vec::new(),
         command_mode: LoadCommandMode::Normal,
         title,
-        is_live_playback: resolved_media
-            .as_ref()
-            .map(|resolved| resolved.is_live_playback)
-            .unwrap_or(false),
+        is_live_playback,
         resolution_error,
         is_local_download: false,
-        resolver_retry: resolved_media.and_then(|m| m.retry),
+        resolver_retry,
+        preview,
     })
 }
 
@@ -291,6 +288,7 @@ async fn prepare_network_source(
         resolution_error: None,
         is_local_download: false,
         resolver_retry: None,
+        preview: None,
     })
 }
 
@@ -324,6 +322,7 @@ pub(crate) async fn prepare(
                         resolution_error: None,
                         is_local_download: true,
                         resolver_retry: None,
+                        preview: None,
                     });
                 }
             }
@@ -470,7 +469,7 @@ mod tests {
     #[test]
     fn a_failed_media_adapter_does_not_reopen_a_generic_webpage() {
         let media = crate::ytdlp::ResolvedMedia {
-            retry: None, streams: vec![], title: None, is_live_playback: false,
+            retry: None, preview: None, streams: vec![], title: None, is_live_playback: false,
         };
         let result = prepare_direct_source_result("https://media.example/watch".into(), Ok(Some(media)));
         assert!(result.err().unwrap().contains("media gateway"));
@@ -480,7 +479,7 @@ mod tests {
     fn local_yt_dlp_retains_its_direct_fallback_when_a_stream_cannot_be_registered() {
         let url = "rtmp://media.example/live";
         let media = crate::ytdlp::ResolvedMedia {
-            retry: None, title: None, is_live_playback: true,
+            retry: None, preview: None, title: None, is_live_playback: true,
             streams: vec![crate::ytdlp::ResolvedStream {
                 url: url.into(), headers: vec![], available_at: None, audio_fallbacks: vec![],
                 resolver_track: None,
@@ -491,10 +490,30 @@ mod tests {
     }
 
     #[test]
+    fn bilibili_preview_comes_from_the_resolved_media_not_the_page_url() {
+        use crate::ytdlp::storyboard::PreviewSource;
+        let page = "https://www.bilibili.com/video/BV1ms411Q7vw?p=4";
+        for local in [true, false] {
+            let media = crate::ytdlp::ResolvedMedia {
+                retry: None, title: None, is_live_playback: false,
+                preview: local.then(|| PreviewSource::Bilibili { bvid: "BV1ms411Q7vw".into(), part: 4 }),
+                streams: vec![crate::ytdlp::ResolvedStream {
+                    url: "https://media.example/stream".into(), headers: vec![], available_at: None,
+                    audio_fallbacks: vec![], resolver_track: None,
+                }],
+            };
+            let prepared = prepare_direct_source_result(page.into(), Ok(Some(media))).unwrap();
+            assert_eq!(matches!(prepared.preview, Some(PreviewSource::Bilibili { bvid, part: 4 })
+                if bvid == "BV1ms411Q7vw"), local);
+        }
+    }
+
+    #[test]
     fn successful_resolution_keeps_the_resolved_media_without_an_error() {
         let prepared = prepare_direct_source_result("https://youtu.be/X0-3a2B_yZ1".to_string(), Ok(Some(
             crate::ytdlp::ResolvedMedia {
                 retry: None,
+                preview: None,
                 streams: vec![crate::ytdlp::ResolvedStream {
                     url: "https://media.example/stream".to_string(),
                     headers: vec![], available_at: None, audio_fallbacks: vec![],

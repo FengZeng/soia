@@ -33,9 +33,19 @@ const loadModule = (file: string, mocks: Record<string, unknown> = {}): unknown 
   new Function("require", "module", "exports", compiled.outputText)(localRequire, module, module.exports);
   return module.exports;
 };
+const previewRequests: Array<{ generation: number } & ReturnType<typeof deferred<unknown>>> = [];
 const { usePlaybackFlow } = loadModule(fileURLToPath(
   new URL("../src/composables/usePlaybackFlow.ts", import.meta.url),
-)) as typeof import("../src/composables/usePlaybackFlow.ts");
+), {
+  "@tauri-apps/api/core": {
+    invoke: (command: string, { generation }: { generation: number }) => {
+      assert.equal(command, "get_seek_preview_layout");
+      const request = { generation, ...deferred<unknown>() };
+      previewRequests.push(request);
+      return request.promise;
+    },
+  },
+}) as typeof import("../src/composables/usePlaybackFlow.ts");
 const { usePlaybackLoadingState } = loadModule(fileURLToPath(
   new URL("../src/composables/usePlaybackLoadingState.ts", import.meta.url),
 )) as typeof import("../src/composables/usePlaybackLoadingState.ts");
@@ -1377,6 +1387,71 @@ test("seek previews follow prepared generations, including same-URL reload and c
     assert.equal(f.flow.seekPreview.value?.generation, 2);
     f.flow.onPlaybackLoadCancelled(next);
     assert.equal(f.flow.seekPreview.value, undefined);
+  } finally { f.dispose(); }
+});
+
+test("a deferred preview never blocks playback or overwrites a newer part or reload", async () => {
+  const f = fixture();
+  try {
+    const part = { playbackKey: "https://www.bilibili.com/video/BV1PY411e7J6?p=4",
+      resumePosition: 0, seekPreviewPending: true };
+    const layout = { width: 240, height: 135, rows: 10, columns: 10, frameCount: 3, timestamps: [0, 8, 17] };
+    const open = async (generation: number) => {
+      f.flow.onPlaybackLoadPrepared({ ...part, generation });
+      await settle();
+      assert.equal(f.flow.seekPreview.value, undefined);
+      assert.equal(f.fileLoaded({ ...part, generation }), true);
+      const request = previewRequests.shift()!;
+      assert.equal(request.generation, generation);
+      return request;
+    };
+    const old = await open(1);
+    const current = await open(2);
+    old.resolve(layout);
+    await settle();
+    assert.equal(f.flow.seekPreview.value, undefined);
+    current.resolve(layout);
+    await settle();
+    assert.deepEqual(f.flow.seekPreview.value, { generation: 2, ...layout });
+
+    const cancelled = await open(3);
+    f.flow.onPlaybackLoadCancelled({ ...part, generation: 3 });
+    cancelled.resolve(layout);
+    await settle();
+    assert.equal(f.flow.seekPreview.value, undefined);
+    const unavailable = await open(4);
+    unavailable.reject(new Error("Preview unavailable"));
+    await settle();
+    assert.equal(f.flow.seekPreview.value, undefined);
+    assert.equal(f.loading.loadError.value, "");
+    assert.equal(f.player.state.media.isFileLoaded, true);
+  } finally { f.dispose(); }
+});
+
+test("a cast waits for local output before loading a deferred preview, only once per generation", async () => {
+  const { usePlaybackHistory, setPhase } = historyFixture();
+  const f = fixture({ createHistory: usePlaybackHistory });
+  try {
+    await settle();
+    setPhase("playing");
+    f.flow.onPlaybackLoadPrepared({
+      playbackKey: "https://www.bilibili.com/video/BV1PY411e7J6?p=4", generation: 5,
+      seekPreviewPending: true, resumePosition: 0, castAccepted: true,
+    });
+    await settle();
+    assert.equal(previewRequests.length, 0);
+    setPhase("idle", null);
+    await settle();
+    const request = previewRequests.shift()!;
+    assert.equal(request.generation, 5);
+    setPhase("playing");
+    await settle();
+    setPhase("idle", null);
+    await settle();
+    assert.equal(previewRequests.length, 0);
+    request.resolve({ width: 160, height: 90, rows: 10, columns: 10, frameCount: 1, timestamps: [0] });
+    await settle();
+    assert.equal(f.flow.seekPreview.value?.generation, 5);
   } finally { f.dispose(); }
 });
 

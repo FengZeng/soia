@@ -611,6 +611,7 @@ pub fn run() {
             commands::playback::consume_pending_open_files,
             commands::playback::execute_playback_command,
             commands::playback::get_playback_snapshot,
+            commands::playback::get_seek_preview_layout,
             commands::playback::get_seek_preview_sheet,
             commands::playback::load_external_playback_track,
             commands::casting::get_cast_snapshot,

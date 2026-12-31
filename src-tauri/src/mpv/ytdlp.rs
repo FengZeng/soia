@@ -62,6 +62,7 @@ pub(super) fn resume_local(
 
 pub(crate) struct ResolvedMpvMedia {
     pub(crate) retry: Option<crate::ytdlp::resolver::Retry>,
+    pub(crate) preview: Option<crate::ytdlp::storyboard::PreviewSource>,
     pub(crate) url: String,
     pub(crate) title: Option<String>,
     pub(crate) is_live_playback: bool,
@@ -86,6 +87,7 @@ pub(crate) fn adapt(resolved: ResolvedMedia) -> Result<ResolvedMpvMedia, String>
     };
     Ok(ResolvedMpvMedia {
         retry: resolved.retry,
+        preview: resolved.preview,
         url,
         title: resolved.title,
         is_live_playback: resolved.is_live_playback,

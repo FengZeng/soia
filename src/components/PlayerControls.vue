@@ -279,6 +279,7 @@ onUnmounted(() => {
                         v-if="seekPreview && !isCasting()"
                         :key="seekPreview.generation"
                         :source="seekPreview"
+                        :duration="duration"
                         :ratio="isHidden ? null : ratio"
                     />
                 </template>

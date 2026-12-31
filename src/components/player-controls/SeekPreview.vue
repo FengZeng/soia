@@ -3,9 +3,9 @@ import { ref, watchPostEffect } from "vue";
 import { useSeekPreview } from "../../composables/useSeekPreview";
 import type { SeekPreviewSource } from "../../types/events";
 
-const props = defineProps<{ source: SeekPreviewSource; ratio: number | null }>();
+const props = defineProps<{ source: SeekPreviewSource; ratio: number | null; duration: number }>();
 const canvas = ref<HTMLCanvasElement>();
-const tile = useSeekPreview(props.source, () => props.ratio);
+const tile = useSeekPreview(props.source, () => props.ratio, () => props.duration);
 const aspect = props.source.width / props.source.height;
 
 watchPostEffect(() => {

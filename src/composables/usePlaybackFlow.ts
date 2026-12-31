@@ -1,7 +1,8 @@
-import { computed, onMounted, onUnmounted, ref, type Ref } from "vue";
+import { invoke } from "@tauri-apps/api/core";
+import { computed, onMounted, onUnmounted, ref, shallowRef, watch, type Ref } from "vue";
 import type { HistoryEntry } from "../types/history";
 import type { NetworkPlayRequest } from "../types/network";
-import type { PlaybackEventIdentity, PlaybackLoadCancelledPayload, PlaybackLoadPreparedPayload, PlaybackLoadStartedPayload } from "../types/events";
+import type { PlaybackEventIdentity, PlaybackLoadCancelledPayload, PlaybackLoadPreparedPayload, PlaybackLoadStartedPayload, SeekPreviewLayout } from "../types/events";
 import type { PlaylistSourceClient } from "../core-client/PlaylistSourceClient";
 import type { PlayerApi } from "./usePlaybackController";
 import {
@@ -176,7 +177,22 @@ export const usePlaybackFlow = ({
     let completedLoadGeneration: number | null = null;
     let receiverAcceptedGeneration: number | null = null;
     let latestSourceLoadState: SourceLoadState | null = null;
-    const preparedLoad = ref<PlaybackLoadPreparedPayload>();
+    const preparedLoad = shallowRef<PlaybackLoadPreparedPayload>();
+    // A cast can return to its paused local copy. Defer the lookup until
+    // local playback, without delaying file-loaded or starting a second load.
+    watch([preparedLoad, history.isCastOutput], async ([load, casting]) => {
+        if (casting || !load?.seekPreviewPending) return;
+        const { generation } = load;
+        preparedLoad.value = { ...load, seekPreviewPending: false };
+        try {
+            const seekPreview = await invoke<SeekPreviewLayout>("get_seek_preview_layout", { generation });
+            if (preparedLoad.value?.generation === generation) {
+                preparedLoad.value = { ...preparedLoad.value, seekPreview };
+            }
+        } catch {
+            // Unavailable previews leave the seek time usable.
+        }
+    });
     const seekPreview = computed(() => {
         const load = preparedLoad.value;
         if (!load?.seekPreview || load.playbackKey !== player.state.media.url || player.state.media.isLivePlayback) {

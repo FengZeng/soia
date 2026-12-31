@@ -45,6 +45,18 @@ function frameAt(ratio: number, grid: SeekPreviewGrid) {
   return Math.max(0, Math.min(grid.frameCount - 1, index));
 }
 
+// Bilibili supplies each thumbnail's start time in seconds. Intervals vary.
+function frameAtTime(seconds: number, timestamps: number[]) {
+  let start = 0;
+  let end = timestamps.length;
+  while (start < end) {
+    const mid = Math.floor((start + end) / 2);
+    if (timestamps[mid] <= seconds) start = mid + 1;
+    else end = mid;
+  }
+  return Math.max(0, start - 1);
+}
+
 function crop(sheet: Sheet, grid: SeekPreviewGrid, frame: number) {
   return {
     ...sheet,
@@ -58,7 +70,8 @@ function sheetBytes(grid: SeekPreviewGrid) {
 }
 
 type SheetPolicy =
-  | { tier: "detail"; ratio: () => number | null }
+  | { tier: "detail"; dwellRatio: () => number | null }
+  | { tier: "detail"; preload: number; retryRatio: () => number | null }
   | { tier: "medium"; preload: number; onFailure: () => void };
 
 function useSheets(
@@ -74,18 +87,26 @@ function useSheets(
   const cache = new Map<number, Sheet>();
   const retryAfter = new Map<number, number>();
   const loading = new Set<number>();
-  const preload = policy.tier === "medium" ? policy.preload : 0;
+  const preload = "preload" in policy ? policy.preload : 0;
+  const dwellRatio = "dwellRatio" in policy ? policy.dwellRatio : undefined;
+  const retryRatio = "retryRatio" in policy ? policy.retryRatio : undefined;
   let nextPreload = 0;
   let wanted: number | null = null;
   let disposed = false;
 
+  function coolingDown(index: number) {
+    const until = retryAfter.get(index);
+    return until !== undefined && Date.now() < until;
+  }
+
   // Keep only the latest hover request ahead of the background work.
   function pump() {
-    while (!disposed && loading.size < (preload ? 2 : 1)) {
+    while (!disposed && loading.size < (preload > 1 ? 2 : 1)) {
       if (wanted === null && nextPreload >= preload) return;
       const index = wanted ?? nextPreload++;
       wanted = null;
-      if (cache.has(index) || loading.has(index) || (retryAfter.get(index) ?? 0) > Date.now()) continue;
+      if (cache.has(index) || loading.has(index) || coolingDown(index)) continue;
+      retryAfter.delete(index);
       loading.add(index);
       void fetchSheet(index);
     }
@@ -108,22 +129,28 @@ function useSheets(
     }
   }
 
-  // Detail waits for a pause even within a tile. Medium follows sheet boundaries.
-  watch(policy.tier === "detail" ? policy.ratio : sheet, (_, __, onCleanup) => {
+  // A Bilibili sheet can span the entire video. Movement within one tile
+  // must also recheck a failed request, while duration changes can switch sheets.
+  const trigger = retryRatio ? [sheet, retryRatio] : dwellRatio ?? sheet;
+  watch(trigger, (_, __, onCleanup) => {
     wanted = null;
     const index = sheet.value;
-    current.value = index === null ? undefined : cache.get(index);
+    const cached = index === null ? undefined : cache.get(index);
+    if (retryRatio && cached && cached === current.value) return;
+    current.value = cached;
     if (index === null) return;
-    if (current.value) {
+    if (cached) {
       cache.delete(index);
-      cache.set(index, current.value);
+      cache.set(index, cached);
       return;
     }
     const request = () => {
       wanted = index;
       pump();
     };
-    if (policy.tier === "medium") {
+    if (!dwellRatio) {
+      // Don't queue a retry during cooldown behind another sheet's download.
+      if (retryRatio && (loading.has(index) || coolingDown(index))) return;
       request();
     } else {
       const timer = window.setTimeout(request, DETAIL_DELAY_MS);
@@ -143,11 +170,15 @@ function useSheets(
 
 // Keyed by playback generation. Keep decoded sheets across mouse leaves,
 // but never reuse one after a reload, even when the video URL is unchanged.
-export function useSeekPreview(source: SeekPreviewSource, ratio: () => number | null) {
-  const { generation, medium, overview } = source;
+export function useSeekPreview(source: SeekPreviewSource, ratio: () => number | null, duration: () => number) {
+  const { generation, medium, overview, timestamps } = source;
   const frame = computed(() => {
     const value = ratio();
-    return value === null || !Number.isFinite(value) ? null : frameAt(value, source);
+    if (value === null || !Number.isFinite(value)) return null;
+    if (!timestamps) return frameAt(value, source);
+    const length = duration();
+    if (!Number.isFinite(length) || length <= 0) return null;
+    return frameAtTime((value + Number.EPSILON) * length, timestamps);
   });
 
   // Reserve at most half the decoded cache for medium sheets. Unusually large
@@ -159,7 +190,14 @@ export function useSeekPreview(source: SeekPreviewSource, ratio: () => number | 
   const preload = count <= mediumLimit ? count : 0;
   const remaining = CACHE_BYTES - (medium ? mediumLimit * sheetBytes(medium) : 0) - (overview ? sheetBytes(overview) : 0);
   const detailLimit = Math.max(1, Math.min(8, Math.floor(remaining / sheetBytes(source))));
-  const detail = useSheets(generation, source, frame, detailLimit, { tier: "detail", ratio });
+  if (timestamps) {
+    // A late single-tier layout can arrive while already hovering. Fetch the
+    // hovered sheet immediately instead of also warming the start of the video.
+    return useSheets(generation, source, frame, detailLimit, {
+      tier: "detail", preload: frame.value === null ? 1 : 0, retryRatio: ratio,
+    });
+  }
+  const detail = useSheets(generation, source, frame, detailLimit, { tier: "detail", dwellRatio: ratio });
 
   const fallback = shallowRef<Sheet>();
   let started = false;

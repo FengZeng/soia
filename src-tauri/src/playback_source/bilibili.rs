@@ -7,6 +7,9 @@ use serde_json::Value;
 use std::{collections::HashSet, time::Duration};
 use url::Url;
 
+mod preview;
+pub(crate) use preview::fetch_preview;
+
 const VIEW_API: &str = "https://api.bilibili.com/x/web-interface/view";
 const PARTS_API: &str = "https://api.bilibili.com/x/player/pagelist";
 const COLLECTION_API: &str = "https://api.bilibili.com/x/polymer/web-space/seasons_archives_list";
@@ -398,17 +401,23 @@ async fn collection(client: &Client, mid: u64, season: u64) -> Result<Selection,
     Err("incomplete collection details")
 }
 
-pub(crate) async fn resolve(app: &tauri::AppHandle, source: &str) -> Result<Option<Selection>, String> {
-    let Ok(url) = Url::parse(source) else { return Ok(None); };
-    let Some(mut page) = parse(&url) else { return Ok(None); };
+fn metadata_client(app: Option<&tauri::AppHandle>) -> Result<Client, String> {
     let builder = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(3))
         .timeout(Duration::from_secs(6))
         .user_agent("Mozilla/5.0");
-    let client = match crate::network::proxy::configure_client_builder(app, builder)
-        .and_then(|builder| builder.build().map_err(|error| error.to_string()))
-    {
+    let builder = match app {
+        Some(app) => crate::network::proxy::configure_client_builder(app, builder)?,
+        None => builder,
+    };
+    builder.build().map_err(|error| error.to_string())
+}
+
+pub(crate) async fn resolve(app: &tauri::AppHandle, source: &str) -> Result<Option<Selection>, String> {
+    let Ok(url) = Url::parse(source) else { return Ok(None); };
+    let Some(mut page) = parse(&url) else { return Ok(None); };
+    let client = match metadata_client(Some(app)) {
         Ok(client) => client,
         Err(_) if matches!(page, Page::Collection { .. }) => {
             return Err("Could not create the Bilibili metadata client.".to_string());

@@ -1,8 +1,18 @@
-//! YouTube VOD storyboards from the same yt-dlp result as the selected tracks.
-//! Only the grid goes to the webview. The current playback session owns the signed URLs.
+//! Only the grid and timing go to the webview. The playback session owns the URLs.
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::sync::Arc;
 use url::Url;
+
+pub(crate) const MAX_SHEET_PIXELS: u32 = 4_194_304;
+
+// YouTube includes its storyboard in the extraction result. A Bilibili part
+// needs a separate lookup, deferred until the player commits the load.
+#[derive(Clone)]
+pub(crate) enum PreviewSource {
+    Ready(Arc<Storyboard>),
+    Bilibili { bvid: String, part: u32 },
+}
 
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -14,10 +24,12 @@ struct PreviewGrid {
     frame_count: u32,
 }
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Serialize)]
 pub(crate) struct PreviewLayout {
     #[serde(flatten)]
     grid: PreviewGrid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timestamps: Option<Vec<u32>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     medium: Option<PreviewGrid>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -40,11 +52,28 @@ struct SheetSet {
 
 pub(crate) struct Storyboard {
     detail: SheetSet,
+    timestamps: Option<Vec<u32>>,
     medium: Option<SheetSet>,
     overview: Option<SheetSet>,
 }
 
 impl Storyboard {
+    pub(crate) fn from_bilibili(
+        width: u32, height: u32, columns: u32, rows: u32, timestamps: Vec<u32>, sheets: Vec<Url>,
+    ) -> Option<Self> {
+        let frame_count = u32::try_from(timestamps.len()).ok()?;
+        let grid = PreviewGrid { width, height, columns, rows, frame_count };
+        if !grid.valid(sheets.len()) || timestamps.first() != Some(&0) || !timestamps.is_sorted() {
+            return None;
+        }
+        Some(Self {
+            detail: SheetSet { grid, fps: 0.0, sheets },
+            timestamps: Some(timestamps),
+            medium: None,
+            overview: None,
+        })
+    }
+
     pub(super) fn from_youtube(id: &str, media: &Value) -> Option<Self> {
         let duration = media.get("duration")?.as_f64()?;
         if duration <= 0.0 || media.get("id").and_then(Value::as_str).is_some_and(|v| v != id) {
@@ -73,12 +102,13 @@ impl Storyboard {
         log::debug!("YouTube preview tile={}x{} frames={} sheets={} medium_sheets={} overview={}",
             detail.grid.width, detail.grid.height, detail.grid.frame_count, detail.sheets.len(),
             medium.as_ref().map_or(0, |m| m.sheets.len()), overview.is_some());
-        Some(Self { detail, medium, overview })
+        Some(Self { detail, timestamps: None, medium, overview })
     }
 
     pub(crate) fn layout(&self) -> PreviewLayout {
         PreviewLayout {
             grid: self.detail.grid,
+            timestamps: self.timestamps.clone(),
             medium: self.medium.as_ref().map(|set| set.grid),
             overview: self.overview.as_ref().map(|set| set.grid),
         }
@@ -97,24 +127,16 @@ impl Storyboard {
         if format.get("protocol")? != "mhtml" || format.get("format_note")? != "storyboard" {
             return None;
         }
-        let positive = |key: &str, max: u32| {
-            let n = u32::try_from(format.get(key)?.as_u64()?).ok()?;
-            (1..=max).contains(&n).then_some(n)
-        };
-        let width = positive("width", 640)?;
-        let height = positive("height", 640)?;
-        let columns = positive("columns", 32)?;
-        let rows = positive("rows", 32)?;
         let fragments = format.get("fragments")?.as_array()?;
-        if fragments.is_empty() || fragments.len() > 2048 || width * height * columns * rows > 4_194_304 {
-            return None;
-        }
         // yt-dlp computes fps as frame_count / duration. The last sheet can be partially full.
         let fps = format.get("fps")?.as_f64()?;
-        let frame_count = (fps * duration).round() as u32;
-        if frame_count == 0 || frame_count.div_ceil(columns * rows) as usize != fragments.len() {
-            return None;
-        }
+        let dimension = |key: &str| u32::try_from(format.get(key)?.as_u64()?).ok();
+        let grid = PreviewGrid {
+            width: dimension("width")?, height: dimension("height")?,
+            columns: dimension("columns")?, rows: dimension("rows")?,
+            frame_count: (fps * duration).round() as u32,
+        };
+        if !grid.valid(fragments.len()) { return None; }
         let prefix = format!("/sb/{id}/");
         let sheets = fragments.iter().map(|fragment| {
             let raw = fragment.get("url")?.as_str()?;
@@ -128,20 +150,29 @@ impl Storyboard {
             }
             Some(url)
         }).collect::<Option<Vec<_>>>()?;
-        Some(SheetSet { grid: PreviewGrid { width, height, columns, rows, frame_count }, fps, sheets })
+        Some(SheetSet { grid, fps, sheets })
+    }
+}
+
+impl PreviewGrid {
+    fn valid(self, sheets: usize) -> bool {
+        (1..=640).contains(&self.width) && (1..=640).contains(&self.height)
+            && (1..=32).contains(&self.columns) && (1..=32).contains(&self.rows)
+            && self.width * self.height * self.columns * self.rows <= MAX_SHEET_PIXELS
+            && (1..=2048).contains(&sheets)
+            && self.frame_count.div_ceil(self.columns * self.rows) as usize == sheets
     }
 }
 
 #[cfg(test)]
-pub(crate) use tests::preview_retry_for_test;
+pub(crate) use tests::preview_media_for_test;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::state::{PlaybackStatePublisher, YoutubePlayback};
+    use crate::core::state::{PlaybackStatePublisher, PreviewSession};
     use crate::ytdlp::local_playback_media;
     use serde_json::json;
-    use std::sync::Arc;
 
     const PAGE: &str = "https://youtu.be/X0-3a2B_yZ1";
     const ID: &str = "X0-3a2B_yZ1";
@@ -150,17 +181,22 @@ mod tests {
         format!("https://i.ytimg.com/sb/{ID}/storyboard3_L2/M{index}.jpg?sqp=1&sigh=test")
     }
 
-    #[tokio::test]
-    #[ignore = "requires local yt-dlp and a public YouTube VOD with storyboards"]
-    async fn local_youtube_preview() {
-        let page = std::env::var("SOIA_TEST_PAGE").unwrap();
+    async fn check_local_preview(page: &str) {
         let prefs = crate::ytdlp::YtdlpFormatSettings::default();
-        let output = crate::ytdlp::run_ytdlp_command("yt-dlp", None, None, &prefs.selector(), &page).unwrap();
+        let output = crate::ytdlp::run_ytdlp_command("yt-dlp", None, None, &prefs.selector(), page).unwrap();
         let data = crate::ytdlp::checked_output(output).unwrap();
         let json = serde_json::from_slice(&data.stdout).unwrap();
-        let media = local_playback_media(&page, &json, prefs, false).unwrap();
-        let board = media.retry.unwrap().storyboard.expect("no storyboard in yt-dlp response");
-        println!("grid={} sheets={}", serde_json::to_string(&board.layout()).unwrap(), board.detail.sheets.len());
+        let media = local_playback_media(page, &json, prefs, false).unwrap();
+        let board = match media.preview.expect("no local preview source") {
+            PreviewSource::Ready(board) => board,
+            PreviewSource::Bilibili { bvid, part } => {
+                let board = crate::playback_source::bilibili::fetch_preview(None, &bvid, part).await.unwrap();
+                assert!(board.timestamps.is_some());
+                Arc::new(board)
+            }
+        };
+        let grid = board.detail.grid;
+        println!("tile={}x{} frames={} sheets={}", grid.width, grid.height, grid.frame_count, board.detail.sheets.len());
         for (tier, set) in [(PreviewTier::Medium, board.medium.as_ref()), (PreviewTier::Detail, Some(&board.detail))] {
             let Some(set) = set else { continue };
             let last = set.sheets.len() - 1;
@@ -169,6 +205,20 @@ mod tests {
                 let bytes = crate::media_gateway::fetch_preview_sheet(None, url).await.unwrap();
                 println!("{tier:?} sheet={index} bytes={} webp={}", bytes.len(), bytes.starts_with(b"RIFF"));
             }
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires local yt-dlp and a public YouTube VOD with storyboards"]
+    async fn local_youtube_preview() {
+        check_local_preview(&std::env::var("SOIA_TEST_PAGE").unwrap()).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires local yt-dlp, Bilibili's public video APIs and image CDN"]
+    async fn local_bilibili_preview() {
+        for page in ["https://www.bilibili.com/video/BV1GJ411x7h7", "https://www.bilibili.com/video/BV1PY411e7J6?p=4"] {
+            check_local_preview(page).await;
         }
     }
 
@@ -185,8 +235,8 @@ mod tests {
         })
     }
 
-    pub(crate) fn preview_retry_for_test() -> crate::ytdlp::resolver::Retry {
-        local_playback_media(PAGE, &sample(), Default::default(), false).unwrap().retry.unwrap()
+    pub(crate) fn preview_media_for_test() -> crate::ytdlp::ResolvedMedia {
+        local_playback_media(PAGE, &sample(), Default::default(), false).unwrap()
     }
 
     #[test]
@@ -199,9 +249,8 @@ mod tests {
         let media = local_playback_media(PAGE, &json, Default::default(), false).unwrap();
         assert_eq!(media.streams.len(), 1);
         assert_eq!(media.streams[0].url, "https://example.org/video.mp4");
-        let mut retry = media.retry.unwrap();
-        let playback = YoutubePlayback::from_retry(&mut retry, true).unwrap();
-        let grid = playback.preview_layout().unwrap();
+        let preview = PreviewSession::new(media.preview.unwrap());
+        let grid = preview.layout().unwrap();
         assert_eq!(serde_json::to_value(grid).unwrap(), json!({
             "width":160, "height":90, "rows":5, "columns":5, "frameCount":26
         }));
@@ -209,13 +258,13 @@ mod tests {
         let state = PlaybackStatePublisher::new();
         state.update(|s| {
             s.mpv_generation = 3;
-            s.youtube = Some(playback);
+            s.preview = Some(preview);
         });
         let (url, _) = state.preview_sheet(3, PreviewTier::Detail, 1).unwrap();
         assert_eq!(url.as_str(), sheet(1));
         assert!(state.preview_sheet(3, PreviewTier::Detail, 2).is_none());
         assert!(state.preview_sheet(2, PreviewTier::Detail, 0).is_none());
-        state.update(|s| s.youtube = None);
+        state.update(|s| s.retire_local_media());
         assert!(state.preview_sheet(3, PreviewTier::Detail, 0).is_none());
     }
 
@@ -223,13 +272,12 @@ mod tests {
     fn replacing_and_stopping_playback_release_sheets_even_with_retained_gateway_tracks() {
         let state = PlaybackStatePublisher::new();
         let mut first = local_playback_media(PAGE, &sample(), Default::default(), false).unwrap();
-        let retry = first.retry.as_mut().unwrap();
-        let old = Arc::downgrade(retry.storyboard.as_ref().unwrap());
+        let Some(PreviewSource::Ready(board)) = &first.preview else { panic!() };
+        let old = Arc::downgrade(board);
         state.update(|s| {
             s.mpv_generation = 1;
-            s.youtube = YoutubePlayback::from_retry(retry, true);
+            s.preview = first.preview.take().map(PreviewSession::new);
         });
-        assert!(retry.storyboard.is_none());
         assert!(old.upgrade().is_some());
 
         // Reopen the same URL with a fresh set of signed sheets. Keep both
@@ -237,18 +285,18 @@ mod tests {
         let mut refreshed = sample();
         refreshed["formats"][0]["fragments"][0]["url"] = json!(sheet(42));
         let mut second = local_playback_media(PAGE, &refreshed, Default::default(), true).unwrap();
-        let retry = second.retry.as_mut().unwrap();
-        let current = Arc::downgrade(retry.storyboard.as_ref().unwrap());
+        let Some(PreviewSource::Ready(board)) = &second.preview else { panic!() };
+        let current = Arc::downgrade(board);
         state.update(|s| {
             s.mpv_generation = 2;
-            s.youtube = YoutubePlayback::from_retry(retry, false);
+            s.preview = second.preview.take().map(PreviewSession::new);
         });
         assert!(old.upgrade().is_none());
         assert!(state.preview_sheet(1, PreviewTier::Detail, 0).is_none());
         let (url, lifetime) = state.preview_sheet(2, PreviewTier::Detail, 0).unwrap();
         assert_eq!(url.as_str(), sheet(42));
 
-        state.update(|s| s.youtube = None);
+        state.update(|s| s.retire_local_media());
         assert!(lifetime.has_changed().is_err());
         assert!(current.upgrade().is_none());
         for media in [first, second] {
@@ -328,7 +376,8 @@ mod tests {
             let mut json = sample();
             json["formats"][0]["fragments"][1]["url"] = json!(url);
             let media = local_playback_media(PAGE, &json, Default::default(), false).unwrap();
-            assert!(media.retry.unwrap().storyboard.is_none());
+            assert!(media.preview.is_none());
+            assert!(media.retry.is_some());
             assert_eq!(media.streams[0].url, "https://example.org/video.mp4");
         }
     }
@@ -342,8 +391,10 @@ mod tests {
             assert!(Storyboard::from_youtube(ID, &json).is_none());
         }
         let mut json = sample();
-        assert!(local_playback_media("https://example.org/watch", &json, Default::default(), false).unwrap().retry.is_none());
+        let other = local_playback_media("https://example.org/watch", &json, Default::default(), false).unwrap();
+        assert!(other.retry.is_none() && other.preview.is_none());
         json["is_live"] = json!(true);
-        assert!(local_playback_media(PAGE, &json, Default::default(), false).unwrap().retry.is_none());
+        let live = local_playback_media(PAGE, &json, Default::default(), false).unwrap();
+        assert!(live.retry.is_none() && live.preview.is_none());
     }
 }

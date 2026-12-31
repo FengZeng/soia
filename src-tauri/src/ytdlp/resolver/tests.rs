@@ -509,6 +509,7 @@ async fn cached_legacy_and_live_media_retain_one_refresh() {
         ], cache).await;
         let mut media = resolve_media(server.clone(), page, &Default::default()).await.unwrap();
         if client_hit { media = resolve_media(server, page, &Default::default()).await.unwrap(); }
+        assert!(media.preview.is_none());
         track(&media, 0).final_status(403);
         let retry = media.retry.unwrap();
         assert_eq!(retry.youtube_attempt().is_some(), !live);

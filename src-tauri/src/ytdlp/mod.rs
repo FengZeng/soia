@@ -60,6 +60,7 @@ pub(crate) struct ResolvedStream {
 
 pub(crate) struct ResolvedMedia {
     pub(crate) retry: Option<resolver::Retry>,
+    pub(crate) preview: Option<storyboard::PreviewSource>,
     pub(crate) streams: Vec<ResolvedStream>,
     pub(crate) title: Option<String>,
     pub(crate) is_live_playback: bool,
@@ -437,12 +438,39 @@ fn local_playback_media(
         return Err("yt-dlp did not return a playable URL".to_string());
     }
     let is_live_playback = is_live_media(value);
+    let extractor = value.get("extractor_key").or_else(|| value.get("extractor")).and_then(Value::as_str);
+    let (retry, preview) = if is_live_playback {
+        (None, None)
+    } else if extractor.is_some_and(|key| key.eq_ignore_ascii_case("BiliBili")) {
+        (None, bilibili_preview(raw_url, value))
+    } else if let Some(YoutubePage::Video(id)) = YoutubePage::parse(raw_url) {
+        let retry = resolver::Retry::local_youtube(raw_url, &mut streams, prefs, retried);
+        let preview = storyboard::Storyboard::from_youtube(&id, value)
+            .map(|board| storyboard::PreviewSource::Ready(Arc::new(board)));
+        (Some(retry), preview)
+    } else {
+        (None, None)
+    };
     Ok(ResolvedMedia {
-        retry: resolver::Retry::local_youtube(raw_url, &mut streams, prefs, is_live_playback, retried, value),
+        retry,
+        preview,
         streams,
         title: extract_media_title(value),
         is_live_playback,
     })
+}
+
+fn bilibili_preview(raw_url: &str, value: &Value) -> Option<storyboard::PreviewSource> {
+    if value.get("_type").is_some_and(|kind| kind != "video")
+        || matches!(value.get("live_status").and_then(Value::as_str), Some("is_live" | "is_upcoming" | "post_live"))
+    {
+        return None;
+    }
+    let (bvid, part) = crate::playback_source::bilibili::video_identity(raw_url)?;
+    // yt-dlp appends _pN to multipart IDs, including _p1 for the first part.
+    let id = value.get("id")?.as_str()?;
+    let matches_part = (part == 1 && id == bvid) || id == format!("{bvid}_p{part}");
+    matches_part.then_some(storyboard::PreviewSource::Bilibili { bvid, part })
 }
 
 #[cfg(test)]
@@ -1322,6 +1350,49 @@ mod tests {
             std::process::ExitStatus::from_raw(if success { 0 } else { 1 })
         };
         std::process::Output { status, stdout: b"{}".to_vec(), stderr: stderr.as_bytes().to_vec() }
+    }
+
+    #[test]
+    fn local_bilibili_preview_matches_the_extracted_video_and_part() {
+        use super::storyboard::PreviewSource;
+        for (page, id, expected) in [
+            ("https://www.bilibili.com/video/BV1ms411Q7vw", "BV1ms411Q7vw", 1),
+            ("https://m.bilibili.com/video/BV1ms411Q7vw?p=1", "BV1ms411Q7vw_p1", 1),
+            ("https://www.bilibili.com/video/av4120229?p=4", "BV1ms411Q7vw_p4", 4),
+        ] {
+            let value = json!({
+                "id": id, "extractor_key": "BiliBili", "_type": "video", "url": "https://example.org/video.mp4"
+            });
+            let media = super::local_playback_media(page, &value, Default::default(), false).unwrap();
+            assert!(matches!(media.preview, Some(PreviewSource::Bilibili { bvid, part })
+                if bvid == "BV1ms411Q7vw" && part == expected));
+            assert!(media.retry.is_none() && media.streams[0].resolver_track.is_none());
+        }
+    }
+
+    #[test]
+    fn ambiguous_or_unrelated_bilibili_results_play_without_preview() {
+        let page = "https://www.bilibili.com/video/BV1ms411Q7vw?p=4";
+        let value = json!({
+            "id": "BV1ms411Q7vw_p4", "extractor": "bilibili", "url": "https://example.org/video.mp4"
+        });
+        let check = |page: &str, data: &serde_json::Value| {
+            let media = super::local_playback_media(page, data, Default::default(), false).unwrap();
+            assert!(media.preview.is_none() && media.retry.is_none());
+            assert_eq!(media.streams[0].url, "https://example.org/video.mp4");
+        };
+        check("https://www.example.org/video/BV1ms411Q7vw?p=4", &value);
+        check("https://www.bilibili.com/bangumi/play/ep123", &value);
+        for (key, replacement) in [
+            ("id", json!("BV1ms411Q7vw")), ("id", json!("BV1ms411Q7vw_p3")),
+            ("id", json!("BV1PY411e7J6_p4")), ("id", json!("BV1ms411Q7vw_p4_0")),
+            ("extractor", json!("BiliBiliBangumi")), ("_type", json!("playlist")),
+            ("_type", json!("multi_video")), ("is_live", json!(true)), ("live_status", json!("is_upcoming")),
+        ] {
+            let mut data = value.clone();
+            data[key] = replacement;
+            check(page, &data);
+        }
     }
 
     #[test]

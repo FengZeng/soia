@@ -6,7 +6,7 @@ use tauri::{Emitter, Manager};
 
 use crate::core::playback_loading::{DownloadedPlaybackFallback, PendingPlaybackLoad};
 use crate::core::playback_service::{PlaybackOutputTarget, PlaybackService};
-use crate::core::state::{PlaybackStatePublisher, YoutubePlayback};
+use crate::core::state::{PlaybackStatePublisher, PreviewSession, YoutubePlayback};
 use crate::hls::ParsedPlaylistMetadata;
 use crate::playback_source::bilibili;
 use crate::playback_source::load::SourceLoadTarget;
@@ -15,7 +15,8 @@ use crate::protocol::{
     PlaylistSourceContinuationResultDto, PreparePlaylistSourceOperationDto,
     PreparePlaylistSourceOperationResultDto,
 };
-use crate::ytdlp::{storyboard::PreviewTier, YoutubePage};
+use crate::ytdlp::storyboard::{PreviewLayout, PreviewTier, Storyboard};
+use crate::ytdlp::YoutubePage;
 
 use crate::{
     json_value_to_string, mpv_set_option_string_checked, with_mpv, AppState,
@@ -55,6 +56,41 @@ pub(crate) fn get_playback_snapshot(
 }
 
 #[tauri::command]
+pub(crate) async fn get_seek_preview_layout(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    generation: u64,
+) -> Result<PreviewLayout, &'static str> {
+    let started = Instant::now();
+    let layout = read_preview_layout(
+        &state.playback_state, &state.playback_command_lock, generation,
+        |bvid, part| async move { bilibili::fetch_preview(Some(&app), &bvid, part).await },
+    ).await;
+    log::debug!("Seek preview metadata generation={generation} available={} elapsed_ms={}",
+        layout.is_some(), started.elapsed().as_millis());
+    layout.ok_or("Preview unavailable")
+}
+
+async fn read_preview_layout<F: std::future::Future<Output = Option<Storyboard>>>(
+    playback: &PlaybackStatePublisher,
+    admission: &tokio::sync::Mutex<()>,
+    generation: u64,
+    fetch: impl FnOnce(String, u32) -> F,
+) -> Option<PreviewLayout> {
+    // The prepared event is sent just before mpv commit. Never hold playback
+    // admission during metadata requests, and cancel them with the session.
+    let (bvid, part, mut retired) = {
+        let _guard = admission.lock().await;
+        playback.pending_preview(generation)?
+    };
+    tokio::select! {
+        biased;
+        _ = retired.changed() => None,
+        board = fetch(bvid, part) => playback.finish_preview(generation, board?),
+    }
+}
+
+#[tauri::command]
 pub(crate) async fn get_seek_preview_sheet(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
@@ -67,7 +103,7 @@ pub(crate) async fn get_seek_preview_sheet(
         &state.playback_state, &state.playback_command_lock, generation, tier, index,
         |url| crate::media_gateway::fetch_preview_sheet(Some(&app), url),
     ).await;
-    log::debug!("YouTube preview generation={generation} tier={tier:?} sheet={index} bytes={} elapsed_ms={}",
+    log::debug!("Seek preview generation={generation} tier={tier:?} sheet={index} bytes={} elapsed_ms={}",
         bytes.as_ref().map_or(0, Vec::len), started.elapsed().as_millis());
     bytes.map(tauri::ipc::Response::new).ok_or("Preview unavailable")
 }
@@ -231,7 +267,9 @@ struct PlaybackLoadPreparedPayload {
     generation: u64,
     playback_key: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    seek_preview: Option<crate::ytdlp::storyboard::PreviewLayout>,
+    seek_preview: Option<PreviewLayout>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    seek_preview_pending: bool,
     resume_position: f64,
     cast_accepted: bool,
     request_id: Option<String>,
@@ -403,7 +441,7 @@ fn apply_preparation_failure(
     }).is_ok();
     playback.update(|snapshot| {
         if stopped {
-            snapshot.youtube = None;
+            snapshot.retire_local_media();
             snapshot.is_playing = false;
             snapshot.is_buffering = false;
             snapshot.download_speed_bps = 0.0;
@@ -1257,6 +1295,7 @@ pub(crate) fn load_receiver(
         continuation_of: None, local_hls_live: None, receiver: Some(receiver),
         prepared: crate::playback_source::load::PreparedPlaybackSource {
             playback_url: local_url.to_owned(), title: Some(title.to_owned()),
+            preview: None,
             is_live_playback: false, resolution_error: None, is_local_download: false, resolver_retry: None,
             command_mode: crate::core::playback_loading::LoadCommandMode::Direct,
             mpv_load_options: crate::cast_receiver::load_options(local_url),
@@ -1286,11 +1325,12 @@ pub(crate) fn commit_source_load_locked(
     });
     let (auto_play, resume_position) = source.controls_at_commit(&state.playback_state, resume_position);
     let PreparedSourceLoad {
-        generation, source_key, request_id, mut prepared, effective_title, playlist_id,
+        generation, source_key, request_id, prepared, effective_title, playlist_id,
         continuation_of, local_hls_live, receiver, ..
     } = source;
     // A paused YouTube mirror can outlive its signed URLs while casting.
-    let youtube = prepared.resolver_retry.as_mut().and_then(|retry| YoutubePlayback::from_retry(retry, auto_play));
+    let youtube = prepared.resolver_retry.as_ref().and_then(|retry| YoutubePlayback::from_retry(retry, auto_play));
+    let preview = prepared.preview.map(PreviewSession::new);
     let allow_fallback = youtube.is_some()
         || (cast.is_none() && (prepared.is_local_download || prepared.resolver_retry.is_some()));
     let download_fallback = allow_fallback.then(|| {
@@ -1329,12 +1369,14 @@ pub(crate) fn commit_source_load_locked(
                 state.navigation_service.set_playback_playlist_id(Some(playlist_id));
             }
             state.track_selection.begin(generation, source_key.clone(), track_preferences, subtitles_disabled);
+            let seek_preview = preview.as_ref().and_then(PreviewSession::layout);
             if let Err(error) = app.emit(
                 "playback-load-prepared",
                 PlaybackLoadPreparedPayload {
                     generation,
                     playback_key: source_key.clone(),
-                    seek_preview: youtube.as_ref().and_then(YoutubePlayback::preview_layout),
+                    seek_preview_pending: preview.is_some() && seek_preview.is_none(),
+                    seek_preview,
                     resume_position,
                     cast_accepted: cast.is_some(),
                     request_id: request_id.clone(),
@@ -1403,6 +1445,7 @@ pub(crate) fn commit_source_load_locked(
                         snapshot.set_source(&source_key, effective_title.as_deref());
                         snapshot.mpv_generation = generation;
                         snapshot.youtube = youtube;
+                        snapshot.preview = preview;
                         snapshot.cast_mirror = crate::core::state::CastMirror::Inactive;
                         snapshot.playback_playlist_id = if receiving { None } else { playback_playlist_id };
                         snapshot.source_loading = false;
@@ -1599,11 +1642,60 @@ async fn retry_download_playback_online(
 #[cfg(test)]
 mod tests {
     use super::{parse_skip_intro_seconds, LoadPlaybackSourcePayload, PlaybackLoadPreparedPayload, PlaybackLoadStartedPayload};
-    use crate::ytdlp::storyboard::{preview_retry_for_test, PreviewTier};
+    use crate::core::state::PreviewSession;
+    use crate::ytdlp::storyboard::{preview_media_for_test, PreviewSource, PreviewTier, Storyboard};
+
+    #[tokio::test]
+    async fn bilibili_metadata_waits_for_commit_and_is_retired_with_the_local_entry() {
+        use super::{read_preview_layout, PlaybackStatePublisher};
+        use std::task::Poll;
+
+        let admission = tokio::sync::Mutex::new(());
+        let playback = PlaybackStatePublisher::new();
+        let commit = |generation, part| playback.update(|s| {
+            s.mpv_generation = generation;
+            s.preview = Some(PreviewSession::new(PreviewSource::Bilibili {
+                bvid: "BV1PY411e7J6".into(), part,
+            }));
+        });
+        let board = || Storyboard::from_bilibili(160, 90, 10, 10, vec![0, 3, 14],
+            vec!["https://i0.hdslb.com/bfs/videoshot/42.jpg".parse().unwrap()]).unwrap();
+
+        let guard = admission.lock().await;
+        let mut pending = Box::pin(read_preview_layout(&playback, &admission, 1, |_, _| std::future::pending()));
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        commit(1, 1);
+        drop(guard);
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        assert!(admission.try_lock().is_ok());
+        assert!(playback.preview_sheet(1, PreviewTier::Detail, 0).is_none());
+
+        commit(2, 4);
+        assert!(matches!(futures_util::poll!(&mut pending), Poll::Ready(None)));
+        assert!(playback.finish_preview(1, board()).is_none());
+        let layout = read_preview_layout(&playback, &admission, 2, |id, part| async move {
+            assert_eq!((id.as_str(), part), ("BV1PY411e7J6", 4));
+            Some(board())
+        }).await.unwrap();
+        assert_eq!(serde_json::to_value(layout).unwrap(), serde_json::json!({
+            "width":160, "height":90, "columns":10, "rows":10, "frameCount":3, "timestamps":[0, 3, 14]
+        }));
+        assert!(playback.pending_preview(2).is_none());
+        assert!(playback.preview_sheet(2, PreviewTier::Medium, 0).is_none());
+        let (_, lifetime) = playback.preview_sheet(2, PreviewTier::Detail, 0).unwrap();
+
+        commit(3, 1);
+        assert!(lifetime.has_changed().is_err());
+        let mut pending = Box::pin(read_preview_layout(&playback, &admission, 3, |_, _| std::future::pending()));
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        playback.clear_seek_preview();
+        assert!(matches!(futures_util::poll!(&mut pending), Poll::Ready(None)));
+        assert!(playback.finish_preview(3, board()).is_none());
+    }
 
     #[tokio::test]
     async fn previews_follow_the_committed_video_across_eof_and_cancel_on_replacement() {
-        use super::{read_preview_sheet, PlaybackStatePublisher, YoutubePlayback};
+        use super::{read_preview_sheet, PlaybackStatePublisher};
         use crate::core::playback_loading::PlaybackLoadCoordinator;
         use std::task::Poll;
 
@@ -1616,7 +1708,7 @@ mod tests {
             playback.update(|s| {
                 s.set_source(key, None);
                 s.mpv_generation = generation;
-                s.youtube = YoutubePlayback::from_retry(&mut preview_retry_for_test(), true);
+                s.preview = preview_media_for_test().preview.map(PreviewSession::new);
             });
         };
 
@@ -1653,7 +1745,7 @@ mod tests {
             &playback, &admission, next, PreviewTier::Detail, 0, |_| std::future::pending(),
         ));
         assert!(futures_util::poll!(&mut pending).is_pending());
-        playback.update(|s| s.youtube = None);
+        playback.update(|s| s.retire_local_media());
         assert!(matches!(futures_util::poll!(&mut pending), Poll::Ready(None)));
         assert!(read(next).await.is_none());
     }
@@ -1692,7 +1784,9 @@ mod tests {
             let original = coordinator.begin_target(key.into());
             playback.update(|snapshot| {
                 snapshot.mpv_generation = original;
-                snapshot.youtube = YoutubePlayback::from_retry(&mut preview_retry_for_test(), true);
+                let media = preview_media_for_test();
+                snapshot.youtube = YoutubePlayback::from_retry(media.retry.as_ref().unwrap(), true);
+                snapshot.preview = media.preview.map(PreviewSession::new);
                 snapshot.position = 170.0;
                 snapshot.duration = 180.0;
                 snapshot.is_playing = true;
@@ -1774,6 +1868,7 @@ mod tests {
             generation: 42,
             playback_key: "/media/resolved.mp4".to_string(),
             seek_preview: None,
+            seek_preview_pending: false,
             resume_position: 12.0,
             cast_accepted: true,
             request_id: payload.request_id,
@@ -1784,6 +1879,7 @@ mod tests {
         assert_eq!(prepared["requestId"], "desktop-open-42");
         assert_eq!(prepared["generation"], 42);
         assert_eq!(prepared["playbackKey"], "/media/resolved.mp4");
+        assert!(prepared.get("seekPreviewPending").is_none());
     }
 
     #[test]
@@ -1805,6 +1901,7 @@ mod tests {
             resolution_error: None,
             is_local_download: false,
             resolver_retry: None,
+            preview: None,
         }
     }
 
@@ -1873,12 +1970,14 @@ mod tests {
             ("https://media.example/stream", PlaybackOutputTarget::LocalMpv, None),
         ] {
             let playback = PlaybackStatePublisher::new();
-            let mut retry = preview_retry_for_test();
-            let preview = std::sync::Arc::downgrade(retry.storyboard.as_ref().unwrap());
+            let media = preview_media_for_test();
+            let Some(PreviewSource::Ready(board)) = &media.preview else { panic!() };
+            let preview = std::sync::Arc::downgrade(board);
             playback.update(|s| {
                 s.playback_key = Some("https://youtu.be/X0-3a2B_yZ1".into());
                 s.mpv_generation = 7;
-                s.youtube = YoutubePlayback::from_retry(&mut retry, true);
+                s.youtube = YoutubePlayback::from_retry(media.retry.as_ref().unwrap(), true);
+                s.preview = media.preview.map(PreviewSession::new);
                 s.source_loading = true;
                 s.is_playing = true;
                 s.is_buffering = true;

@@ -1,7 +1,6 @@
 //! A v1 format is one track or manifest. Select a complete combination before
 //! handing it to the existing mpv and cast adapters.
 use super::{cache, client, track::{Attempt, Source, Track}, Server};
-use crate::ytdlp::storyboard::Storyboard;
 use super::super::{AudioFallback, CastDuration, ResolvedCastStreams, ResolvedMedia,
     ResolvedStream, YoutubePage, YtdlpFormatSettings, YtdlpVideoCodec};
 use crate::playback_source::bilibili;
@@ -238,27 +237,20 @@ impl Media {
 // Only a media rejection can arm this one-shot retry. API failures never get a ticket.
 pub(crate) struct Retry {
     attempt: Arc<Attempt>,
-    // Moved into the local playback session at commit. Gateway tracks retain
-    // the shared Attempt beyond playback, so it must not own preview URLs.
-    pub(crate) storyboard: Option<Arc<Storyboard>>,
     prefs: YtdlpFormatSettings,
     pub(crate) live: bool,
 }
 
 impl Retry {
     pub(in crate::ytdlp) fn local_youtube(
-        page: &str, streams: &mut [ResolvedStream], prefs: YtdlpFormatSettings, live: bool, retried: bool,
-        media: &serde_json::Value,
-    ) -> Option<Self> {
-        if live { return None; }
-        let Some(YoutubePage::Video(id)) = YoutubePage::parse(page) else { return None; };
-        let storyboard = Storyboard::from_youtube(&id, media).map(Arc::new);
+        page: &str, streams: &mut [ResolvedStream], prefs: YtdlpFormatSettings, retried: bool,
+    ) -> Self {
         let attempt = Arc::new(Attempt::local_youtube(page, retried));
         let track = Arc::new(Track::local_youtube(attempt.clone()));
         for stream in streams {
             stream.resolver_track = Some(track.clone());
         }
-        Some(Self { attempt, storyboard, prefs, live })
+        Self { attempt, prefs, live: false }
     }
 
     pub(crate) fn is_remote(&self) -> bool { matches!(self.attempt.source, Source::Remote { .. }) }
@@ -319,7 +311,8 @@ pub(super) async fn resolve_local(
     }
     Ok(ResolvedMedia {
         streams, title: media.title.clone(), is_live_playback: media.is_live,
-        retry: Some(Retry { attempt, storyboard: None, prefs: prefs.clone(), live: media.is_live }),
+        retry: Some(Retry { attempt, prefs: prefs.clone(), live: media.is_live }),
+        preview: None,
     })
 }
 
